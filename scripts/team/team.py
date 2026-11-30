@@ -36,6 +36,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import agents  # noqa: E402
+import backlog  # noqa: E402
 import chat  # noqa: E402
 import guard  # noqa: E402
 import page  # noqa: E402
@@ -60,6 +61,7 @@ GIT_GLOBAL_DIR = Path.home() / ".config/git"
 DB_COPY = HOME / "db/pulse-copy.db"  # tonight's copy of the live database
 DB_JOB = HOME / "db/job.db"  # what sessions use; a fresh clone of the copy per job
 IDEAS = HOME / "IDEAS.md"
+BACKLOG = HOME / "backlog.json"  # what the team knows about each idea (backlog.py)
 UNDO_DIR = HOME / "undo"  # one file for each undo that was asked for
 LEDGER = HOME / "ledger.jsonl"  # what the scorecard counts beside the run folders
 PAGE_URL = HOME / "page-url.txt"  # the artifact the nightly page is published to
@@ -1408,7 +1410,11 @@ def do_job(job: dict, res: dict, run: dict) -> None:
             branch = f"feat/night-{name.removeprefix('idea-')}-{stamp}"
             request = job["title"] + said
             # The line is quoted in the brief: a quote in it must not end the quote.
-            prompt = BUILD_IDEA.format(title=job["title"].replace('"', "'")) + said
+            prompt = (
+                BUILD_IDEA.format(title=job["title"].replace('"', "'"))
+                + backlog.brief(backlog.find(backlog.load(BACKLOG), job["title"]))
+                + said
+            )
         # A job that stepped aside goes on from its own branch, if it is still there.
         held = rules.held_branch(run.get("state") or {}, name, dt.datetime.now())
         if held and exists(held):
@@ -1490,6 +1496,7 @@ def do_job(job: dict, res: dict, run: dict) -> None:
                     if f.get("severity") in ("blocker", "major")
                 ]
                 if review.get("verdict") == "pass" and not bad:
+                    res["notes_left"] = rules.review_notes(review.get("findings") or [])
                     new_base = land(
                         job,
                         res,
@@ -1698,9 +1705,18 @@ def after_job(job: dict, res: dict, state: dict) -> None:
             rules.clear_attempt(state, key)
     elif stopped and job["kind"] not in ("idea", "incident", "undo"):
         rules.record_attempt(state, job["key"], job.get("sha") or "", result)
+    if result == "merged" and res.get("pr") and job["kind"] != "undo":
+        # What the reviewer passed but did not like becomes small work of the
+        # team's own. A fix that came from such a note leaves none: no chain.
+        entries = backlog.load(BACKLOG)
+        if not (job["kind"] == "idea" and backlog.source_of(entries, job["title"]) == "review"):
+            for note in res.get("notes_left") or []:
+                backlog.add(BACKLOG, note, "review", why=f"Left open by the review of PR #{res['pr']}: {job['title'][:120]}")
     if job["kind"] != "idea" or not IDEAS.exists():
         return
     text, title = IDEAS.read_text(), job["title"]
+    if result != "merged" and not (result == "yielded" and not res.get("pr")):
+        backlog.note_try(BACKLOG, title, result, (res["reasons"] or ["stopped"])[0])
     today = dt.date.today().isoformat()
     why = (res["reasons"] or ["stopped"])[0].replace("\n", " ")[:300]
     if result == "merged":
@@ -1930,6 +1946,8 @@ def day_work() -> bool:
     ideas = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
     if any(i["state"] == "open" and rules.small_fix(i["text"]) for i in ideas):
         return True
+    if any(rules.small_fix(t) for t in backlog.ready(backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES)):
+        return True  # a reviewer's note that has not joined the list yet
     if chat.INBOX.is_dir() and any(chat.INBOX.glob("*.json")):
         return True
     asked = load_json(chat.PROPOSALS, [])
@@ -2011,6 +2029,7 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         pr["busy"] = local_work(pr.get("headRefName") or "")
     rules.forget_closed(state, [pr.get("number") for pr in prs])
     ideas = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
+    ideas = backlog.ranked(ideas, backlog.load(BACKLOG))
 
     shift = run.get("shift", "night")
     main_sha = git("rev-parse", f"origin/{BASE}")[1]
@@ -2209,7 +2228,16 @@ def from_chat(state: dict, report: dict) -> None:
     before = text
     for key in reopen:
         text = rules.reopen_idea(text, key)
+    for idea in ideas:  # texted or approved by him: his from here on, whoever found it
+        backlog.add(BACKLOG, idea, "nicola", listed=True)
     text, added = rules.add_ideas(text, ideas)
+    own = backlog.ready(backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES)
+    text, joined = rules.add_ideas(text, own)
+    backlog.mark_listed(BACKLOG, ideas + own)
+    if joined:
+        report["notes"].append(
+            f"{joined} idea{'s' if joined != 1 else ''} from the team's own backlog joined the list"
+        )
     if text != before:
         IDEAS.write_text(text)
     for path in inbox:  # only once the list holds them
@@ -2355,9 +2383,14 @@ def market_scout(run: dict, today: dt.date) -> tuple[bool, str]:
     # ideas put to him. The rest may come up again at the next look.
     told, queued = list(new[: scout.TOLD_MAX]), 0
     for f in new:
-        if f["kind"] != "proposal" or queued == scout.PROPOSALS_MAX:
+        if f["kind"] != "proposal":
             continue
         title, text, key = scout.proposal(f)
+        # Every idea of the scout is kept, also the ones he is not asked about
+        # this week: the backlog forgets nothing.
+        backlog.add(BACKLOG, title, "scout", why=f"{f['title']}. {f['evidence']}", evidence=f"Seen at: {f['where']}")
+        if queued == scout.PROPOSALS_MAX:
+            continue
         try:
             queued += bool(chat.propose("idea", title, text, key=key))
         except Exception as e:  # noqa: BLE001 - the look is kept without this idea
@@ -2461,6 +2494,7 @@ def finish(report: dict, run: dict, state: dict, started: dt.datetime) -> int:
     )
     report["unreleased"] = {"tag": tag, "merges": int(count) if count.isdigit() else 0}
     report["ideas"] = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
+    report["backlog"] = backlog_rows()
     report["cost"] = round(run["cost"], 2)
     report["minutes"] = round((dt.datetime.now() - started).total_seconds() / 60)
     report["finished"] = dt.datetime.now().isoformat(timespec="minutes")
@@ -3805,7 +3839,29 @@ def cmd_idea(args) -> int:
     text = " ".join(args.text).strip()
     with open(IDEAS, "a") as f:
         f.write(f"- [ ] {text}\n")
+    backlog.add(BACKLOG, text, "nicola", listed=True)
     print(f"Added to {IDEAS}")
+    return 0
+
+
+def backlog_rows() -> list[dict]:
+    ideas = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
+    return backlog.rows(ideas, backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES)
+
+
+def cmd_backlog(args) -> int:
+    """The team's backlog in build order. `--restore` puts the ideas whose
+    text ran out unanswered back: into the backlog, and in line to be asked again."""
+    if args.restore:
+        back = 0
+        with chat.proposals() as items:
+            for p in items:
+                if p.get("kind") == "idea" and p.get("state") == "expired" and p.get("title"):
+                    backlog.add(BACKLOG, p["title"], "scout", why=str(p.get("text") or "").split("\n\n")[0])
+                    rules.ask_again(p, dt.datetime.now())
+                    back += 1
+        print(f"{back} idea{'s' if back != 1 else ''} put back.")
+    print(backlog.as_text(backlog_rows()))
     return 0
 
 
@@ -3862,6 +3918,9 @@ def main() -> int:
     rb.add_argument("--dry", action="store_true", help="only say what would happen")
     rb.add_argument("--tell", action="store_true")
     rb.set_defaults(fn=cmd_rollback)
+    bl = sub.add_parser("backlog", help="the ideas the team holds, in build order")
+    bl.add_argument("--restore", action="store_true", help="put back the ideas whose text ran out unanswered")
+    bl.set_defaults(fn=cmd_backlog)
     i = sub.add_parser("idea")
     i.add_argument("text", nargs="+")
     i.set_defaults(fn=cmd_idea)

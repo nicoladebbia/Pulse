@@ -249,7 +249,7 @@ def card(
         "ideas": len(told),
         "taken": sum(1 for p in told if p.get("state") in ("approved", "consumed")),
         "put_off": sum(1 for p in told if p.get("state") == "queued"),
-        "lost": sum(1 for p in told if p.get("state") == "expired"),
+        "lost": sum(1 for p in told if p.get("state") == "expired" or p.get("unanswered")),
         "cost": cost(scouted),
     }
 
@@ -267,7 +267,7 @@ def card(
         "undone": None if undone is None else len(undone),
         "questions": len(asked),
         # One sent this morning is not unanswered yet: only one that ran out.
-        "unanswered": sum(1 for p in asked if p.get("state") == "expired"),
+        "unanswered": sum(1 for p in asked if p.get("state") == "expired" or p.get("unanswered")),
         "cost": round(builder["cost"] + reviewer["cost"] + scout["cost"] + talker["cost"], 2),
         # A session that timed out or was stopped left no cost figure.
         "uncounted": sum(1 for s in ses if s["outcome"] in ("timeout", "stepped aside")),

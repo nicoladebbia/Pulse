@@ -1410,16 +1410,51 @@ def settle(p: dict, state: str, now: dt.datetime) -> None:
         p["message_id"] = None
 
 
+def ask_again(p: dict, now: dt.datetime) -> None:
+    """An idea nobody answered is not lost: it goes back in line and is put to
+    him again later. `unanswered` counts how often that happened."""
+    p["state"], p["message_id"] = "queued", None
+    p["not_before"] = _stamp(now + dt.timedelta(days=LATER_DAYS))
+    p["unanswered"] = int(p.get("unanswered") or 0) + 1
+
+
 def expire(proposals: list[dict], now: dt.datetime) -> int:
     """A text nobody answered in a week is closed. Returns how many. The week
     counts from the last thing that happened to it, so a first press on a
-    trading change gives the second one its own week."""
+    trading change gives the second one its own week. An idea is never closed
+    for good: it is asked again later (`ask_again`)."""
     limit, closed = _stamp(now - dt.timedelta(days=EXPIRE_DAYS)), 0
     for p in proposals:
         last = max(p.get("sent_at") or "", p.get("answered_at") or "")
         if p.get("state") in OPEN_STATES and last and last < limit:
-            p["state"], closed = "expired", closed + 1
+            closed += 1
+            if p.get("kind") == "idea" and p.get("state") == "sent":
+                ask_again(p, now)
+            else:
+                p["state"] = "expired"
     return closed
+
+
+# ------------------------------------------------------------ the backlog --
+# Ideas the team finds itself wait in its backlog (`backlog.py`). An idea from
+# one of these sources is built only after Nicola said yes to it; the others
+# join the idea list by themselves.
+BACKLOG_NEEDS_YES = ("scout",)
+REVIEW_NOTES_MAX = 2  # notes one merged change may leave in the backlog
+
+
+def review_notes(findings: list[dict]) -> list[str]:
+    """The `minor` findings of a review that passed, as small-fix ideas."""
+    out = []
+    for f in findings:
+        if not isinstance(f, dict) or f.get("severity") != "minor":
+            continue
+        problem = " ".join(str(f.get("problem") or "").split())
+        if not problem:
+            continue
+        where = " ".join(str(f.get("where") or "").split())
+        out.append(f"fix: {problem[:220]}" + (f" (at {where[:60]})" if where else ""))
+    return out[:REVIEW_NOTES_MAX]
 
 
 def proposal_id(kind: str, key: str, created: str) -> str:
