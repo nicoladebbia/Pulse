@@ -280,8 +280,8 @@ def card(
         "failed": sum(1 for s in looks if not s["ok"]),
         "found": sum(int(r.get("found") or 0) for r in led if r.get("what") == "tested"),
         "filed": len(mine),
-        "merged": sum(1 for e in mine if ended(e) == "merged"),
-        "dropped": sum(1 for e in mine if ended(e) in STOPS),
+        "merged": sum(1 for e in mine if ended(e) in ("merged", "ready")),
+        "dropped": sum(1 for e in mine if ended(e) == "needs_user"),
         "cost": cost(looks),
     }
 
@@ -362,7 +362,7 @@ def line(role: str, c: dict) -> str:
     if role == "tester":
         parts = [
             _n(r["sessions"], "look"),
-            f"{_n(r['filed'], 'finding')} filed: {r['merged']} merged, {r['dropped']} dropped",
+            f"{_n(r['filed'], 'finding')} filed: {r['merged']} built, {r['dropped']} handed back",
         ]
         if r["failed"]:
             parts.append(f"{r['failed']} failed")
@@ -386,7 +386,7 @@ def warning(role: str, c: dict) -> str:
         return "many ideas, none taken up"
     # The same bar as tester.room, which then lets it file one finding a night.
     if role == "tester" and r["merged"] + r["dropped"] >= 6 and r["merged"] * 3 < r["merged"] + r["dropped"]:
-        return "most of its findings come to nothing: it files one a night until that changes"
+        return "most of its findings come to nothing"
     if role == "talker" and r["failed"]:
         return "a text went unanswered"
     return ""

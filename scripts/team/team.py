@@ -1999,6 +1999,10 @@ def after_job(job: dict, res: dict, state: dict) -> None:
     text, title = IDEAS.read_text(), job["title"]
     if result not in ("merged", "ready", "yielded"):
         backlog.note_try(BACKLOG, title, result, (res["reasons"] or ["stopped"])[0])
+    elif result != "yielded" and backlog.source_of(backlog.load(BACKLOG), title) == "tester":
+        # The tester's record, and whether a finding of its still waits, are
+        # read from the tries: a finding that was built must leave one too.
+        backlog.note_try(BACKLOG, title, result, "")
     today = dt.date.today().isoformat()
     # No dash of the kind the list reads as "here the note starts".
     why = backlog.line((res["reasons"] or ["stopped"])[0])[:300].strip()
@@ -2676,12 +2680,18 @@ def tester_look(run: dict, report: dict, entries: list[dict], most: int, why: st
     then at most `most` findings into the backlog. Returns the night's line."""
     if not DB_COPY.exists() or dt.date.fromtimestamp(DB_COPY.stat().st_mtime) != dt.date.today():
         fresh_database(report)  # a night without jobs made no copy yet
+    if not DB_COPY.exists() or dt.date.fromtimestamp(DB_COPY.stat().st_mtime) != dt.date.today():
+        # On an old copy "there is no briefing for today" would be a finding.
+        return "the tester did not look: there is no copy of today's database"
     reset_job_db()
     known = [str(e.get("text")) for e in entries if e.get("source") == "tester" and not e.get("tries")]
     wt = make_worktree(f"origin/{BASE}", None)
+    # Named as the running job, so `pause` and a serious problem can stop it.
+    run["job"], run["yielded"] = {"kind": "tester", "key": "tester", "title": "the tester's look"}, ""
     try:
         res = session(tester.prompt(known), wt, tester.SCHEMA, TESTER_MIN, f"{stamp()}-tester", run)
     finally:
+        run["job"] = None
         git("worktree", "remove", "--force", str(wt))
     if not res["ok"]:
         # The reason can hold words from the database's news: one plain line.

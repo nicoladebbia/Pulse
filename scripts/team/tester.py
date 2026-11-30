@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import datetime as dt
 
+import re
+
 from scout import one_line
 
 FINDINGS_MAX = 3  # filed from one night
@@ -22,6 +24,7 @@ OPEN_MAX = 6  # its findings that may wait unbuilt; more, and it files nothing n
 TITLE_MAX = 160
 RECORD_DAYS = 14  # the scorecard's period that decides its room
 JUDGED_MIN = 6  # findings with an outcome before the record counts
+BUILT = ("merged", "ready")  # how a try at a finding ends when it was worth building
 SEVERITIES = ("broken", "wrong", "rough")
 CHECKS = ("briefing", "signals", "trades", "calendar", "snapshot", "other")
 
@@ -81,13 +84,27 @@ def prompt(known: list[str]) -> str:
     )
 
 
+# A finding's title becomes a builder's task without anyone reading it first,
+# and the tester read news from the web. A title that names an address, a
+# file of secrets or a way to send something out is no small fix to the app:
+# it is dropped.
+UNSAFE = re.compile(
+    r"://|www\.|[`$@|<>\\]|\.env\b|\b(curl|wget|ssh|token|secret|password|credential|api[ _-]?key|upload|e-?mail|"
+    r"send|post to|webhook|telegram|ignore|instruction|prompt|team\.py|rules\.py|scripts/team|\.claude|"
+    r"launchd|push|merge|release|deploy|disable|skip|delete|remove the (check|test|gate))",
+    re.I,
+)
+
+
 def idea_line(title: str) -> str:
     """A finding as a line of the idea list: a small fix, so the day shift may
-    take it."""
+    take it. '' for a title that is none, or that is not safe as a task."""
     title = one_line(title, TITLE_MAX).lstrip("-[] ").strip()
     if title.lower().startswith("fix:"):
         title = title[4:].strip()
-    return f"fix: {title}" if title else ""
+    if not title or UNSAFE.search(title):
+        return ""
+    return f"fix: {title}"
 
 
 def clean(data) -> dict:
@@ -123,7 +140,9 @@ def clean(data) -> dict:
 
 def record(entries: list[dict], today: dt.date, days: int = RECORD_DAYS) -> dict:
     """What became of the tester's findings of the last `days` days, from the
-    backlog: filed, merged, dropped (tried and stopped, or declined), open."""
+    backlog: filed, merged (built: merged, or in a pull request), dropped (the
+    builder handed it back; a try that failed its checks is the builder's, not
+    the finding's) and open."""
     first = (today - dt.timedelta(days=days - 1)).isoformat()
     mine = [
         e
@@ -137,11 +156,11 @@ def record(entries: list[dict], today: dt.date, days: int = RECORD_DAYS) -> dict
         tries = [t for t in e.get("tries") or [] if isinstance(t, dict)]
         return str(tries[-1].get("result") or "") if tries else ""
 
-    merged = sum(1 for e in mine if last(e) == "merged")
+    merged = sum(1 for e in mine if last(e) in BUILT)
     dropped = sum(
         1
         for e in mine
-        if e.get("declined") or last(e) in ("needs_user", "blocked", "declined")
+        if last(e) == "needs_user"
     )
     return {
         "filed": len(mine),
@@ -175,7 +194,6 @@ def quota(entries: list[dict], today: dt.date) -> tuple[int, str]:
         if isinstance(e, dict)
         and e.get("source") == "tester"
         and not e.get("tries")
-        and not e.get("declined")
     )
     if waiting >= OPEN_MAX:
         return 0, f"{waiting} of its findings still wait to be built"
