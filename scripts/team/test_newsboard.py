@@ -416,6 +416,7 @@ class Weekly(unittest.TestCase):
             os.environ["PULSE_TEAM_HOME"] = saved
         self.logged = []
         self.team.log = self.logged.append
+        self.team.LIVE_DB = self.home / "no-live.db"  # never the real one
         self.sent = []
         self.addCleanup(setattr, chat, "send", chat.send)
         chat.send = lambda text, **k: self.sent.append(text) or "sent"
