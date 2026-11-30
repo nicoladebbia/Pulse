@@ -69,6 +69,53 @@ class Answers(unittest.TestCase):
         self.assertEqual([a["text"] for a in self.plan(acts)["now"]], ["yes"])
 
 
+class Runner(unittest.TestCase):
+    def setUp(self):
+        import importlib, os, tempfile  # noqa: E401
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        home = Path(self.tmp.name).resolve() / "home"
+        home.mkdir()
+        saved = os.environ.get("PULSE_TEAM_HOME")
+        os.environ["PULSE_TEAM_HOME"] = str(home)
+        self.team = importlib.reload(importlib.import_module("team"))
+        os.environ.pop("PULSE_TEAM_HOME", None) if saved is None else os.environ.__setitem__("PULSE_TEAM_HOME", saved)
+        self.team.log = lambda msg: None
+
+    def test_a_question_with_a_dash_does_not_change_the_idea(self):
+        t = self.team
+        t.IDEAS.write_text(
+            "- [?] Add a dark mode — Should it follow the system — or be a toggle?\n"
+            "- [?] His own — with a dash — Which one?\n"
+        )
+        t.backlog.add(t.BACKLOG, "His own — with a dash", "nicola")
+        first, second = t.waiting_ideas()
+        self.assertEqual((first["title"], first["question"]), ("Add a dark mode", "Should it follow the system — or be a toggle?"))
+        self.assertEqual((second["title"], second["question"]), ("His own — with a dash", "Which one?"))
+        text = t.rules.reopen_idea(t.IDEAS.read_text(), first["key"])
+        self.assertIn("- [ ] Add a dark mode\n", text)
+
+    def test_only_an_idea_that_stopped_with_a_question_can_be_answered(self):
+        t = self.team
+        t.IDEAS.write_text("- [?] Asked — Which?\n- [?] Refused — it asked for a secret\n- [?] Broke — 3 nights in a row\n")
+        t.backlog.note_try(t.BACKLOG, "Asked", "needs_user", "Which?")
+        t.backlog.note_try(t.BACKLOG, "Refused", "blocked", "it asked for a secret")
+        t.backlog.note_try(t.BACKLOG, "Broke", "error", "x")
+        self.assertEqual([w["title"] for w in t.waiting_ideas()], ["Asked"])
+
+    def test_an_answered_question_is_not_texted_on_monday(self):
+        t = self.team
+        t.IDEAS.write_text("- [?] Asked — Which?\n")
+        (w,) = t.waiting_ideas()
+        with t.chat.proposals() as items:
+            items.append({"id": "q", "kind": "question", "key": "k", "job": w["key"], "state": "queued", "not_before": "2026-12-07T08:00:00"})
+        t.do_now({"kind": "answer", "idea": w["key"], "title": w["title"], "text": "the first"}, False)
+        t.from_chat({}, {"notes": []})
+        with t.chat.proposals() as items:
+            self.assertEqual(items[0]["state"], "consumed")
+
+
 class Page(unittest.TestCase):
     def test_ideas_that_wait_for_an_answer_are_one_quiet_line(self):
         report = {
