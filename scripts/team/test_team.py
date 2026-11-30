@@ -2640,6 +2640,59 @@ class Jobs(unittest.TestCase):
         self.assertEqual(self.team.waiting_ideas(), [])
 
 
+    # -- alone, with limits --
+
+    TRADING = "crates/pulse-fetcher/src/entry_filters.rs"
+
+    def trading_idea(self, source):
+        self.assertTrue(self.team.rules.trading_violations([("M", self.TRADING)]))
+        self.team.backlog.add(self.team.BACKLOG, "Add x", source)
+        return self.IDEA
+
+    def proves(self, proof_first=True, said="Tested 2018-2026: t 2.4 against a mark of 2."):
+        def play(cwd):
+            if proof_first:
+                commit(cwd, "research/x-backtest/README.md", "mark: t >= 2\n", "the backtest")
+            commit(cwd, self.TRADING, "// rule\n", "the rule")
+            if not proof_first:
+                commit(cwd, "research/x-backtest/README.md", "mark: t >= 2\n", "the backtest")
+            return {**self.DONE, **({"trading_proof": said} if said else {})}
+
+        return play
+
+    def test_its_own_trading_change_merges_alone_with_proof(self):
+        self.script["build"] = self.proves()
+        self.script["review"] = {**self.PASS, "proof_ok": True}
+        res = self.team.run_job(self.trading_idea("scout"), self.run)
+        self.assertEqual((res["result"], res.get("proved")), ("merged", True))
+        self.assertIn("the proof", page._job(res, "nicola/Pulse"))
+
+    def test_its_own_trading_change_without_proof_waits_for_him(self):
+        for build, review, lacks in (
+            (self.proves(proof_first=False), {**self.PASS, "proof_ok": True}, "before the trading code changed"),
+            (self.proves(said=""), {**self.PASS, "proof_ok": True}, "gave no account"),
+            (self.proves(), self.PASS, "reviewer did not confirm"),
+            (self.proves(), {**self.PASS, "proof_ok": False}, "reviewer did not confirm"),
+        ):
+            self.calls.clear()
+            self.script["build"], self.script["review"] = build, review
+            res = self.team.run_job(self.trading_idea("review"), self.run)
+            self.assertEqual(res["result"], "needs_user", lacks)
+            self.assertIn(lacks, " ".join(res["reasons"]))
+            self.assertEqual(self.called("pr", "merge"), [])
+
+    def test_a_trading_change_he_asked_for_needs_no_proof(self):
+        self.script["build"] = self.proves(proof_first=False, said="")
+        res = self.team.run_job(self.trading_idea("nicola"), self.run)
+        self.assertEqual(res["result"], "merged")
+
+    def test_the_days_money_counts_what_earlier_runs_spent(self):
+        self.run["spent_before"], self.run["cost"] = 20.0, 5.0
+        self.assertTrue(self.team.over_cost(self.run))
+        self.run["cost"] = 4.99
+        self.assertFalse(self.team.over_cost(self.run))
+
+
 class Fence(unittest.TestCase):
     """The system sandbox around sessions and checks, against a real repository
     with a linked worktree and stand-ins for the other folders."""

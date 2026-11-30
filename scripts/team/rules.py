@@ -140,6 +140,56 @@ def trading_violations(changes: list[tuple[str, str]]) -> list[str]:
     ]
 
 
+# A change to how Pulse trades that the team thought of itself may merge alone
+# only with proof: a backtest committed BEFORE the first commit that changes
+# the trading code (so its bar was not fitted to the result), the builder's
+# account of it, and a reviewer who re-ran it and says it holds.
+PROOF_GLOBS = ("research/**",)
+
+
+def proof_first(commits: list[list[str]]) -> bool:
+    """`commits` are the changed paths of each commit of the change, oldest
+    first. True when a backtest was committed before any trading code."""
+    seen = False
+    for paths in commits:
+        if any(fnmatch.fnmatch(p, g) for p in paths for g in TRADING_GLOBS):
+            return seen
+        seen = seen or any(fnmatch.fnmatch(p, g) for p in paths for g in PROOF_GLOBS)
+    return False
+
+
+def trading_proof(commits: list[list[str]], said: str, reviewer_ok) -> str:
+    """'' when a trading change may merge alone, else what its proof lacks."""
+    if not proof_first(commits):
+        return "no backtest was committed (under research/) before the trading code changed"
+    if not str(said or "").strip():
+        return "the builder gave no account of what the backtest shows"
+    if reviewer_ok is not True:
+        return "the reviewer did not confirm that the backtest supports the change"
+    return ""
+
+
+BRAKE_UNDONE, BRAKE_DAYS = 2, 7
+
+
+def brake(ledger: list[dict], today: dt.date) -> str:
+    """'' or why the team goes back to asking before it builds its own ideas:
+    too many of its merges were taken back lately."""
+    first = (today - dt.timedelta(days=BRAKE_DAYS - 1)).isoformat()
+    n = sum(1 for r in ledger if r.get("what") == "undone" and first <= str(r.get("day") or "") <= today.isoformat())
+    if n >= BRAKE_UNDONE:
+        return f"{n} merged changes were taken back in the last {BRAKE_DAYS} days"
+    return ""
+
+
+def rehearsed(ledger: list[dict]) -> str:
+    """'' when an undo and a rollback have each been done once on this Mac,
+    else what is missing. Until then the team does not work without a yes."""
+    done = {r.get("what") for r in ledger}
+    missing = [w for w, name in (("an undo", "undone"), ("a rollback", "rolled_back")) if name not in done]
+    return "" if not missing else f"{' and '.join(missing)} has not been tried once on this Mac yet"
+
+
 def forbidden_content(diff: str) -> list[str]:
     """Scan the ADDED lines of a unified diff for things that must never merge unattended."""
     for line in diff.splitlines():
