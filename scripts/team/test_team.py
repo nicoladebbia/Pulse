@@ -2479,6 +2479,52 @@ class Jobs(unittest.TestCase):
         self.assertIn("could not reach GitHub", res["reasons"][0])
 
 
+    # -- an undo --
+
+    def merged_pr(self, path="src/bad.txt", text="bad\n"):
+        """A change merged into main with a merge commit, as GitHub does it."""
+        g("checkout", "-q", "-b", "feat/bad", cwd=self.repo)
+        commit(self.repo, path, text, "the change")
+        g("checkout", "-q", "main", cwd=self.repo)
+        g("merge", "-q", "--no-ff", "-m", "Merge pull request #9", "feat/bad", cwd=self.repo)
+        g("branch", "-q", "-D", "feat/bad", cwd=self.repo)
+        g("push", "-q", "origin", "main", cwd=self.repo)
+        return g("rev-parse", "HEAD", cwd=self.repo)
+
+    def undo(self, sha):
+        self.team.UNDO_DIR.mkdir(parents=True, exist_ok=True)
+        self.team.save_json(self.team.UNDO_DIR / "9.json", {"pr": 9, "sha": sha, "title": "Bad"})
+        (job,) = self.team.undo_jobs()
+        return job
+
+    def test_an_undo_reverses_the_merge_is_reviewed_and_merges(self):
+        job = self.undo(self.merged_pr())
+        res = self.team.run_job(job, self.run)
+        self.assertEqual((res["result"], res["reasons"]), ("merged", []))
+        self.assertEqual(self.sessions, ["review1"])  # no builder wrote anything
+        self.assertTrue(self.pr_branch.startswith("fix/night-undo-9-"))
+        files = g("ls-tree", "-r", "--name-only", self.merged_sha(), cwd=self.origin)
+        self.assertNotIn("src/bad.txt", files)
+        self.assertIn("src/a.txt", files)
+
+    def test_an_undo_that_later_work_builds_on_is_left_to_nicola(self):
+        sha = self.merged_pr()
+        commit(self.repo, "src/bad.txt", "bad, then changed\n", "built on it")
+        g("push", "-q", "origin", "main", cwd=self.repo)
+        res = self.team.run_job(self.undo(sha), self.run)
+        self.assertEqual(res["result"], "needs_user")
+        self.assertIn("later changes build on it", " ".join(res["reasons"]))
+        self.assertEqual(self.called("pr", "create"), [])
+        self.assertEqual(self.sessions, [])
+
+    def test_a_file_that_is_no_undo_request_is_dropped(self):
+        self.team.UNDO_DIR.mkdir(parents=True, exist_ok=True)
+        junk = self.team.UNDO_DIR / "x.json"
+        junk.write_text('{"pr": "9", "sha": "nope"}')
+        self.assertEqual(self.team.undo_jobs(), [])
+        self.assertFalse(junk.exists())
+
+
 class Fence(unittest.TestCase):
     """The system sandbox around sessions and checks, against a real repository
     with a linked worktree and stand-ins for the other folders."""

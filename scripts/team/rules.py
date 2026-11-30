@@ -968,7 +968,7 @@ def parse_chat(text: str) -> tuple[str, str]:
 # main, the installed app or how Pulse trades is only ever a plan: nothing of
 # it happens before Nicola pressed the button under it.
 
-TALK_ACTIONS = ("merge", "task", "idea", "pause", "resume", "release", "setting")
+TALK_ACTIONS = ("merge", "task", "idea", "pause", "resume", "release", "setting", "undo", "rollback")
 TALK_MAX_ACTIONS = 20
 PLAN_MAX = 10  # steps in one plan: all of them must fit in the text he sees
 PLAN_TITLE = 90
@@ -1123,6 +1123,30 @@ def talk_plan(
                 },
                 name,
             )
+        elif kind == "undo":
+            number = a.get("pr")
+            if not isinstance(number, int) or isinstance(number, bool) or ("undo", number) in seen:
+                continue
+            seen.add(("undo", number))
+            if paused:
+                plan["refused"].append(f"undo #{number}: the team is paused")
+            else:
+                confirm(
+                    {
+                        "kind": "undo",
+                        "pr": number,
+                        "line": f"Take back #{number}: a new pull request that reverses it, checked and merged by the team",
+                    },
+                    f"undo #{number}",
+                )
+        elif kind == "rollback":
+            if ("rollback",) in seen:
+                continue
+            seen.add(("rollback",))
+            confirm(
+                {"kind": "rollback", "line": "Put the previous version of Pulse back on this Mac"},
+                "the rollback",
+            )
         elif kind == "release":
             if ("release",) in seen:
                 continue
@@ -1156,7 +1180,12 @@ def talk_plan(
             seen.add((kind,))
             plan["now"].append({"kind": kind})
     # A release comes after the merges it should carry, whatever order was named.
-    order = {"resume": 0, "release": 2}
+    kinds = {s["kind"] for s in plan["confirm"]}
+    if {"rollback", "release"} <= kinds:
+        # One puts a newer app on this Mac and the other an older one.
+        plan["confirm"] = [s for s in plan["confirm"] if s["kind"] != "rollback"]
+        plan["refused"].append("the rollback: not together with a release, say which one")
+    order = {"resume": 0, "release": 2, "rollback": 2}
     plan["confirm"].sort(key=lambda s: order.get(s["kind"], 1))
     return plan
 
