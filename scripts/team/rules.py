@@ -968,7 +968,7 @@ def parse_chat(text: str) -> tuple[str, str]:
 # main, the installed app or how Pulse trades is only ever a plan: nothing of
 # it happens before Nicola pressed the button under it.
 
-TALK_ACTIONS = ("merge", "task", "idea", "pause", "resume", "release", "setting", "undo", "rollback")
+TALK_ACTIONS = ("merge", "task", "idea", "answer", "pause", "resume", "release", "setting", "undo", "rollback")
 TALK_MAX_ACTIONS = 20
 PLAN_MAX = 10  # steps in one plan: all of them must fit in the text he sees
 PLAN_TITLE = 90
@@ -1071,6 +1071,7 @@ def talk_plan(
     label: str = "",
     merged: dict | None = None,
     rollback: tuple | None = None,
+    waiting: list[dict] | None = None,
 ) -> dict:
     """What a talk session's actions come to: `confirm` (the steps of one plan,
     carried out only after a tap: merge, release, setting; each with the `line`
@@ -1178,6 +1179,14 @@ def talk_plan(
                     },
                     "the release",
                 )
+        elif kind == "answer":
+            n, words = a.get("idea"), " ".join(str(a.get("text") or "").split())[:IDEA_MAX]
+            ok = isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= len(waiting or [])
+            if not ok or not words or ("answer", n) in seen:
+                continue  # an answer to nothing that waits is only talk
+            seen.add(("answer", n))
+            w = waiting[n - 1]
+            plan["now"].append({"kind": "answer", "idea": w["key"], "title": w["title"], "text": words})
         elif kind in ("task", "idea"):
             words = " ".join(str(a.get("text") or "").split())[:IDEA_MAX]
             if not words or (kind, words.casefold()) in seen:
@@ -1402,6 +1411,36 @@ def send_at(
 
 def _stamp(when: dt.datetime) -> str:
     return when.isoformat(timespec="seconds")
+
+
+QUESTION_DAY = 0  # Monday: the one morning of the week questions are texted
+DECISIONS_MAX = 8
+
+
+def question_time(now: dt.datetime, first: int = 8) -> dt.datetime:
+    """When a question about a stopped job is texted: the next Monday morning
+    (today, if it is Monday and not yet 08:00). All of a week's questions go
+    out together, so he is asked once a week and not every morning."""
+    day = now.replace(hour=first, minute=0, second=0, microsecond=0)
+    ahead = (QUESTION_DAY - now.weekday()) % 7
+    if ahead == 0 and now >= day:
+        ahead = 7
+    return day + dt.timedelta(days=ahead)
+
+
+def decisions(raw) -> list[str]:
+    """A builder's own account of what it chose for him: short plain lines."""
+    if not isinstance(raw, list):
+        return []
+    out = [" ".join(str(d).split())[:240] for d in raw if isinstance(d, str) and d.strip()]
+    return out[:DECISIONS_MAX]
+
+
+def decisions_text(items: list[str]) -> str:
+    """The same, for a pull request's text."""
+    if not items:
+        return ""
+    return "\n\n### Decided without asking\n\n" + "\n".join(f"- {d}" for d in items)
 
 
 def due_proposals(
