@@ -62,7 +62,10 @@ DB_COPY = HOME / "db/pulse-copy.db"  # tonight's copy of the live database
 DB_JOB = HOME / "db/job.db"  # what sessions use; a fresh clone of the copy per job
 IDEAS = HOME / "IDEAS.md"
 AUTONOMY = HOME / "autonomy.json"  # what the team may do without a yes (team.py autonomy)
-COST_CAP = float(os.environ.get("PULSE_TEAM_COST_CAP") or 25)  # dollars of AI a day
+try:
+    COST_CAP = float(os.environ.get("PULSE_TEAM_COST_CAP") or 25)
+except ValueError:
+    COST_CAP = 25.0  # dollars of AI a day
 BACKLOG = HOME / "backlog.json"  # what the team knows about each idea (backlog.py)
 UNDO_DIR = HOME / "undo"  # one file for each undo that was asked for
 LEDGER = HOME / "ledger.jsonl"  # what the scorecard counts beside the run folders
@@ -615,7 +618,8 @@ def session(
     prompt: str, cwd: Path, schema: dict, minutes: int, name: str, run: dict
 ) -> dict:
     """One unattended `claude -p` session. Returns {ok, data, error}."""
-    if run.get("shift") != "incident" and "spent_before" in run and over_cost(run):
+    urgent = run.get("shift") == "incident" or (run.get("job") or {}).get("kind") in ("incident", "undo")
+    if not urgent and "spent_before" in run and over_cost(run):
         # No new session once the day's money for AI is spent. (A serious
         # problem in the running app is still looked into.)
         return {"ok": False, "data": {}, "error": f"the day's ${COST_CAP:.0f} for AI was spent"}
@@ -1270,6 +1274,7 @@ def land(
     elif not his_own(job):
         # Its own idea (a reviewer's note, the scout's, a job finished on a
         # later night) that changes how Pulse trades: alone only with proof.
+        res.pop("proved", None)  # main may have moved since an earlier look
         trading = gate_violations(wt, base, sha, trading=True)
         if trading:
             lacks = rules.trading_proof(commit_paths(wt, base, sha), res.get("proof") or "", res.get("proof_ok"))
@@ -1346,18 +1351,21 @@ def his_own(job: dict) -> bool:
     """Is this job an idea Nicola wrote or said yes to? Then a trading change
     in it is his wish. A pull request finished on a later night does not say
     where it came from, so it counts as the team's."""
-    if job["kind"] == "undo":
-        return True  # he asked for it, by name
+    if job["kind"] in ("undo", "main"):
+        return True  # he asked for it by name; a red main is fixed as it always was
     if job["kind"] != "idea":
         return job["kind"] == "pr" and not (job.get("head") or "").startswith(rules.TEAM_PREFIXES)
-    entry = backlog.find(backlog.load(BACKLOG), job["title"]) or {}
+    entries = backlog._read(BACKLOG)
+    if entries is None:  # a backlog that cannot be read vouches for nothing
+        return False
+    entry = backlog.find(entries, job["title"]) or {}
     return bool(entry.get("approved")) or backlog.source_of([entry] if entry else [], job["title"]) == "nicola"
 
 
 def commit_paths(wt: Path, base: str, tip: str) -> list[list[str]]:
     """The paths each commit of the change touched, oldest first (merges of
     main left out)."""
-    code, out = git("log", "--reverse", "--no-merges", "--name-only", "--format=%x00", f"{base}..{tip}", cwd=wt)
+    code, out = git("log", "--reverse", "--no-merges", "--no-renames", "--name-only", "--format=%x00", f"{base}..{tip}", cwd=wt)
     if code != 0:
         return []
     return [[p for p in block.split("\n") if p.strip()] for block in out.split("\x00") if block.strip()]
@@ -1385,7 +1393,7 @@ def apply_brake(report: dict) -> None:
     own ideas, until Nicola switches that back on."""
     if not features_alone():
         return
-    why = rules.brake(agents.read_ledger(LEDGER), dt.date.today())
+    why = rules.brake(agents.read_ledger(LEDGER), dt.date.today(), str(autonomy().get("on_at") or ""))
     if not why:
         return
     save_json(AUTONOMY, {**autonomy(), "features": False, "brake": f"{dt.date.today()}: {why}"})
@@ -2192,7 +2200,14 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         pr["busy"] = local_work(pr.get("headRefName") or "")
     rules.forget_closed(state, [pr.get("number") for pr in prs])
     ideas = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
-    ideas = backlog.ranked(ideas, backlog.load(BACKLOG))
+    entries, hold = backlog.load(BACKLOG), needs_yes()
+    # An idea of the team's own that joined the list while it worked alone
+    # waits again once that is switched off (by him or by the brake).
+    ideas = [
+        i
+        for i in backlog.ranked(ideas, entries)
+        if not ((e := backlog.find(entries, i["text"])) and e.get("source") in hold and not e.get("approved"))
+    ]
 
     shift = run.get("shift", "night")
     main_sha = git("rev-parse", f"origin/{BASE}")[1]
@@ -4149,7 +4164,7 @@ def cmd_autonomy(args) -> int:
         if why:
             print(f"Not switched on: {why}.")
             return 1
-        save_json(AUTONOMY, {"features": True, "since": dt.date.today().isoformat()})
+        save_json(AUTONOMY, {"features": True, "since": dt.date.today().isoformat(), "on_at": f"{dt.datetime.now():%Y-%m-%d %H:%M}"})
     elif args.what == "features" and args.to == "off":
         save_json(AUTONOMY, {**now, "features": False})
     now = autonomy()

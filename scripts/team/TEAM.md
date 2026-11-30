@@ -47,7 +47,9 @@ Every PR is looked at again right before its job, because the night's list can b
   on this Mac (`rules.rehearsed` reads the ledger). Off is the default.
 - **The brake**: `rules.BRAKE_UNDONE` merges taken back within
   `rules.BRAKE_DAYS` days switch it off again at the next run, with a text.
-  Only Nicola switches it back on.
+  Only Nicola switches it back on. Only what was taken back since the switch
+  went on counts. Switched off (by him or by the brake), ideas of the team's
+  own that already joined the list wait again too.
 - **Trading changes need proof** (`rules.trading_proof`): a change to
   `rules.TRADING_GLOBS` in work the team thought of itself (a reviewer's note,
   a scout idea he did not say yes to, the tester, a job finished on a later

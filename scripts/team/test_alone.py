@@ -47,6 +47,14 @@ class Rules(unittest.TestCase):
         ]
         self.assertIn("2 merged changes were taken back", rules.brake(rows, TODAY))
         self.assertEqual(rules.brake(rows[1:], TODAY), "")
+        # what was taken back before it was switched on does not count
+        at = [{"day": "2026-11-30", "at": "09:00", "what": "undone"}, {"day": "2026-11-30", "at": "11:00", "what": "undone"}]
+        self.assertEqual(rules.brake(at, TODAY, "2026-11-30 10:00"), "")
+        self.assertTrue(rules.brake(at, TODAY, "2026-11-30 09:00"))
+
+    def test_a_mark_moved_after_the_trading_code_is_no_proof(self):
+        self.assertFalse(rules.proof_first([[TEST], [TRADE], [TEST]]))
+        self.assertTrue(rules.proof_first([[TEST], [TRADE], ["src/a.ts"], [TRADE]]))
 
     def test_alone_only_after_an_undo_and_a_rollback_were_tried(self):
         self.assertIn("an undo and a rollback", rules.rehearsed([]))
@@ -103,6 +111,27 @@ class Switch(unittest.TestCase):
         self.switch("on")
         t.from_chat({}, {"notes": []})
         self.assertEqual(self.ideas(), ["From the web"])
+
+    def test_an_unreadable_backlog_vouches_for_no_idea(self):
+        t = self.team
+        job = {"kind": "idea", "title": "Anything"}
+        self.assertTrue(t.his_own(job))  # no backlog yet: the list is his
+        t.BACKLOG.write_text("{broken")
+        self.assertFalse(t.his_own(job))
+        self.assertTrue(t.his_own({"kind": "main", "title": "fix main"}))
+
+    def test_an_undo_still_gets_its_sessions_when_the_money_is_spent(self):
+        t = self.team
+        run = {"spent_before": t.COST_CAP, "cost": 0.0, "shift": "night", "job": {"kind": "idea"}}
+        self.assertIn("was spent", t.session("p", self.home, {}, 1, "x", run)["error"])
+        t.subprocess.Popen = t.subprocess.run = lambda *a, **kw: (_ for _ in ()).throw(OSError("started"))
+        self.addCleanup(importlib.reload, t.subprocess)
+        run["job"] = {"kind": "undo"}
+        try:
+            out = t.session("p", self.home, {}, 1, "x", run)
+        except (OSError, KeyError):  # it got past the cap and began to start one
+            out = {"error": "started"}
+        self.assertNotIn("was spent", out.get("error") or "")
 
     def test_a_file_that_says_anything_but_true_is_no(self):
         for text in ('{"features": "yes"}', '{"features": 1}', "[true]", "junk"):
