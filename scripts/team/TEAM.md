@@ -37,6 +37,25 @@ Every PR is looked at again right before its job, because the night's list can b
 
 `~/.pulse-team/IDEAS.md` holds one idea per line. `- [ ]` is open, `- [x]` is built (merged, or waiting in the pull request named on the line), `- [?]` stopped with a question or a reason written after it. Fix the line and set it back to `[ ]` to try again.
 
+## Decide instead of ask
+
+- The brief (end of this file) tells a builder to make every choice that can
+  be changed later and to list it in `decisions`. They are shown as "Decided
+  for you" on the night page, in the report and in the pull request.
+- It stops (`needs_user`) only for what cannot be taken back or is not its to
+  decide: real money, his data, spending, other people, selling Pulse, a
+  protected file. If a useful part stands without the answer it builds that
+  part and returns `done` with a `question`: the rest becomes an idea of its
+  own, `The rest of: …`, waiting on the list.
+- **One morning of questions a week**: a question about a stopped job is
+  texted on the next Monday at 08:00 (`rules.question_time`), all together.
+  The page and the morning report still say every day what stopped.
+- **An answer in plain words** reopens the idea: the talk session names
+  `{"kind": "answer", "idea": n, "text": …}` for one of the stopped ideas it
+  is shown, the idea goes back to open and the builder reads his answer as a
+  note. The button under a question still works too. Ideas that wait are one
+  line under "Needs you", however old.
+
 ## The backlog
 
 `backlog.py` keeps, next to the idea list, what the team knows about every
