@@ -71,9 +71,9 @@ def session_record(day: str, name: str, text: str) -> dict | None:
     ok = bool(res) and not res.get("is_error") and bool(data)
     if ok:
         outcome = str(data.get("verdict") or data.get("status") or "done")
-    elif "timed out" in text[:200]:
+    elif "[timed out" in text[-300:]:  # the runner's own note ends the output
         outcome = "timeout"
-    elif "stopped" in text[:200]:
+    elif "[stopped" in text[-300:]:
         outcome = "stepped aside"
     else:
         outcome = "error"
@@ -116,8 +116,8 @@ def collect(runs: Path) -> tuple[list[dict], list[dict]]:
                     rec = session_record(day, path.name, path.read_text())
                     if rec:
                         sessions.append(rec)
-            except (OSError, ValueError):
-                continue  # a file cut off midway: that session is not counted
+            except Exception:  # noqa: BLE001 - one odd file must not cost the card
+                continue  # that session is not counted
     return sessions, jobs
 
 
@@ -205,6 +205,11 @@ def card(
     def cost(rows):
         return round(sum(r.get("cost") or 0 for r in rows), 2)
 
+    # Merges are written into the ledger since undo exists. Before that
+    # nothing could be undone, so "0 undone" would claim what nobody counted.
+    tracked = any(r.get("what") in ("merged", "undone") for r in ledger)
+    undone = [r for r in led if r.get("what") == "undone"] if tracked else None
+
     built = [s for s in ses if s["role"] == "builder"]
     # A job is the builder's own when a build of it ran that day (an idea, a
     # red main, an incident). A PR of Nicola's that the team only finished is
@@ -212,6 +217,7 @@ def card(
     own = {(s["day"], s["job"]) for s in built if s["part"] == "build"}
     own_jobs = [j for j in js if (j["day"], j["key"]) in own]
     merged_own = sum(1 for j in own_jobs if j["result"] == "merged")
+    own_cost = cost([s for s in built if (s["day"], s["job"]) in own])
     builder = {
         "sessions": len(built),
         "jobs": len(own),
@@ -221,34 +227,28 @@ def card(
         "fix_rounds": sum(1 for s in built if s["part"] == "fix"),
         "cost": cost(built),
     }
-    builder["cost_per_merge"] = (
-        round(builder["cost"] / merged_own, 2) if merged_own else None
-    )
+    builder["cost_per_merge"] = round(own_cost / merged_own, 2) if merged_own else None
 
     reviews = [s for s in ses if s["role"] == "reviewer"]
-    undone = [r for r in led if r.get("what") == "undone"]
     reviewer = {
         "sessions": len(reviews),
         "passed": sum(1 for s in reviews if s["outcome"] == "pass"),
         "sent_back": sum(1 for s in reviews if s["ok"] and s["outcome"] != "pass"),
-        "failed": sum(1 for s in reviews if not s["ok"]),
+        "failed": sum(1 for s in reviews if s["outcome"] in ("timeout", "error")),
         **{sev: sum(s[sev] for s in reviews) for sev in SEVERITIES},
-        "missed": len(undone),
+        "missed": None if undone is None else len(undone),
         "cost": cost(reviews),
     }
 
     scouted = [s for s in ses if s["role"] == "scout"]
-    ideas = [
-        p
-        for p in props
-        if p.get("kind") == "idea" and str(p.get("key", "")).startswith("market:")
-    ]
+    ideas = [p for p in props if p.get("kind") == "idea" and str(p.get("key", "")).startswith("market:")]
     told = [p for p in ideas if first <= _proposal_day(p, "created") <= last]
     scout = {
         "sessions": len(scouted),
         "failed": sum(1 for s in scouted if not s["ok"]),
         "ideas": len(told),
         "taken": sum(1 for p in told if p.get("state") in ("approved", "consumed")),
+        "put_off": sum(1 for p in told if p.get("state") == "queued"),
         "lost": sum(1 for p in told if p.get("state") == "expired"),
         "cost": cost(scouted),
     }
@@ -264,12 +264,13 @@ def card(
     asked = [p for p in props if first <= _proposal_day(p, "sent_at") <= last]
     team = {
         "merged": sum(1 for j in js if j["result"] == "merged"),
-        "undone": len(undone),
+        "undone": None if undone is None else len(undone),
         "questions": len(asked),
-        "unanswered": sum(1 for p in asked if not p.get("answered_at")),
-        "cost": round(
-            builder["cost"] + reviewer["cost"] + scout["cost"] + talker["cost"], 2
-        ),
+        # One sent this morning is not unanswered yet: only one that ran out.
+        "unanswered": sum(1 for p in asked if p.get("state") == "expired"),
+        "cost": round(builder["cost"] + reviewer["cost"] + scout["cost"] + talker["cost"], 2),
+        # A session that timed out or was stopped left no cost figure.
+        "uncounted": sum(1 for s in ses if s["outcome"] in ("timeout", "stepped aside")),
     }
     return {
         "days": days,
@@ -299,23 +300,27 @@ def line(role: str, c: dict) -> str:
         if r["fix_rounds"]:
             parts.append(_n(r["fix_rounds"], "fix round"))
         if r["cost_per_merge"] is not None:
-            parts.append(f"${r['cost_per_merge']:.2f} a merged change")
+            parts.append(f"${r['cost_per_merge']:.2f} a merged change of its own")
         return ", ".join(parts)
     if role == "reviewer":
         parts = [
             f"{_n(r['sessions'], 'review')}: {r['passed']} passed, {r['sent_back']} sent back"
         ]
         serious = r["blocker"] + r["major"]
-        parts.append(f"{_n(serious, 'serious problem')} and {r['minor']} small found")
+        # Each round is counted: a problem still there at the next review counts again.
+        parts.append(f"{_n(serious, 'serious finding')} and {r['minor']} small over all rounds")
         if r["failed"]:
             parts.append(f"{r['failed']} failed")
-        parts.append(f"{r['missed']} missed (merges undone)")
+        if r["missed"] is not None:
+            parts.append(f"{r['missed']} missed (merges undone)")
         return ", ".join(parts)
     if role == "scout":
         parts = [
             _n(r["sessions"], "look"),
             f"{_n(r['ideas'], 'idea')}: {r['taken']} taken up",
         ]
+        if r["put_off"]:
+            parts.append(f"{r['put_off']} put off")
         if r["lost"]:
             parts.append(f"{r['lost']} lost unanswered")
         if r["failed"]:
@@ -347,11 +352,12 @@ def team_line(c: dict) -> str:
     t = c["team"]
     asked = _n(t["questions"], "question") + " to you"
     if t["unanswered"]:
-        asked += f" ({t['unanswered']} unanswered)"
-    return (
-        f"{_n(t['merged'], 'change')} merged, {t['undone']} undone, {asked}, "
-        f"${t['cost']:.2f} usage"
-    )
+        asked += f" ({t['unanswered']} ran out unanswered)"
+    undone = "" if t["undone"] is None else f"{t['undone']} undone, "
+    usage = f"${t['cost']:.2f} usage"
+    if t["uncounted"]:
+        usage += f" (without {_n(t['uncounted'], 'session')} that left no figure)"
+    return f"{_n(t['merged'], 'change')} merged, {undone}{asked}, {usage}"
 
 
 def as_text(week: dict, month: dict) -> str:

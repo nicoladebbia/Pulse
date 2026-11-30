@@ -50,6 +50,7 @@ class OneSession(unittest.TestCase):
     def test_a_session_that_left_no_report_is_a_failure_with_its_reason(self):
         for text, outcome in (
             ("\n[timed out after 75 min]", "timeout"),
+            ('{"type":"system"}\n' * 50 + "\n[timed out after 30 min]", "timeout"),
             ("\n[stopped: paused from Telegram]", "stepped aside"),
             ("API Error: 529 Overloaded", "error"),
             (closing({"status": "done"}, error=True), "error"),
@@ -97,6 +98,7 @@ class FromTheFolders(unittest.TestCase):
                 [
                     {"kind": "idea", "key": "market:x", "state": "consumed", "created": "2026-11-25T02:33", "sent_at": "2026-11-25T08:00", "answered_at": "2026-11-25T09:00"},
                     {"kind": "idea", "key": "market:y", "state": "expired", "created": "2026-11-25T02:33", "sent_at": "2026-11-26T08:00"},
+                    {"kind": "idea", "key": "market:z", "state": "queued", "created": "2026-11-25T02:33"},
                     {"kind": "question", "key": "idea-b", "state": "sent", "created": "2026-11-29T02:40", "sent_at": "2026-11-29T08:00"},
                 ]
             )
@@ -120,12 +122,15 @@ class FromTheFolders(unittest.TestCase):
         )
         r = week["reviewer"]
         self.assertEqual((r["sessions"], r["passed"], r["sent_back"], r["major"], r["minor"], r["missed"]), (3, 2, 1, 1, 1, 1))
-        self.assertEqual(week["scout"]["ideas"], 2)
-        self.assertEqual((week["scout"]["taken"], week["scout"]["lost"]), (1, 1))
+        self.assertEqual(week["scout"]["ideas"], 3)
+        s = week["scout"]
+        self.assertEqual((s["taken"], s["put_off"], s["lost"]), (1, 1, 1))
         self.assertEqual(week["talker"], {"sessions": 2, "answered": 1, "failed": 1, "cost": 0.1})
         # The PR that was only finished counts for the team, not the builder.
         self.assertEqual(week["team"]["merged"], 2)
-        self.assertEqual((week["team"]["undone"], week["team"]["questions"], week["team"]["unanswered"]), (1, 3, 2))
+        t = week["team"]
+        # The question sent yesterday can still be answered: only one ran out.
+        self.assertEqual((t["undone"], t["questions"], t["unanswered"], t["uncounted"]), (1, 3, 1, 0))
         self.assertEqual(month["builder"]["jobs"], 4)  # the month reaches back to the 10th
         self.assertEqual(month["team"]["merged"], 3)
 
@@ -133,8 +138,8 @@ class FromTheFolders(unittest.TestCase):
         agents.note(self.home / "ledger.jsonl", {"what": "undone", "pr": "12"}, dt.datetime(2026, 11, 30, 10))
         week, month = agents.build(self.home, TODAY)
         text = agents.as_text(week, month)
-        self.assertIn("The team, last 7 days: 2 changes merged, 1 undone, 3 questions to you (2 unanswered), $", text)
-        self.assertIn("• 7 days: 3 jobs, 1 merged, 1 handed back to you, 1 failed, 1 fix round, $10.50 a merged change", text)
+        self.assertIn("The team, last 7 days: 2 changes merged, 1 undone, 3 questions to you (1 ran out unanswered), $", text)
+        self.assertIn("• 7 days: 3 jobs, 1 merged, 1 handed back to you, 1 failed, 1 fix round, $10.50 a merged change of its own", text)
         self.assertIn("Watch out: passed a change that was undone later", text)
         self.assertIn("Telegram agent\n• 7 days: no work", text)
         page = agents.as_html(week, month)
@@ -143,7 +148,12 @@ class FromTheFolders(unittest.TestCase):
 
     def test_an_empty_folder_gives_an_empty_card_not_an_error(self):
         week, _ = agents.build(self.home / "nowhere", TODAY)
-        self.assertEqual(week["team"], {"merged": 0, "undone": 0, "questions": 0, "unanswered": 0, "cost": 0})
+        self.assertEqual(
+            week["team"],
+            {"merged": 0, "undone": None, "questions": 0, "unanswered": 0, "cost": 0, "uncounted": 0},
+        )
+        # Nothing was ever written about merges: the card does not say "0 undone".
+        self.assertNotIn("undone", agents.as_text(week, week))
         self.assertEqual(agents.line("builder", week), "no work")
 
     def test_few_jobs_raise_no_flag_and_many_stops_do(self):
