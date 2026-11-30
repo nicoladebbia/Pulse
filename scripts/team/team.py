@@ -60,6 +60,7 @@ GIT_GLOBAL_DIR = Path.home() / ".config/git"
 DB_COPY = HOME / "db/pulse-copy.db"  # tonight's copy of the live database
 DB_JOB = HOME / "db/job.db"  # what sessions use; a fresh clone of the copy per job
 IDEAS = HOME / "IDEAS.md"
+UNDO_DIR = HOME / "undo"  # one file for each undo that was asked for
 LEDGER = HOME / "ledger.jsonl"  # what the scorecard counts beside the run folders
 PAGE_URL = HOME / "page-url.txt"  # the artifact the nightly page is published to
 MARKET = HOME / "market.json"  # the living map of products like Pulse
@@ -1282,6 +1283,7 @@ def land(
         res["reasons"].append(f"merge failed: {out[-200:]}")
         return ""
     res["result"] = "merged"
+    note_merge(res["pr"], title, "team")
     extra = "".join(f"\n- Not checked: {x}" for x in res.get("not_verified") or [])
     gh(
         "pr",
@@ -1294,6 +1296,83 @@ def land(
     if branch.startswith(rules.TEAM_PREFIXES):  # the team's own branch: tidy up
         git("push", "origin", "--delete", branch)
     return ""
+
+
+def merge_commit(pr) -> str:
+    """The commit on main that merged this pull request, or ''."""
+    try:
+        view = gh_json("pr", "view", str(pr), "--json", "mergeCommit")
+    except (RuntimeError, ValueError):
+        return ""
+    return str((view.get("mergeCommit") or {}).get("oid") or "")
+
+
+def note_merge(pr, title: str, by: str) -> None:
+    """Write a merge into the ledger with its commit: what an undo takes back.
+    Never fails the merge it notes."""
+    with contextlib.suppress(Exception):
+        agents.note(
+            LEDGER,
+            {"what": "merged", "pr": str(pr), "sha": merge_commit(pr), "title": title[:120], "by": by},
+        )
+
+
+def merged_lately(limit: int = 15) -> list[tuple[int, str]]:
+    """(number, title) of the merges the team's ledger holds, newest first,
+    without the ones taken back since. Titles are the owner's or the team's."""
+    rows = agents.read_ledger(LEDGER)
+    gone = {str(r.get("pr")) for r in rows if r.get("what") == "undone"}
+    out, seen = [], set()
+    for r in reversed(rows):
+        pr = str(r.get("pr") or "")
+        if r.get("what") == "merged" and pr.isdigit() and pr not in gone and pr not in seen:
+            seen.add(pr)
+            out.append((int(pr), str(r.get("title") or "")))
+    return out[:limit]
+
+
+def undo_jobs() -> list[dict]:
+    """The undos that were asked for and are not done yet, oldest first."""
+    jobs = []
+    for path in sorted(UNDO_DIR.glob("*.json")) if UNDO_DIR.is_dir() else []:
+        req = load_json(path, {})
+        job = rules.undo_job({**req, "file": str(path)}) if isinstance(req, dict) else None
+        if job:
+            jobs.append(job)
+        else:
+            path.unlink(missing_ok=True)  # not a request: it would wait for ever
+    return jobs
+
+
+def revert_merge(wt: Path, sha: str) -> str:
+    """Take the merge `sha` back with one new commit in `wt`. '' or why not."""
+    parents = git("rev-list", "--parents", "-n", "1", sha, cwd=wt)[1].split()
+    args = ["-m", "1"] if len(parents) > 2 else []
+    code, out = git("revert", "--no-edit", *args, sha, cwd=wt)
+    if code == 0:
+        return ""
+    conflict = bool(git("diff", "--name-only", "--diff-filter=U", cwd=wt)[1].strip())
+    git("revert", "--abort", cwd=wt)
+    if not conflict:
+        return f"git could not reverse it ({out.strip()[-160:] or 'no reason given'})"
+    return (
+        "later changes build on it, so it cannot be taken back as it is: "
+        "that needs a hand (or a fix on top instead)"
+    )
+
+
+def revert_gap(wt: Path, files: list) -> str:
+    """'' when the revert commit touches every file the pull request changed.
+    A pull request merged commit by commit (a rebase merge) has no single
+    commit to reverse: reverting its last one would take back only a part."""
+    changed = set(git("diff", "--name-only", "HEAD~1", "HEAD", cwd=wt)[1].split("\n"))
+    missed = [f for f in files if isinstance(f, str) and f not in changed]
+    if not missed:
+        return ""
+    return (
+        f"reversing its merge commit would leave {len(missed)} of its files as they are "
+        f"({', '.join(missed[:3])}): it was merged commit by commit, so it needs a hand"
+    )
 
 
 def do_job(job: dict, res: dict, run: dict) -> None:
@@ -1320,6 +1399,29 @@ def do_job(job: dict, res: dict, run: dict) -> None:
             # its pull request came to be open.
             res["reasons"] += gate_violations(wt, base, trading=True)
         hands_off = bool(res["reasons"])
+    elif kind == "undo":
+        # No builder: the runner itself takes the merge back with one commit.
+        # That commit then goes the way of every change (checks, an
+        # independent review, the gate, CI), so an undo cannot merge what a
+        # normal job could not.
+        branch = f"{rules.UNDO_PREFIX}{job['undo']}-{dt.date.today():%m%d}"
+        request = (
+            f"Take back pull request #{job['undo']} (merge commit {job['sha'][:12]}): the change "
+            "must be exactly its reverse and nothing else, and Pulse must work without it"
+        )
+        wt = make_worktree(base, branch)
+        res["wt"], res["branch"] = str(wt), branch
+        why = revert_merge(wt, job["sha"]) or revert_gap(wt, job.get("files") or [])
+        if why:
+            res["result"] = "needs_user"
+            res["reasons"].append(why)
+            return
+        built = res["built"] = True
+        body = (
+            f"Takes back #{job['undo']} with one revert commit of `{job['sha'][:12]}`, because "
+            "Nicola asked for it.\n\nMade by the Pulse team's runner, with no session writing code."
+        )
+        res["summary"] = f"Takes back #{job['undo']}."
     else:
         stamp = dt.date.today().strftime("%m%d")
         if kind == "main":
@@ -1462,6 +1564,12 @@ def do_job(job: dict, res: dict, run: dict) -> None:
             res["result"] = "needs_user"
             res["reasons"] += [short, *more]
             return
+        if kind == "undo":
+            # An undo is the exact reverse or nothing: no session adds to it.
+            res["result"] = "needs_user"
+            res["reasons"] += [f"the undo did not pass as it is: {short}", *more]
+            keep_work(job, res, wt, branch, base, title, body, built)
+            return
         if rounds >= MAX_FIX_ROUNDS:
             res["result"] = "blocked"
             res["reasons"] += [
@@ -1596,6 +1704,15 @@ def after_job(job: dict, res: dict, state: dict) -> None:
         rules.hold(state, job["key"], held, dt.datetime.now())
     else:
         rules.release(state, job["key"])
+    undone = rules.undone_by(job.get("head") or "") if job["kind"] == "pr" else job.get("undo")
+    if job["kind"] == "undo" and not waits:
+        # Over, however it ended: asked again it starts again.
+        Path(job.get("file") or UNDO_DIR / "none").unlink(missing_ok=True)
+    if undone and result == "merged":
+        # Also when the undo's pull request was finished on a later night, as
+        # an open pull request like any other.
+        agents.note(LEDGER, {"what": "undone", "pr": str(undone), "by_pr": str(res.get("pr") or "")})
+        gh("pr", "comment", str(undone), "--body", f"Taken back by #{res.get('pr')} at Nicola's request.")
     if job["kind"] == "incident" and not waits:
         # Over, however it ended: its trigger goes. (While it waits the trigger
         # stays, and the next turn takes the job up again.)
@@ -1620,7 +1737,7 @@ def after_job(job: dict, res: dict, state: dict) -> None:
             )
         else:
             rules.clear_attempt(state, key)
-    elif stopped and job["kind"] not in ("idea", "incident"):
+    elif stopped and job["kind"] not in ("idea", "incident", "undo"):
         rules.record_attempt(state, job["key"], job.get("sha") or "", result)
     if job["kind"] != "idea" or not IDEAS.exists():
         return
@@ -1724,7 +1841,9 @@ def locked_run(args, started: dt.datetime, scheduled: bool) -> int:
             night,
             state,
             paused=paused(),
-            incident=bool(incidents(state)),
+            # An undo that waits is taken at the next hourly turn, like a
+            # serious problem: at any hour, and not stepping aside.
+            incident=bool(incidents(state)) or bool(undo_jobs()),
             active=owner_active(),
             day_budget=DAY_MIN,
         )
@@ -1943,7 +2062,10 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         # ran the same checks on that commit (checks.sh follows ci.yml), so
         # its pass is enough for light work; the night still checks here.
         main_ok = known = True
-    if not main_ok and shift == "night":
+    only_undo = (args.only or "").startswith("undo-")
+    if only_undo and not main_ok:
+        known = False  # an undo asked for by name does not wait an hour for main's checks
+    if not main_ok and shift == "night" and not only_undo:
         log(f"checking {BASE} ({main_sha[:7]})")
         wt = make_worktree(f"origin/{BASE}", None)
         run["job"], run["yielded"] = CHECKING_MAIN, ""
@@ -1985,11 +2107,13 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         shift=shift,
     )
     report["skipped"] += skipped
+    # An undo comes before everything, a red main included: it may be the fix.
+    jobs = undo_jobs() + jobs
     if args.only:
         jobs = [j for j in jobs if j["key"] == args.only or j["kind"] == args.only]
     # An incident is never one of the "more": the limit is for the other work.
-    urgent = [j for j in jobs if j["kind"] == "incident"]
-    rest = [j for j in jobs if j["kind"] != "incident"]
+    urgent = [j for j in jobs if j["kind"] in ("incident", "undo")]
+    rest = [j for j in jobs if j["kind"] not in ("incident", "undo")]
     later, jobs = rest[args.max_jobs :], urgent + rest[: args.max_jobs]
     if later:
         report["notes"].append(
@@ -2739,9 +2863,15 @@ The actions you may name (`actions`, an empty list when he only asked something)
   looked into in the code.
 - {"kind": "idea", "text": "<one sentence>"}: something for the list, for a night.
   Use it when he says it can wait or is only thinking aloud.
+- {"kind": "undo", "pr": <number>}: take back a pull request that was merged
+  (only one of the merged pull requests listed below). The team makes
+  the reverse change, checks it and merges it.
+- {"kind": "rollback"}: put the previous version of the app back on this Mac,
+  when the installed one misbehaves. It does not change the code: name an undo
+  as well when he wants the change gone.
 - {"kind": "pause"} / {"kind": "resume"}: stop or restart the team.
 
-Merges, a release and settings are never done at once: the runner refuses what
+Merges, an undo, a rollback, a release and settings are never done at once: the runner refuses what
 may not be done and shows him one plan with a button, and nothing of it happens
 before he presses it. So do not ask him "are you sure" yourself, and do not say
 it is done: say the plan follows.
@@ -2923,6 +3053,12 @@ def talk_context(cards: list[dict], problem: str, switches: dict | None, facts: 
                 + ("can be merged" if not why else f"cannot be merged from here: {why}")
                 + (f" ({'; '.join(marks)})" if marks else "")
             )
+    merged = merged_lately()
+    lines.append(
+        "Pull requests merged lately, newest first (the only ones an undo may name): "
+        + ("; ".join(f"#{n} {t[:70]}" for n, t in merged) if merged else "none on record")
+    )
+    lines.append(f"The Pulse installed on this Mac is v{installed_version() or ' unknown'}.")
     if facts.get("last"):
         new = facts.get("new")
         lines.append(
@@ -3093,6 +3229,7 @@ def merge_step(step: dict) -> tuple[bool, str]:
     code, out = gh("pr", "merge", str(number), "--merge", "--match-head-commit", sha)
     if code != 0:
         return False, f"#{number}: GitHub refused the merge ({out.strip()[-120:]})."
+    note_merge(number, card["title"], "text")
     note = (
         " It changes the team's own code: the new version runs after the next install at the Mac."
         if card.get("team_code")
@@ -3170,7 +3307,32 @@ def resume_step(_step: dict) -> tuple[bool, str]:
     return True, "The team is back at work."
 
 
+def undo_step(step: dict) -> tuple[bool, str]:
+    number = step.get("pr")
+    if not isinstance(number, int) or isinstance(number, bool):
+        return False, "An undo without its pull request: not done."
+    if paused():
+        return False, f"#{number} not taken back: the team is paused."
+    if not spawn(["undo", str(number), "--tell"], "talk.log"):
+        return False, f"I could not start taking back #{number}."
+    return True, f"Taking back #{number} now: checks and a review first, then I text you how it ended."
+
+
+def rollback_step(step: dict) -> tuple[bool, str]:
+    now, back, why = rollback_plan()
+    if why:
+        return False, f"Not rolled back: {why}."
+    if step.get("to") and step["to"] != back:
+        # He tapped a plan that named another version.
+        return False, f"Not rolled back: the plan said {step['to']}, but it would now be {back}. Ask again."
+    if not spawn(["rollback", "--tell"], "talk.log"):
+        return False, "I could not start the rollback."
+    return True, f"Putting {back} back in place of v{now}; I text you when it is installed."
+
+
 PLAN_STEPS = {
+    "undo": undo_step,
+    "rollback": rollback_step,
     "merge": merge_step,
     "setting": setting_step,
     "release": release_step,
@@ -3234,9 +3396,10 @@ def release_outcome(tag: str) -> str:
         time.sleep(RELEASE_POLL_S)
 
 
-def install_release(tag: str) -> str:
+def install_release(tag: str, app: Path | None = None) -> str:
     """Install the built release with the tag's own install script. '' when
-    it went through, else what went wrong."""
+    it went through, else what went wrong. With `app` (a rollback) the script
+    installs that copy of the app instead of downloading the latest release."""
     deadline = time.monotonic() + FETCHER_WAIT_MIN * 60
     while fetcher_running():  # never swap the app under a briefing or a trading run
         if time.monotonic() > deadline:
@@ -3248,10 +3411,18 @@ def install_release(tag: str) -> str:
     code, out = git("worktree", "add", "--detach", str(wt), f"refs/tags/{tag}")
     if code != 0:
         return f"I could not check out {tag} ({out[-120:]})"
+    script = wt / "scripts" / "install-app.sh"
+    if not script.is_file():
+        git("worktree", "remove", "--force", str(wt))
+        return f"{tag} has no install script"
+    if app is not None and 'SRC="$1"' not in script.read_text():
+        git("worktree", "remove", "--force", str(wt))
+        # It would ignore the copy and download the newest release again.
+        return f"the install script of {tag} cannot install a given copy of the app"
     was_open = app_running()
     try:
         code, out, err = sh(
-            ["bash", str(wt / "scripts" / "install-app.sh")], cwd=wt, timeout=20 * 60
+            ["bash", str(script), *([str(app)] if app is not None else [])], cwd=wt, timeout=20 * 60
         )
     finally:
         git("worktree", "remove", "--force", str(wt))
@@ -3260,6 +3431,123 @@ def install_release(tag: str) -> str:
     if code != 0:
         return f"the install script stopped ({(out + err).strip()[-160:]})"
     return ""
+
+
+INSTALLED_APP = Path("/Applications/Pulse.app")
+
+
+def installed_version() -> str:
+    """The version of the Pulse app in /Applications, or ''."""
+    try:
+        with open(INSTALLED_APP / "Contents/Info.plist", "rb") as f:
+            return str(plistlib.load(f).get("CFBundleShortVersionString") or "")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return ""
+
+
+def rollback_plan() -> tuple[str, str, str]:
+    """(installed version, the release to go back to, why not): the last is ''
+    when going back is safe."""
+    now = installed_version()
+    if not now:
+        return "", "", "the installed Pulse could not be read"
+    try:
+        releases = gh_json("release", "list", "--limit", "50", "--json", "tagName,isDraft,isPrerelease")
+    except (RuntimeError, ValueError):
+        return now, "", "GitHub could not be asked for the releases"
+    tags = [r.get("tagName", "") for r in releases if not r.get("isDraft") and not r.get("isPrerelease")]
+    back = rules.previous_version(tags, now)
+    if not back:
+        return now, "", f"there is no release older than v{now}"
+    git("fetch", "origin", "--tags", timeout=120)
+    code, changed = git("diff", "--name-only", f"refs/tags/{back}", f"refs/tags/v{now}", "--", "migrations")
+    if code != 0:
+        return now, back, f"I could not compare {back} with v{now}"
+    if changed.strip():
+        # The installed app has already changed the database's shape. An older
+        # app would open a database it does not know.
+        n = len(changed.split())
+        return now, back, (
+            f"v{now} changed the shape of Pulse's database ({n} migration file{'s' if n != 1 else ''}), "
+            f"and {back} cannot read that. Undo the change instead and release again"
+        )
+    return now, back, ""
+
+
+def cmd_rollback(args) -> int:
+    """Put the release before the installed one back on this Mac."""
+    try:
+        return roll_back(args)
+    except Exception as e:  # noqa: BLE001 - he was promised a text about how it ended
+        said = f"Not rolled back: it broke off ({type(e).__name__}). Pulse on this Mac may need a look."
+        print(said)
+        if getattr(args, "tell", False):
+            chat.send(said, serious=True)
+        return 1
+
+
+def roll_back(args) -> int:
+    now, back, why = rollback_plan()
+    if why:
+        print(f"Not rolled back: {why}.")
+        return 1
+    if args.dry:
+        print(f"Would put {back} back in place of v{now}. Nothing was changed.")
+        return 0
+    with tempfile.TemporaryDirectory(dir=HOME) as tmp:
+        code, out = gh("release", "download", back, "--pattern", "*.app.tar.gz", "--dir", tmp, timeout=600)
+        packed = sorted(Path(tmp).glob("*.app.tar.gz"))
+        if code != 0 or not packed:
+            print(f"Not rolled back: {back} could not be downloaded ({out[-160:]}).")
+            return 1
+        if sh(["tar", "-xzf", str(packed[0]), "-C", tmp], cwd=HOME, timeout=300)[0] != 0:
+            print(f"Not rolled back: {back} could not be unpacked.")
+            return 1
+        err = install_release(back, Path(tmp) / "Pulse.app")
+    if err:
+        print(f"Not rolled back: {err}.")
+        return 1
+    agents.note(LEDGER, {"what": "rolled_back", "from": f"v{now}", "to": back})
+    said = f"Pulse on this Mac is back on {back} (it was v{now}). Its Update button will offer v{now} again: leave it until a fixed version is out."
+    print(said)
+    if getattr(args, "tell", False):
+        chat.send(said, serious=True)
+    return 0
+
+
+def cmd_undo(args) -> int:
+    """Take back a merged pull request: `team.py undo 69`. The revert goes the
+    way of every change (checks, review, gate, CI) and merges by itself."""
+    def out(text: str, code: int) -> int:
+        print(text)
+        if getattr(args, "tell", False):
+            chat.send(text, serious=True)
+        return code
+
+    n = args.pr
+    try:
+        view = gh_json("pr", "view", str(n), "--json", "state,title,mergeCommit,baseRefName,files")
+        open_prs = gh_json("pr", "list", "--state", "open", "--limit", "50", "--json", "number,headRefName")
+    except (RuntimeError, ValueError):
+        return out(f"#{n} could not be looked up on GitHub.", 1)
+    sha = str((view.get("mergeCommit") or {}).get("oid") or "")
+    if view.get("state") != "MERGED" or view.get("baseRefName") != BASE or not sha:
+        return out(f"#{n} was not merged into {BASE}, so there is nothing to take back.", 1)
+    if any(r.get("what") == "undone" and r.get("pr") == str(n) for r in agents.read_ledger(LEDGER)):
+        return out(f"#{n} was already taken back.", 1)
+    for pr in open_prs if isinstance(open_prs, list) else []:
+        if rules.undone_by(pr.get("headRefName") or "") == n:
+            return out(f"#{n} is already being taken back by #{pr.get('number')}; the team finishes that one at its next turn.", 1)
+    UNDO_DIR.mkdir(parents=True, exist_ok=True)
+    files = [f.get("path") for f in view.get("files") or [] if isinstance(f, dict) and f.get("path")]
+    save_json(UNDO_DIR / f"{n}.json", {"pr": n, "sha": sha, "title": view.get("title") or "", "files": files})
+    if args.later:
+        print(f"Noted: #{n} is taken back at the team's next turn.")
+        return 0
+    run = argparse.Namespace(
+        only=f"undo-{n}", max_jobs=1, no_merge=False, scheduled=False, tell=getattr(args, "tell", False)
+    )
+    return cmd_run(run)
 
 
 CHECKS_WAIT_MIN = 75  # for main's checks before a tag
@@ -3431,7 +3719,17 @@ def answer_text(line, text: str) -> None:
         line.say("I could not answer that just now. Try again in a minute.")
         return
     reply = str(res["data"].get("reply") or "").strip() or "Done."
-    plan = rules.talk_plan(res["data"].get("actions"), cards, paused(), switches, LABEL)
+    acts = res["data"].get("actions")
+    kinds = {a.get("kind") for a in acts if isinstance(a, dict)} if isinstance(acts, list) else set()
+    plan = rules.talk_plan(
+        acts,
+        cards,
+        paused(),
+        switches,
+        LABEL,
+        merged=dict(merged_lately()),
+        rollback=rollback_plan() if "rollback" in kinds else None,
+    )
     busy, extra = team_busy(), []
     for act in plan["now"]:
         extra.append(do_now(act, busy))
@@ -3636,6 +3934,15 @@ def main() -> int:
         ("agents", cmd_agents),
     ):
         sub.add_parser(name).set_defaults(fn=fn)
+    u = sub.add_parser("undo", help="take back a merged pull request (checks, review, merge)")
+    u.add_argument("pr", type=int)
+    u.add_argument("--later", action="store_true", help="only note it; the next turn does it")
+    u.add_argument("--tell", action="store_true", help="text Nicola how it ended")
+    u.set_defaults(fn=cmd_undo)
+    rb = sub.add_parser("rollback", help="put the release before the installed one back")
+    rb.add_argument("--dry", action="store_true", help="only say what would happen")
+    rb.add_argument("--tell", action="store_true")
+    rb.set_defaults(fn=cmd_rollback)
     i = sub.add_parser("idea")
     i.add_argument("text", nargs="+")
     i.set_defaults(fn=cmd_idea)

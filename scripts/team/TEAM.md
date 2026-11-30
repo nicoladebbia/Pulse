@@ -116,6 +116,31 @@ The runner turns it into one job: a builder on a new branch from the latest `mai
 
 Limits, so one broken night cannot become a storm: one job per problem per day, two incident jobs a day at most, and a trigger older than a day is thrown away (what was thrown away and why is on the page under "Left alone"). The work on a serious problem is not held back by the night's time budget or by Nicola working, only by `pause`. `team.py incidents off` makes the watch only text again (`on` lifts it); `team.py incident "what is wrong" --logs` queues a problem by hand, with the end of the logs.
 
+## Taking things back
+
+- **Undo** (`team.py undo <pr> [--later]`, or "undo #69" in Telegram, which is a
+  plan he taps first): the runner itself reverts the merge commit of a pull
+  request that was merged into main, on a `fix/night-undo-<pr>-<date>` branch.
+  No session writes code. The revert then goes the way of every change (checks,
+  an independent review, the gate, CI) and merges by itself. An undo comes
+  before every other job, a red main included, and does not wait for main's
+  checks. If later work builds on the change the revert does not apply and the
+  job stops for Nicola; so does an undo the checks or the reviewer do not pass
+  (no session ever adds code to a revert) and one whose pull request was
+  merged commit by commit (reversing its last commit would take back a part).
+  The trading gate does not hold an undo back: it is Nicola's own request,
+  not a change the team started. From Telegram only a merge in the team's
+  ledger can be named (older ones: `team.py undo <pr>` in a terminal), the
+  plan shows its title, and an undo never shares a plan with a release. Requests wait in `~/.pulse-team/undo/`; the ledger
+  notes `undone`, which the scorecard counts against the reviewer who passed
+  the change.
+- **Rollback** (`team.py rollback [--dry]`, or "roll back" in Telegram, also a
+  plan): puts the release right below the installed one back into
+  /Applications with that tag's own install script. It refuses when the
+  installed version changed `migrations/` since then (an older app cannot read
+  the newer database): undo the change and release again instead. It changes no
+  code, and never goes into one plan with a release.
+
 ## Safety while it runs
 
 - Sessions work in a worktree of their own, `.claude/worktrees/team-job`, made fresh for every job and removed when it ends; the main checkout is never touched.

@@ -52,7 +52,9 @@ CI_PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 # Branches the team makes for its own work. A red main is fixed on MAIN_FIX_PREFIX.
 MAIN_FIX_PREFIX = "fix/night-main-"
 INCIDENT_PREFIX = "fix/night-incident-"
-TEAM_PREFIXES = (MAIN_FIX_PREFIX, INCIDENT_PREFIX, "feat/night-")
+# An undo: the team takes back a change it merged, on a branch of its own.
+UNDO_PREFIX = "fix/night-undo-"
+TEAM_PREFIXES = (MAIN_FIX_PREFIX, INCIDENT_PREFIX, UNDO_PREFIX, "feat/night-")
 
 IDEA_LINE = re.compile(r"^(\s*[-*]\s+)(?:\[( |x|X|\?)\]\s+)?(\S.*)$")
 
@@ -640,8 +642,8 @@ def yield_reason(
     of main, which only `pause` stops."""
     if paused:
         return "paused from Telegram"
-    if kind in ("incident", "check"):
-        return ""
+    if kind in ("incident", "check", "undo"):
+        return ""  # an undo was asked for by Nicola: only his pause stops it
     if incident:
         return "a serious problem came first"
     if shift == "day" and active:
@@ -966,7 +968,7 @@ def parse_chat(text: str) -> tuple[str, str]:
 # main, the installed app or how Pulse trades is only ever a plan: nothing of
 # it happens before Nicola pressed the button under it.
 
-TALK_ACTIONS = ("merge", "task", "idea", "pause", "resume", "release", "setting")
+TALK_ACTIONS = ("merge", "task", "idea", "pause", "resume", "release", "setting", "undo", "rollback")
 TALK_MAX_ACTIONS = 20
 PLAN_MAX = 10  # steps in one plan: all of them must fit in the text he sees
 PLAN_TITLE = 90
@@ -1062,7 +1064,13 @@ def switch_value(value) -> str:
 
 
 def talk_plan(
-    actions, cards: list[dict], paused: bool, switches: dict | None = None, label: str = ""
+    actions,
+    cards: list[dict],
+    paused: bool,
+    switches: dict | None = None,
+    label: str = "",
+    merged: dict | None = None,
+    rollback: tuple | None = None,
 ) -> dict:
     """What a talk session's actions come to: `confirm` (the steps of one plan,
     carried out only after a tap: merge, release, setting; each with the `line`
@@ -1121,6 +1129,41 @@ def talk_plan(
                 },
                 name,
             )
+        elif kind == "undo":
+            number = a.get("pr")
+            if not isinstance(number, int) or isinstance(number, bool) or ("undo", number) in seen:
+                continue
+            seen.add(("undo", number))
+            if paused:
+                plan["refused"].append(f"undo #{number}: the team is paused")
+            elif merged is not None and number not in merged:
+                # Only what he can read the name of: a guessed number would
+                # take back the wrong change.
+                plan["refused"].append(f"undo #{number}: not among the pull requests merged lately")
+            else:
+                title = f" \"{str(merged[number])[:60]}\"" if merged else ""
+                confirm(
+                    {
+                        "kind": "undo",
+                        "pr": number,
+                        "line": f"Take back #{number}{title}: a new pull request that reverses it, checked and merged by the team",
+                    },
+                    f"undo #{number}",
+                )
+        elif kind == "rollback":
+            if ("rollback",) in seen:
+                continue
+            seen.add(("rollback",))
+            now, back, why = rollback or ("", "", "")
+            if why:
+                plan["refused"].append(f"the rollback: {why}")
+                continue
+            line = (
+                f"Put {back} back on this Mac in place of v{now}"
+                if now and back
+                else "Put the previous version of Pulse back on this Mac"
+            )
+            confirm({"kind": "rollback", "line": line, "to": back}, "the rollback")
         elif kind == "release":
             if ("release",) in seen:
                 continue
@@ -1154,7 +1197,17 @@ def talk_plan(
             seen.add((kind,))
             plan["now"].append({"kind": kind})
     # A release comes after the merges it should carry, whatever order was named.
-    order = {"resume": 0, "release": 2}
+    kinds = {s["kind"] for s in plan["confirm"]}
+    if {"rollback", "release"} <= kinds:
+        # One puts a newer app on this Mac and the other an older one.
+        plan["confirm"] = [s for s in plan["confirm"] if s["kind"] != "rollback"]
+        plan["refused"].append("the rollback: not together with a release, say which one")
+    if {"undo", "release"} <= kinds:
+        # The undo takes an hour of checks and review; a release tagged now
+        # would ship the very change he wants gone.
+        plan["confirm"] = [s for s in plan["confirm"] if s["kind"] != "release"]
+        plan["refused"].append("the release: not together with an undo. Ask for it once the undo is merged")
+    order = {"resume": 0, "release": 2, "rollback": 2}
     plan["confirm"].sort(key=lambda s: order.get(s["kind"], 1))
     return plan
 
@@ -1182,6 +1235,42 @@ def plan_fresh(p: dict, now: dt.datetime) -> bool:
     return now - answered <= dt.timedelta(minutes=PLAN_FRESH_MIN) and answered - sent <= dt.timedelta(
         minutes=PLAN_OPEN_MIN
     )
+
+
+def undo_job(req: dict) -> dict | None:
+    """The job for one undo that was asked for, or None when the request does
+    not name a merged pull request and its merge commit."""
+    pr, sha = req.get("pr"), str(req.get("sha") or "")
+    if not isinstance(pr, int) or isinstance(pr, bool) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return None
+    return {
+        "kind": "undo",
+        "key": f"undo-{pr}",
+        "title": f"Undo #{pr}: {str(req.get('title') or '').strip()[:120]}".rstrip(": "),
+        "undo": pr,
+        "sha": sha,
+        "files": [f for f in req.get("files") or [] if isinstance(f, str)],
+        "file": str(req.get("file") or ""),
+    }
+
+
+def undone_by(branch: str) -> int | None:
+    """The pull request an undo branch takes back, or None for any other branch."""
+    m = re.fullmatch(re.escape(UNDO_PREFIX) + r"(\d+)-\d{4}", branch)
+    return int(m.group(1)) if m else None
+
+
+def previous_version(tags: list[str], installed: str) -> str:
+    """The release right below the installed one, as its tag; '' when there is
+    none or the installed version cannot be read."""
+
+    def parse(t: str):
+        m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(t).strip())
+        return tuple(map(int, m.groups())) if m else None
+
+    now = parse(installed)
+    older = [v for v in map(parse, tags) if v and now and v < now]
+    return "v{}.{}.{}".format(*max(older)) if older else ""
 
 
 def next_version(tags: list[str]) -> str:
