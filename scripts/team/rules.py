@@ -175,6 +175,44 @@ def trading_proof(commits: list[list[str]], said: str, reviewer_ok) -> str:
     return ""
 
 
+def release_alone(merged: int, new, main_ok: bool, released: str, today: str, paused: bool) -> str:
+    """'' when the team may release by itself after this night, else why not.
+    `merged` are the night's own merges, `new` the commits on main since the
+    last release, `released` the day of its last own release."""
+    if paused:
+        return "the team is paused"
+    if not merged:
+        return "the night merged nothing"
+    if not main_ok:
+        return "main is not known to pass its checks"
+    if not new:
+        return "main has nothing new since the last release"
+    if released == today:
+        return "one release a day, and today's is out"
+    return ""
+
+
+BRIEFING_FAILS = 3  # tries not made in a row (one an hour) before the release is blamed
+
+
+def briefing_since(events: list[tuple] | None, since: dt.datetime, now: dt.datetime, wait_h: int = 36) -> str:
+    """How the briefings after a release went, from Pulse's log
+    (`watch.read_events`): 'done' (one was made), 'failed' (BRIEFING_FAILS
+    tries were not made and none was: one try not made is routine, a Mac
+    without network at 08:00 gets another the next hour), 'wait', or 'gone'
+    (no log, or nothing to judge by after `wait_h` hours)."""
+    if events is None:
+        return "gone"
+    after = [kind for kind, when, _detail in events if when and when > since and kind in ("brief_done", "brief_fail")]
+    if "brief_done" in after:
+        return "done"
+    if len(after) >= BRIEFING_FAILS:
+        return "failed"
+    if now - since > dt.timedelta(hours=wait_h):
+        return "failed" if after else "gone"
+    return "wait"
+
+
 BRAKE_UNDONE, BRAKE_DAYS = 2, 7
 
 
