@@ -1259,6 +1259,7 @@ class TheRunLoop(unittest.TestCase):
         )
         team.copy_database = lambda: ""
         team.weekly_market = lambda run, state, report: None
+        team.daily_tester = lambda run, state, report: None
         self.ran, self.play = [], []
         team.run_job = self.run_job
         self.state = {"main_ok_sha": "sha"}
