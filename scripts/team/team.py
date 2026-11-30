@@ -3049,23 +3049,31 @@ def launchd_job(python: str, bin_dir: Path, dirs: list[str]) -> dict:
     }
 
 
+# Everything the installed copy needs: every module of the team (a new one
+# that is left out stops the installed team at its first import; a test
+# compares this list with the folder), the checks and the rules.
+INSTALLED = (
+    "team.py",
+    "agents.py",
+    "backlog.py",
+    "rules.py",
+    "page.py",
+    "guard.py",
+    "chat.py",
+    "scoreboard.py",
+    "newsboard.py",
+    "scout.py",
+    "tester.py",
+    "watch.py",
+    "checks.sh",
+    "TEAM.md",
+)
+
+
 def cmd_install(_args) -> int:
     bin_dir = HOME / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    for f in (
-        "team.py",
-        "agents.py",
-        "rules.py",
-        "page.py",
-        "guard.py",
-        "chat.py",
-        "scoreboard.py",
-        "newsboard.py",
-        "scout.py",
-        "watch.py",
-        "checks.sh",
-        "TEAM.md",
-    ):
+    for f in INSTALLED:
         if (HERE / f).resolve() != (bin_dir / f).resolve():
             shutil.copy2(HERE / f, bin_dir / f)
     if not IDEAS.exists():
