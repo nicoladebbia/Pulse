@@ -125,7 +125,13 @@ Limits, so one broken night cannot become a storm: one job per problem per day, 
   an independent review, the gate, CI) and merges by itself. An undo comes
   before every other job, a red main included, and does not wait for main's
   checks. If later work builds on the change the revert does not apply and the
-  job stops for Nicola. Requests wait in `~/.pulse-team/undo/`; the ledger
+  job stops for Nicola; so does an undo the checks or the reviewer do not pass
+  (no session ever adds code to a revert) and one whose pull request was
+  merged commit by commit (reversing its last commit would take back a part).
+  The trading gate does not hold an undo back: it is Nicola's own request,
+  not a change the team started. From Telegram only a merge in the team's
+  ledger can be named (older ones: `team.py undo <pr>` in a terminal), the
+  plan shows its title, and an undo never shares a plan with a release. Requests wait in `~/.pulse-team/undo/`; the ledger
   notes `undone`, which the scorecard counts against the reviewer who passed
   the change.
 - **Rollback** (`team.py rollback [--dry]`, or "roll back" in Telegram, also a

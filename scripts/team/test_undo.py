@@ -37,13 +37,31 @@ class Rules(unittest.TestCase):
         self.assertEqual(plan["now"], [])
         self.assertEqual(plan["confirm"][0]["pr"], 9)
 
-    def test_an_undo_comes_before_the_release_that_ships_it(self):
+    def test_no_release_in_the_plan_of_an_undo(self):
+        # The undo takes an hour; a release tagged now would ship what he wants gone.
         plan = rules.talk_plan([{"kind": "release"}, {"kind": "undo", "pr": 9}], [], False)
-        kinds = [s["kind"] for s in plan["confirm"]]
-        if "release" in kinds:  # a release may be refused for other reasons here
-            self.assertEqual(kinds, ["undo", "release"])
-        else:
-            self.assertEqual(kinds, ["undo"])
+        self.assertEqual([s["kind"] for s in plan["confirm"]], ["undo"])
+        self.assertTrue(any("not together with an undo" in r for r in plan["refused"]))
+
+    def test_an_undo_names_what_it_takes_back_and_only_a_known_merge(self):
+        acts = [{"kind": "undo", "pr": 9}, {"kind": "undo", "pr": 8}]
+        plan = rules.talk_plan(acts, [], False, merged={9: "Add the bad thing"})
+        (step,) = plan["confirm"]
+        self.assertIn('Take back #9 "Add the bad thing"', step["line"])
+        self.assertIn("undo #8: not among the pull requests merged lately", plan["refused"])
+
+    def test_a_rollback_names_both_versions_or_says_why_not(self):
+        plan = rules.talk_plan([{"kind": "rollback"}], [], False, rollback=("0.8.7", "v0.8.6", ""))
+        self.assertEqual(plan["confirm"][0]["line"], "Put v0.8.6 back on this Mac in place of v0.8.7")
+        self.assertEqual(plan["confirm"][0]["to"], "v0.8.6")
+        plan = rules.talk_plan([{"kind": "rollback"}], [], False, rollback=("0.8.7", "", "there is no release older"))
+        self.assertEqual(plan["confirm"], [])
+        self.assertIn("the rollback: there is no release older", plan["refused"])
+
+    def test_only_an_undo_branch_names_what_it_takes_back(self):
+        self.assertEqual(rules.undone_by("fix/night-undo-69-1130"), 69)
+        for branch in ("fix/night-undo-69", "feat/night-undo-69-1130", "fix/night-undo-x-1130", ""):
+            self.assertIsNone(rules.undone_by(branch))
 
     def test_a_paused_team_takes_nothing_back_but_may_roll_back(self):
         plan = rules.talk_plan([{"kind": "undo", "pr": 9}, {"kind": "rollback"}], [], True)
@@ -72,7 +90,11 @@ class Commands(unittest.TestCase):
         self.team.cmd_run = lambda args: self.ran.append(args) or 0
         self.view = {"state": "MERGED", "title": "Bad", "mergeCommit": {"oid": SHA}, "baseRefName": "main"}
         self.releases = [{"tagName": t} for t in ("v0.8.7", "v0.8.6")]
-        self.team.gh_json = lambda *a: self.view if a[:2] == ("pr", "view") else self.releases
+        self.open_prs = []
+        self.team.gh_json = lambda *a: (
+            self.view if a[:2] == ("pr", "view") else self.open_prs if a[:2] == ("pr", "list") else self.releases
+        )
+        self.team.paused = lambda: False
         self.team.installed_version = lambda: "0.8.7"
         self.migrations = ""
         self.team.git = lambda *a, **kw: (0, self.migrations if a[0] == "diff" else "")
@@ -85,6 +107,38 @@ class Commands(unittest.TestCase):
         (job,) = self.team.undo_jobs()
         self.assertEqual((job["undo"], job["sha"]), (9, SHA))
         self.assertEqual(self.ran[0].only, "undo-9")
+
+    def test_an_undo_already_open_is_not_started_twice(self):
+        self.open_prs = [{"number": 80, "headRefName": "fix/night-undo-9-1130"}]
+        self.assertEqual(self.undo(tell=True), 1)
+        self.assertIn("already being taken back by #80", self.sent[0])
+        self.assertEqual(self.team.undo_jobs(), [])
+
+    def test_a_paused_team_starts_no_undo(self):
+        self.team.paused = lambda: True
+        self.assertEqual(self.team.undo_step({"pr": 9})[0], False)
+        self.assertEqual(self.spawned, [])
+
+    def test_a_rollback_to_another_version_than_the_plan_said_is_not_done(self):
+        ok, said = self.team.rollback_step({"to": "v0.8.5"})
+        self.assertFalse(ok)
+        self.assertIn("the plan said v0.8.5", said)
+        self.assertEqual(self.spawned, [])
+
+    def test_a_rollback_that_breaks_off_still_texts(self):
+        def boom(*a, **kw):
+            raise FileNotFoundError("gone")
+
+        self.team.gh = boom
+        self.assertEqual(self.team.cmd_rollback(argparse.Namespace(dry=False, tell=True)), 1)
+        self.assertIn("broke off", self.sent[0])
+
+    def test_only_merges_not_taken_back_may_be_named(self):
+        note = self.team.agents.note
+        note(self.team.LEDGER, {"what": "merged", "pr": "8", "title": "Eight"})
+        note(self.team.LEDGER, {"what": "merged", "pr": "9", "title": "Nine"})
+        note(self.team.LEDGER, {"what": "undone", "pr": "8"})
+        self.assertEqual(self.team.merged_lately(), [(9, "Nine")])
 
     def test_later_only_writes_it_down(self):
         self.assertEqual(self.undo(later=True), 0)

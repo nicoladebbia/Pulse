@@ -1064,7 +1064,13 @@ def switch_value(value) -> str:
 
 
 def talk_plan(
-    actions, cards: list[dict], paused: bool, switches: dict | None = None, label: str = ""
+    actions,
+    cards: list[dict],
+    paused: bool,
+    switches: dict | None = None,
+    label: str = "",
+    merged: dict | None = None,
+    rollback: tuple | None = None,
 ) -> dict:
     """What a talk session's actions come to: `confirm` (the steps of one plan,
     carried out only after a tap: merge, release, setting; each with the `line`
@@ -1130,12 +1136,17 @@ def talk_plan(
             seen.add(("undo", number))
             if paused:
                 plan["refused"].append(f"undo #{number}: the team is paused")
+            elif merged is not None and number not in merged:
+                # Only what he can read the name of: a guessed number would
+                # take back the wrong change.
+                plan["refused"].append(f"undo #{number}: not among the pull requests merged lately")
             else:
+                title = f" \"{str(merged[number])[:60]}\"" if merged else ""
                 confirm(
                     {
                         "kind": "undo",
                         "pr": number,
-                        "line": f"Take back #{number}: a new pull request that reverses it, checked and merged by the team",
+                        "line": f"Take back #{number}{title}: a new pull request that reverses it, checked and merged by the team",
                     },
                     f"undo #{number}",
                 )
@@ -1143,10 +1154,16 @@ def talk_plan(
             if ("rollback",) in seen:
                 continue
             seen.add(("rollback",))
-            confirm(
-                {"kind": "rollback", "line": "Put the previous version of Pulse back on this Mac"},
-                "the rollback",
+            now, back, why = rollback or ("", "", "")
+            if why:
+                plan["refused"].append(f"the rollback: {why}")
+                continue
+            line = (
+                f"Put {back} back on this Mac in place of v{now}"
+                if now and back
+                else "Put the previous version of Pulse back on this Mac"
             )
+            confirm({"kind": "rollback", "line": line, "to": back}, "the rollback")
         elif kind == "release":
             if ("release",) in seen:
                 continue
@@ -1185,6 +1202,11 @@ def talk_plan(
         # One puts a newer app on this Mac and the other an older one.
         plan["confirm"] = [s for s in plan["confirm"] if s["kind"] != "rollback"]
         plan["refused"].append("the rollback: not together with a release, say which one")
+    if {"undo", "release"} <= kinds:
+        # The undo takes an hour of checks and review; a release tagged now
+        # would ship the very change he wants gone.
+        plan["confirm"] = [s for s in plan["confirm"] if s["kind"] != "release"]
+        plan["refused"].append("the release: not together with an undo. Ask for it once the undo is merged")
     order = {"resume": 0, "release": 2, "rollback": 2}
     plan["confirm"].sort(key=lambda s: order.get(s["kind"], 1))
     return plan
@@ -1227,8 +1249,15 @@ def undo_job(req: dict) -> dict | None:
         "title": f"Undo #{pr}: {str(req.get('title') or '').strip()[:120]}".rstrip(": "),
         "undo": pr,
         "sha": sha,
+        "files": [f for f in req.get("files") or [] if isinstance(f, str)],
         "file": str(req.get("file") or ""),
     }
+
+
+def undone_by(branch: str) -> int | None:
+    """The pull request an undo branch takes back, or None for any other branch."""
+    m = re.fullmatch(re.escape(UNDO_PREFIX) + r"(\d+)-\d{4}", branch)
+    return int(m.group(1)) if m else None
 
 
 def previous_version(tags: list[str], installed: str) -> str:
