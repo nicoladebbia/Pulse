@@ -1065,11 +1065,13 @@ class Runner(ChatCase):
         )
         job = self.team.chat_job("/usr/bin/python3", self.home / "bin", dirs)
         self.assertEqual(job["EnvironmentVariables"]["PATH"], ":".join(dirs))
-        # Left to itself it looks them up on this machine, system folders last.
+        # Left to itself it looks them up on this machine and keeps the
+        # system folders (on a machine with a tool in /usr/bin that one moves up).
         path = self.team.chat_job("/usr/bin/python3", self.home / "bin")[
             "EnvironmentVariables"
-        ]["PATH"]
-        self.assertTrue(path.endswith("/usr/bin:/bin:/usr/sbin:/sbin"))
+        ]["PATH"].split(":")
+        self.assertLessEqual({"/usr/bin", "/bin", "/usr/sbin", "/sbin"}, set(path))
+        self.assertEqual(len(path), len(set(path)))
 
     def test_sessions_never_get_the_token(self):
         env = self.team.night_env()
