@@ -61,6 +61,8 @@ GIT_GLOBAL_DIR = Path.home() / ".config/git"
 DB_COPY = HOME / "db/pulse-copy.db"  # tonight's copy of the live database
 DB_JOB = HOME / "db/job.db"  # what sessions use; a fresh clone of the copy per job
 IDEAS = HOME / "IDEAS.md"
+RELEASE_CHECK = HOME / "release-check.json"  # a release of the team's own, until its first briefing
+SELF_CHECK_S = 30  # how long the new app must stay open
 AUTONOMY = HOME / "autonomy.json"  # what the team may do without a yes (team.py autonomy)
 COST_CAP = float(os.environ.get("PULSE_TEAM_COST_CAP") or 25)  # dollars of AI a day
 BACKLOG = HOME / "backlog.json"  # what the team knows about each idea (backlog.py)
@@ -1375,6 +1377,10 @@ def features_alone() -> bool:
     return autonomy().get("features") is True
 
 
+def releases_alone() -> bool:
+    return autonomy().get("releases") is True
+
+
 def needs_yes() -> tuple[str, ...]:
     """The sources whose ideas wait for Nicola's yes right now."""
     return () if features_alone() else rules.BACKLOG_NEEDS_YES
@@ -1383,19 +1389,109 @@ def needs_yes() -> tuple[str, ...]:
 def apply_brake(report: dict) -> None:
     """Too many merges taken back: the team asks again before it builds its
     own ideas, until Nicola switches that back on."""
-    if not features_alone():
+    if not (features_alone() or releases_alone()):
         return
     why = rules.brake(agents.read_ledger(LEDGER), dt.date.today())
     if not why:
         return
-    save_json(AUTONOMY, {**autonomy(), "features": False, "brake": f"{dt.date.today()}: {why}"})
+    save_json(AUTONOMY, {**autonomy(), "features": False, "releases": False, "brake": f"{dt.date.today()}: {why}"})
     said = (
-        f"The team put its own brake on: {why}. From now it asks before it builds its own ideas again. "
+        f"The team put its own brake on: {why}. From now it asks before it builds its own ideas or releases again. "
         "Tell Claude \"team: features alone on\" when you want that back."
     )
     report["notes"].append(said)
     with contextlib.suppress(Exception):
         chat.send(said, serious=True)
+
+
+def auto_release(report: dict, state: dict) -> None:
+    """After a night that merged something: release main by itself, in a
+    process of its own that tags, waits for the build, installs, checks the
+    new app and puts the old one back if the check fails."""
+    merged = sum(1 for j in report.get("jobs", []) if j.get("result") == "merged")
+    facts = {}
+    if merged:
+        git("fetch", "origin", "--prune", timeout=120)  # the night's merges were made on GitHub
+        facts = release_facts()
+    today = dt.date.today().isoformat()
+    main_ok = bool(facts.get("sha")) and main_checks(facts["sha"]) in ("pass", "pending")
+    why = rules.release_alone(merged, facts.get("new"), main_ok, str(state.get("released") or ""), today, paused())
+    if not why and facts.get("last") and facts.get("sha"):
+        # A release that changes the database's shape cannot be rolled back
+        # (rollback_plan), so it is never the team's own.
+        code, changed = git("diff", "--name-only", f"refs/tags/{facts['last']}", facts["sha"], "--", "migrations")
+        if code != 0:
+            why = "I could not compare main with the last release"
+        elif changed.strip():
+            why = 'it changes the shape of Pulse\'s database, which a rollback cannot take back: "release Pulse" is yours'
+    if why or not facts.get("next"):
+        if merged:
+            report["notes"].append(f"no release tonight: {why or 'the next version could not be read'}")
+        return
+    if spawn(["release-finish", facts["next"], facts["sha"], "--auto"], "release.log"):
+        state["released"] = today
+        report["notes"].append(
+            f"releasing {facts['next']} by itself ({merged} merged tonight); a text follows when it is installed"
+        )
+
+
+def self_check() -> str:
+    """Does the Pulse that was just installed work? '' or what is wrong: the
+    app must open and stay open, and its fetcher must answer."""
+    was = app_running()
+    sh(["open", "-a", "Pulse"], cwd=HOME, timeout=30)
+    time.sleep(SELF_CHECK_S)
+    up = app_running()
+    if not was:  # nobody had it open: leave the Mac as it was
+        sh(["osascript", "-e", 'quit app "Pulse"'], cwd=HOME, timeout=30)
+    if not up:
+        return "the new app did not stay open"
+    if not watch.FETCHER.exists():
+        return "the new app has no fetcher"
+    # The call Pulse's own schedule makes: no lock, nothing written.
+    code = watch.exit_code([str(watch.FETCHER), "--mode", "market-open"])
+    if code not in (0, 3):
+        return f"its fetcher did not answer (exit {code})"
+    return ""
+
+
+def back_after(tag: str, problem: str) -> str:
+    """A release of the team's own does not work: put the old one back and
+    say so. Returns the text for Nicola."""
+    code = cmd_rollback(argparse.Namespace(dry=False, tell=False))
+    save_json(AUTONOMY, {**autonomy(), "releases": False, "brake": f"{dt.date.today()}: {tag} had to be rolled back"})
+    if code == 0:
+        return (
+            f"The team released Pulse {tag} by itself, but {problem}. I put the previous version back, "
+            "and the team releases nothing by itself again until you switch that on."
+        )
+    return (
+        f"The team released Pulse {tag} by itself, but {problem}, and putting the previous version back "
+        "failed too. Pulse on this Mac needs a look now."
+    )
+
+
+def release_followup() -> None:
+    """At each wake-up after a release of the team's own: did the first
+    briefing with the new version get made? If not, the old version goes back."""
+    check = load_json(RELEASE_CHECK, None)
+    if not isinstance(check, dict) or not check.get("tag"):
+        return
+    try:
+        since = dt.datetime.fromisoformat(str(check.get("at")))
+    except ValueError:
+        RELEASE_CHECK.unlink(missing_ok=True)
+        return
+    how = rules.briefing_since(watch.read_events(watch.LOGS / "fetch-stdout.log"), since, dt.datetime.now())
+    if how == "wait":
+        return
+    RELEASE_CHECK.unlink(missing_ok=True)
+    if how == "failed" and installed_version() == str(check["tag"]).lstrip("v"):
+        said = back_after(check["tag"], "the first briefing with it was not made")
+        log(f"release: {said}")
+        chat.send(said, serious=True)
+    elif how == "done":
+        agents.note(LEDGER, {"what": "release_ok", "tag": check["tag"]})
 
 
 def spent_today(state: dict) -> float:
@@ -1947,6 +2043,8 @@ def cmd_run(args) -> int:
     scheduled = getattr(args, "scheduled", False)
     if scheduled:  # proof that launchd still wakes the team
         (HOME / "wake.txt").write_text(started.isoformat(timespec="seconds") + "\n")
+        with contextlib.suppress(Exception):  # never in the way of the night
+            release_followup()
     with open(HOME / "lock", "w") as lock:  # held until the run is over
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2694,6 +2792,9 @@ def finish(report: dict, run: dict, state: dict, started: dt.datetime) -> int:
     # One day's spend is kept, for the cap; older days are in the run files.
     state["spent"] = {today: round(spent_today(state) + run["cost"], 4)}
     report["alone"] = features_alone()
+    if run.get("scheduled") and report.get("shift", "night") == "night" and releases_alone():
+        with contextlib.suppress(Exception):  # a release that cannot start never fails the night
+            auto_release(report, state)
     report["minutes"] = round((dt.datetime.now() - started).total_seconds() / 60)
     report["finished"] = dt.datetime.now().isoformat(timespec="minutes")
     save_json(run["dir"] / "report.json", report)
@@ -3834,6 +3935,19 @@ def cmd_release_finish(args) -> int:
                 if not problem
                 else f"Pulse {tag} is built, but not installed: {problem}."
             )
+            if not problem:
+                agents.note(LEDGER, {"what": "released", "tag": tag, "auto": bool(getattr(args, "auto", False))})
+            if not problem and getattr(args, "auto", False):
+                wrong = self_check()
+                if wrong:
+                    said = back_after(tag, wrong)
+                else:
+                    save_json(RELEASE_CHECK, {"tag": tag, "at": dt.datetime.now().isoformat(timespec="seconds")})
+                    said = (
+                        f"The team released Pulse {tag} by itself and it is installed on this Mac: it opens and "
+                        "its fetcher answers. If the next briefing fails I put the old version back. "
+                        "\"roll back\" does that at any time."
+                    )
     log(f"release: {said}")
     if line:
         with contextlib.suppress(chat.ChatError):
@@ -4144,21 +4258,23 @@ def cmd_autonomy(args) -> int:
     ideas (the scout's too) without asking first; the hard list in rules.py
     stays as it is."""
     now = autonomy()
-    if args.what == "features" and args.to == "on":
+    if args.what and args.to == "on":
         why = rules.rehearsed(agents.read_ledger(LEDGER))
         if why:
             print(f"Not switched on: {why}.")
             return 1
-        save_json(AUTONOMY, {"features": True, "since": dt.date.today().isoformat()})
-    elif args.what == "features" and args.to == "off":
-        save_json(AUTONOMY, {**now, "features": False})
+        keep = {k: v for k, v in now.items() if k in ("features", "releases", "since")}
+        save_json(AUTONOMY, {"since": dt.date.today().isoformat(), **keep, args.what: True})
+    elif args.what and args.to == "off":
+        save_json(AUTONOMY, {**now, args.what: False})
     now = autonomy()
+    print("The team releases to this Mac by itself after a night with merges: " + ("yes" if now.get("releases") is True else "no"))
     print(
         "The team builds its own ideas without asking first: "
         + ("yes" if now.get("features") is True else "no")
         + (f" (since {now['since']})" if now.get("features") is True and now.get("since") else "")
     )
-    if now.get("brake") and now.get("features") is not True:
+    if now.get("brake") and not (now.get("features") is True and now.get("releases") is True):
         print(f"Its own brake went on {now['brake']}.")
     print(f"AI spend today: ${spent_today(load_json(HOME / 'state.json', {})):.2f} of ${COST_CAP:.0f}.")
     return 0
@@ -4220,6 +4336,7 @@ def main() -> int:
     )
     rf.add_argument("tag")
     rf.add_argument("sha")
+    rf.add_argument("--auto", action="store_true", help="the team's own release: check the new app, roll back if it fails")
     rf.set_defaults(fn=cmd_release_finish)
     for name, fn in (
         ("install", cmd_install),
@@ -4238,7 +4355,7 @@ def main() -> int:
     rb.add_argument("--tell", action="store_true")
     rb.set_defaults(fn=cmd_rollback)
     au = sub.add_parser("autonomy", help="what the team may do without a yes")
-    au.add_argument("what", nargs="?", choices=["features"])
+    au.add_argument("what", nargs="?", choices=["features", "releases"])
     au.add_argument("to", nargs="?", choices=["on", "off"])
     au.set_defaults(fn=cmd_autonomy)
     bl = sub.add_parser("backlog", help="the ideas the team holds, in build order")
