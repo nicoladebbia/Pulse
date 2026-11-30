@@ -327,7 +327,7 @@ def market_section(market) -> str:
     )
 
 
-def render(history: list[dict], market: dict | None = None) -> str:
+def render(history: list[dict], market: dict | None = None, agents: str = "") -> str:
     report = history[0] if history else {}
     night = last_night(history)
     repo = report.get("repo", "")
@@ -394,6 +394,7 @@ def render(history: list[dict], market: dict | None = None) -> str:
     )
 
     sections.append(market_section(market))
+    sections.append(agents)  # the scorecard, made by agents.as_html
 
     if len(history) > 1:
         rows = ""

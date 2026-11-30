@@ -35,6 +35,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import agents  # noqa: E402
 import chat  # noqa: E402
 import guard  # noqa: E402
 import page  # noqa: E402
@@ -59,6 +60,7 @@ GIT_GLOBAL_DIR = Path.home() / ".config/git"
 DB_COPY = HOME / "db/pulse-copy.db"  # tonight's copy of the live database
 DB_JOB = HOME / "db/job.db"  # what sessions use; a fresh clone of the copy per job
 IDEAS = HOME / "IDEAS.md"
+LEDGER = HOME / "ledger.jsonl"  # what the scorecard counts beside the run folders
 PAGE_URL = HOME / "page-url.txt"  # the artifact the nightly page is published to
 MARKET = HOME / "market.json"  # the living map of products like Pulse
 FINDINGS = HOME / "findings.json"  # what the scouts told already, so nothing is told twice
@@ -2366,7 +2368,7 @@ def finish(report: dict, run: dict, state: dict, started: dt.datetime) -> int:
     (HOME / "latest.txt").write_text(page.as_text(report, night))
     html = HOME / "page/index.html"
     html.parent.mkdir(parents=True, exist_ok=True)
-    html.write_text(page.render(history, load_json(MARKET, {})))
+    html.write_text(page.render(history, load_json(MARKET, {}), agents_section()))
     log(page.as_text(report, night))
     url = PAGE_URL.read_text().strip() if PAGE_URL.exists() else ""
     if url:
@@ -2455,6 +2457,7 @@ def cmd_install(_args) -> int:
     bin_dir.mkdir(parents=True, exist_ok=True)
     for f in (
         "team.py",
+        "agents.py",
         "rules.py",
         "page.py",
         "guard.py",
@@ -3381,6 +3384,9 @@ def answer_text(line, text: str) -> None:
         if isinstance(t, dict)
     )
     res = talk_session(text, talk_context(cards, problem, switches, release_facts()), history, run)
+    # An answer leaves no file of its own (talk.json is written over each
+    # time), so the scorecard counts texts from this line.
+    agents.note(LEDGER, {"what": "text", "ok": bool(res["ok"]), "cost": round(run["cost"], 4)})
     if not res["ok"]:
         log(f"talk: the session failed: {res.get('error', '')[:200]}")
         line.say("I could not answer that just now. Try again in a minute.")
@@ -3409,6 +3415,21 @@ def cmd_uninstall(_args) -> int:
     stop_listener()
     stop_watch()
     print(f"Removed the nightly job. {HOME} (ideas, reports) is left in place.")
+    return 0
+
+
+def agents_section() -> str:
+    """The scorecard for the page. A page without it beats no page."""
+    try:
+        return agents.as_html(*agents.build(HOME, dt.date.today()))
+    except Exception as e:  # noqa: BLE001
+        log(f"the scorecard failed: {type(e).__name__}")
+        return ""
+
+
+def cmd_agents(_args) -> int:
+    """How each agent did over the last 7 and 30 days."""
+    print(agents.as_text(*agents.build(HOME, dt.date.today())))
     return 0
 
 
@@ -3573,6 +3594,7 @@ def main() -> int:
         ("install", cmd_install),
         ("uninstall", cmd_uninstall),
         ("status", cmd_status),
+        ("agents", cmd_agents),
     ):
         sub.add_parser(name).set_defaults(fn=fn)
     i = sub.add_parser("idea")
