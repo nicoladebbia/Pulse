@@ -60,6 +60,7 @@ GIT_GLOBAL_DIR = Path.home() / ".config/git"
 DB_COPY = HOME / "db/pulse-copy.db"  # tonight's copy of the live database
 DB_JOB = HOME / "db/job.db"  # what sessions use; a fresh clone of the copy per job
 IDEAS = HOME / "IDEAS.md"
+UNDO_DIR = HOME / "undo"  # one file for each undo that was asked for
 LEDGER = HOME / "ledger.jsonl"  # what the scorecard counts beside the run folders
 PAGE_URL = HOME / "page-url.txt"  # the artifact the nightly page is published to
 MARKET = HOME / "market.json"  # the living map of products like Pulse
@@ -1282,6 +1283,7 @@ def land(
         res["reasons"].append(f"merge failed: {out[-200:]}")
         return ""
     res["result"] = "merged"
+    note_merge(res["pr"], title, "team")
     extra = "".join(f"\n- Not checked: {x}" for x in res.get("not_verified") or [])
     gh(
         "pr",
@@ -1294,6 +1296,51 @@ def land(
     if branch.startswith(rules.TEAM_PREFIXES):  # the team's own branch: tidy up
         git("push", "origin", "--delete", branch)
     return ""
+
+
+def merge_commit(pr) -> str:
+    """The commit on main that merged this pull request, or ''."""
+    try:
+        view = gh_json("pr", "view", str(pr), "--json", "mergeCommit")
+    except (RuntimeError, ValueError):
+        return ""
+    return str((view.get("mergeCommit") or {}).get("oid") or "")
+
+
+def note_merge(pr, title: str, by: str) -> None:
+    """Write a merge into the ledger with its commit: what an undo takes back.
+    Never fails the merge it notes."""
+    with contextlib.suppress(Exception):
+        agents.note(
+            LEDGER,
+            {"what": "merged", "pr": str(pr), "sha": merge_commit(pr), "title": title[:120], "by": by},
+        )
+
+
+def undo_jobs() -> list[dict]:
+    """The undos that were asked for and are not done yet, oldest first."""
+    jobs = []
+    for path in sorted(UNDO_DIR.glob("*.json")) if UNDO_DIR.is_dir() else []:
+        req = load_json(path, {})
+        job = rules.undo_job({**req, "file": str(path)}) if isinstance(req, dict) else None
+        if job:
+            jobs.append(job)
+        else:
+            path.unlink(missing_ok=True)  # not a request: it would wait for ever
+    return jobs
+
+
+def revert_merge(wt: Path, sha: str) -> str:
+    """Take the merge `sha` back with one new commit in `wt`. '' or why not."""
+    parents = git("rev-list", "--parents", "-n", "1", sha, cwd=wt)[1].split()
+    args = ["-m", "1"] if len(parents) > 2 else []
+    if git("revert", "--no-edit", *args, sha, cwd=wt)[0] == 0:
+        return ""
+    git("revert", "--abort", cwd=wt)
+    return (
+        "later changes build on it, so it cannot be taken back as it is: "
+        "that needs a hand (or a fix on top instead)"
+    )
 
 
 def do_job(job: dict, res: dict, run: dict) -> None:
@@ -1320,6 +1367,29 @@ def do_job(job: dict, res: dict, run: dict) -> None:
             # its pull request came to be open.
             res["reasons"] += gate_violations(wt, base, trading=True)
         hands_off = bool(res["reasons"])
+    elif kind == "undo":
+        # No builder: the runner itself takes the merge back with one commit.
+        # That commit then goes the way of every change (checks, an
+        # independent review, the gate, CI), so an undo cannot merge what a
+        # normal job could not.
+        branch = f"{rules.UNDO_PREFIX}{job['undo']}-{dt.date.today():%m%d}"
+        request = (
+            f"Take back pull request #{job['undo']} (merge commit {job['sha'][:12]}): the change "
+            "must be exactly its reverse and nothing else, and Pulse must work without it"
+        )
+        wt = make_worktree(base, branch)
+        res["wt"], res["branch"] = str(wt), branch
+        why = revert_merge(wt, job["sha"])
+        if why:
+            res["result"] = "needs_user"
+            res["reasons"].append(why)
+            return
+        built = res["built"] = True
+        body = (
+            f"Takes back #{job['undo']} with one revert commit of `{job['sha'][:12]}`, because "
+            "Nicola asked for it.\n\nMade by the Pulse team's runner, with no session writing code."
+        )
+        res["summary"] = f"Takes back #{job['undo']}."
     else:
         stamp = dt.date.today().strftime("%m%d")
         if kind == "main":
@@ -1596,6 +1666,12 @@ def after_job(job: dict, res: dict, state: dict) -> None:
         rules.hold(state, job["key"], held, dt.datetime.now())
     else:
         rules.release(state, job["key"])
+    if job["kind"] == "undo" and not waits:
+        # Over, however it ended: asked again it starts again.
+        Path(job.get("file") or UNDO_DIR / "none").unlink(missing_ok=True)
+        if result == "merged":
+            agents.note(LEDGER, {"what": "undone", "pr": str(job["undo"]), "by_pr": str(res.get("pr") or "")})
+            gh("pr", "comment", str(job["undo"]), "--body", f"Taken back by #{res.get('pr')} at Nicola's request.")
     if job["kind"] == "incident" and not waits:
         # Over, however it ended: its trigger goes. (While it waits the trigger
         # stays, and the next turn takes the job up again.)
@@ -1620,7 +1696,7 @@ def after_job(job: dict, res: dict, state: dict) -> None:
             )
         else:
             rules.clear_attempt(state, key)
-    elif stopped and job["kind"] not in ("idea", "incident"):
+    elif stopped and job["kind"] not in ("idea", "incident", "undo"):
         rules.record_attempt(state, job["key"], job.get("sha") or "", result)
     if job["kind"] != "idea" or not IDEAS.exists():
         return
@@ -1943,7 +2019,8 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         # ran the same checks on that commit (checks.sh follows ci.yml), so
         # its pass is enough for light work; the night still checks here.
         main_ok = known = True
-    if not main_ok and shift == "night":
+    only_undo = (args.only or "").startswith("undo-")
+    if not main_ok and shift == "night" and not only_undo:
         log(f"checking {BASE} ({main_sha[:7]})")
         wt = make_worktree(f"origin/{BASE}", None)
         run["job"], run["yielded"] = CHECKING_MAIN, ""
@@ -1985,11 +2062,13 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         shift=shift,
     )
     report["skipped"] += skipped
+    # An undo comes before everything, a red main included: it may be the fix.
+    jobs = undo_jobs() + jobs
     if args.only:
         jobs = [j for j in jobs if j["key"] == args.only or j["kind"] == args.only]
     # An incident is never one of the "more": the limit is for the other work.
-    urgent = [j for j in jobs if j["kind"] == "incident"]
-    rest = [j for j in jobs if j["kind"] != "incident"]
+    urgent = [j for j in jobs if j["kind"] in ("incident", "undo")]
+    rest = [j for j in jobs if j["kind"] not in ("incident", "undo")]
     later, jobs = rest[args.max_jobs :], urgent + rest[: args.max_jobs]
     if later:
         report["notes"].append(
@@ -3093,6 +3172,7 @@ def merge_step(step: dict) -> tuple[bool, str]:
     code, out = gh("pr", "merge", str(number), "--merge", "--match-head-commit", sha)
     if code != 0:
         return False, f"#{number}: GitHub refused the merge ({out.strip()[-120:]})."
+    note_merge(number, card["title"], "text")
     note = (
         " It changes the team's own code: the new version runs after the next install at the Mac."
         if card.get("team_code")

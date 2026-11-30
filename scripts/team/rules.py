@@ -52,7 +52,9 @@ CI_PASS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 # Branches the team makes for its own work. A red main is fixed on MAIN_FIX_PREFIX.
 MAIN_FIX_PREFIX = "fix/night-main-"
 INCIDENT_PREFIX = "fix/night-incident-"
-TEAM_PREFIXES = (MAIN_FIX_PREFIX, INCIDENT_PREFIX, "feat/night-")
+# An undo: the team takes back a change it merged, on a branch of its own.
+UNDO_PREFIX = "fix/night-undo-"
+TEAM_PREFIXES = (MAIN_FIX_PREFIX, INCIDENT_PREFIX, UNDO_PREFIX, "feat/night-")
 
 IDEA_LINE = re.compile(r"^(\s*[-*]\s+)(?:\[( |x|X|\?)\]\s+)?(\S.*)$")
 
@@ -640,8 +642,8 @@ def yield_reason(
     of main, which only `pause` stops."""
     if paused:
         return "paused from Telegram"
-    if kind in ("incident", "check"):
-        return ""
+    if kind in ("incident", "check", "undo"):
+        return ""  # an undo was asked for by Nicola: only his pause stops it
     if incident:
         return "a serious problem came first"
     if shift == "day" and active:
@@ -1182,6 +1184,35 @@ def plan_fresh(p: dict, now: dt.datetime) -> bool:
     return now - answered <= dt.timedelta(minutes=PLAN_FRESH_MIN) and answered - sent <= dt.timedelta(
         minutes=PLAN_OPEN_MIN
     )
+
+
+def undo_job(req: dict) -> dict | None:
+    """The job for one undo that was asked for, or None when the request does
+    not name a merged pull request and its merge commit."""
+    pr, sha = req.get("pr"), str(req.get("sha") or "")
+    if not isinstance(pr, int) or isinstance(pr, bool) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return None
+    return {
+        "kind": "undo",
+        "key": f"undo-{pr}",
+        "title": f"Undo #{pr}: {str(req.get('title') or '').strip()[:120]}".rstrip(": "),
+        "undo": pr,
+        "sha": sha,
+        "file": str(req.get("file") or ""),
+    }
+
+
+def previous_version(tags: list[str], installed: str) -> str:
+    """The release right below the installed one, as its tag; '' when there is
+    none or the installed version cannot be read."""
+
+    def parse(t: str):
+        m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(t).strip())
+        return tuple(map(int, m.groups())) if m else None
+
+    now = parse(installed)
+    older = [v for v in map(parse, tags) if v and now and v < now]
+    return "v{}.{}.{}".format(*max(older)) if older else ""
 
 
 def next_version(tags: list[str]) -> str:
