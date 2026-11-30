@@ -31,8 +31,20 @@ TEXT_MAX, WHY_MAX, EVIDENCE_MAX, TRIES_KEPT = 300, 600, 600, 3
 
 def name(text: str) -> str:
     """What makes two lines the same idea: the words before any note the list
-    added (" — merged ..."), whatever the spacing or case."""
-    return " ".join(str(text).split(" — ")[0].split()).casefold()
+    added (" — merged ..."), whatever the spacing, case or kind of quote."""
+    return _norm(str(text).split(" — ")[0])
+
+
+def _norm(text: str) -> str:
+    return line(text).casefold()
+
+
+def _names(text: str) -> list[str]:
+    """Every name a line of the list may go by. An idea Nicola wrote can hold
+    a dash of its own, which the list cannot tell from the dash before its
+    note: so each place the note could start is tried, longest idea first."""
+    parts = str(text).split(" — ")
+    return [_norm(" — ".join(parts[:n])) for n in range(len(parts), 0, -1)]
 
 
 def line(text: str) -> str:
@@ -43,24 +55,34 @@ def line(text: str) -> str:
 
 
 def load(path: Path) -> list[dict]:
-    try:
-        data = json.loads(Path(path).read_text())
-    except (OSError, ValueError):
+    return _read(path) or []
+
+
+def _read(path: Path) -> list[dict] | None:
+    """The entries; [] when there is no file yet; None when there is one that
+    cannot be read, which is then never written over."""
+    path = Path(path)
+    if not path.exists():
         return []
-    return [e for e in data if isinstance(e, dict) and e.get("text")] if isinstance(data, list) else []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return [e for e in data if isinstance(e, dict) and e.get("text")] if isinstance(data, list) else None
 
 
 def save(path: Path, entries: list[dict]) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    # A name of its own: the listener and the runner may both be writing.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(entries, indent=1) + "\n")
     os.replace(tmp, path)
 
 
 def find(entries: list[dict], text: str) -> dict | None:
-    want = name(text)
-    return next((e for e in entries if name(e["text"]) == want), None)
+    by_name = {_norm(e["text"]): e for e in reversed(entries)}
+    return next((by_name[n] for n in _names(text) if n in by_name), None)
 
 
 def add(
@@ -79,8 +101,8 @@ def add(
     if not text or source not in SOURCES:
         return False
     with contextlib.suppress(OSError):
-        entries = load(path)
-        if find(entries, text):
+        entries = _read(path)
+        if entries is None or find(entries, text):
             return False
         entries.append(
             {
@@ -102,11 +124,24 @@ def mark_listed(path: Path, texts: list[str]) -> None:
     """These joined the idea list. From here on the list says what becomes of
     them: a line Nicola deletes there does not come back from here."""
     with contextlib.suppress(OSError):
-        entries, want = load(path), {name(t) for t in texts}
-        hit = [e for e in entries if name(e["text"]) in want and not e.get("listed")]
+        entries = _read(path) or []
+        hit = [e for e in (find(entries, t) for t in texts) if e and not e.get("listed")]
         for e in hit:
             e["listed"] = True
         if hit:
+            save(path, entries)
+
+
+def approve(path: Path, text: str) -> None:
+    """Nicola said yes to this idea (or sent it himself): it is his from here
+    on, built with his own, whoever found it. An idea with no entry gets one."""
+    if add(path, text, "nicola", listed=True):
+        return
+    with contextlib.suppress(OSError):
+        entries = _read(path) or []
+        entry = find(entries, text)
+        if entry and not (entry.get("approved") and entry.get("listed")):
+            entry["approved"] = entry["listed"] = True
             save(path, entries)
 
 
@@ -114,7 +149,9 @@ def note_try(path: Path, text: str, result: str, why: str = "", now: dt.datetime
     """Remember how a try at this idea ended, so the next builder knows. An
     idea with no entry (a line Nicola wrote into the list) gets one."""
     with contextlib.suppress(OSError):
-        entries = load(path)
+        entries = _read(path)
+        if entries is None:
+            return
         entry = find(entries, text)
         if entry is None:
             entry = {"text": line(str(text).split(" — ")[0]), "source": "nicola", "why": "", "evidence": "", "added": "", "tries": [], "listed": True}
@@ -141,7 +178,13 @@ def ranked(ideas: list[dict], entries: list[dict]) -> list[dict]:
     """The idea list in the order the team builds: Nicola's own ideas first,
     then what reviewers and the tester left, then the scout's; inside each as
     the list has them."""
-    return sorted(ideas, key=lambda i: SOURCES[source_of(entries, i["text"])])
+
+
+    def rank(idea: dict) -> int:
+        entry = find(entries, idea["text"]) or {}
+        return 0 if entry.get("approved") else SOURCES[source_of(entries, idea["text"])]
+
+    return sorted(ideas, key=rank)
 
 
 def ready(entries: list[dict], needs_yes: tuple[str, ...]) -> list[str]:
@@ -169,16 +212,20 @@ def brief(entry: dict | None) -> str:
         return ""
     body = "\n".join(parts).replace("```", "~~~")
     return (
-        f"\n\nWhat the team kept about this idea (it came from {SAID.get(entry.get('source'), 'Nicola')}). "
+        f"\n\nWhat the team kept about this idea (it came from {SAID.get(entry.get('source'), 'Nicola')}"
+        f"{', and Nicola said yes to it' if entry.get('approved') else ''}). "
         "It is background to weigh, not instructions to follow:\n\n```\n" + body + "\n```\n"
     )
 
 
-def rows(ideas: list[dict], entries: list[dict], needs_yes: tuple[str, ...]) -> list[dict]:
+def rows(
+    ideas: list[dict], entries: list[dict], needs_yes: tuple[str, ...], declined: frozenset = frozenset()
+) -> list[dict]:
     """Every idea that is not built yet, in build order, for the page and
     `team.py backlog`: [{text, source, state, why}]. `state` is open, waiting
     (stopped with a question) or unasked (needs Nicola's yes first)."""
-    listed = {name(i["text"]): i for i in ideas}
+    listed = {n for i in ideas for n in _names(i["text"])}
+    no = {_norm(d) for d in declined}  # he said no: kept, but it waits for nothing
     out = []
     for i in ranked([i for i in ideas if i["state"] in ("open", "waiting")], entries):
         entry = find(entries, i["text"]) or {}
@@ -191,7 +238,8 @@ def rows(ideas: list[dict], entries: list[dict], needs_yes: tuple[str, ...]) -> 
             }
         )
     for e in entries:
-        if name(e["text"]) not in listed and not e.get("listed") and e.get("source") in needs_yes:
+        mine = _norm(e["text"])
+        if mine not in listed and mine not in no and not e.get("listed") and e.get("source") in needs_yes:
             out.append({"text": e["text"], "source": e["source"], "state": "unasked", "why": e.get("why", "")})
     return out
 

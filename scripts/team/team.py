@@ -1754,8 +1754,13 @@ def after_job(job: dict, res: dict, state: dict) -> None:
     if result == "merged" and res.get("pr") and job["kind"] != "undo":
         # What the reviewer passed but did not like becomes small work of the
         # team's own. A fix that came from such a note leaves none: no chain.
-        entries = backlog.load(BACKLOG)
-        if not (job["kind"] == "idea" and backlog.source_of(entries, job["title"]) == "review"):
+        small = (
+            rules.small_fix(job["title"])
+            if job["kind"] == "idea"
+            # The same fix, finished on a later night as an open pull request.
+            else (job.get("head") or "").startswith("feat/night-fix-")
+        )
+        if not small:
             for note in res.get("notes_left") or []:
                 backlog.add(BACKLOG, note, "review", why=f"Left open by the review of PR #{res['pr']}: {job['title'][:120]}")
     if result in ("merged", "ready") and res.get("open_question") and job["kind"] == "idea":
@@ -1776,7 +1781,7 @@ def after_job(job: dict, res: dict, state: dict) -> None:
     if job["kind"] != "idea" or not IDEAS.exists():
         return
     text, title = IDEAS.read_text(), job["title"]
-    if result != "merged" and not (result == "yielded" and not res.get("pr")):
+    if result not in ("merged", "ready", "yielded"):
         backlog.note_try(BACKLOG, title, result, (res["reasons"] or ["stopped"])[0])
     today = dt.date.today().isoformat()
     why = (res["reasons"] or ["stopped"])[0].replace("\n", " ")[:300]
@@ -2297,17 +2302,17 @@ def from_chat(state: dict, report: dict) -> None:
     for key in reopen:
         text = rules.reopen_idea(text, key)
     for idea in ideas:  # texted or approved by him: his from here on, whoever found it
-        backlog.add(BACKLOG, idea, "nicola", listed=True)
+        backlog.approve(BACKLOG, idea)
     text, added = rules.add_ideas(text, ideas)
     own = backlog.ready(backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES)
     text, joined = rules.add_ideas(text, own)
-    backlog.mark_listed(BACKLOG, ideas + own)
     if joined:
         report["notes"].append(
             f"{joined} idea{'s' if joined != 1 else ''} from the team's own backlog joined the list"
         )
     if text != before:
         IDEAS.write_text(text)
+    backlog.mark_listed(BACKLOG, own)  # only once the list holds them
     for path in inbox:  # only once the list holds them
         path.unlink(missing_ok=True)
     if added:
@@ -4000,7 +4005,11 @@ def cmd_idea(args) -> int:
 
 def backlog_rows() -> list[dict]:
     ideas = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
-    return backlog.rows(ideas, backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES)
+    with chat.proposals() as items:
+        declined = frozenset(
+            str(p.get("title") or "") for p in items if p.get("kind") == "idea" and p.get("state") == "declined"
+        )
+    return backlog.rows(ideas, backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES, declined)
 
 
 def cmd_backlog(args) -> int:
@@ -4009,8 +4018,12 @@ def cmd_backlog(args) -> int:
     if args.restore:
         back = 0
         with chat.proposals() as items:
+            live = {p.get("key") for p in items if p.get("state") not in ("consumed", "expired")}
             for p in items:
                 if p.get("kind") == "idea" and p.get("state") == "expired" and p.get("title"):
+                    if p.get("key") in live:
+                        continue  # the scout has put the same idea to him again since
+                    live.add(p.get("key"))
                     backlog.add(BACKLOG, p["title"], "scout", why=str(p.get("text") or "").split("\n\n")[0])
                     rules.ask_again(p, dt.datetime.now())
                     back += 1
