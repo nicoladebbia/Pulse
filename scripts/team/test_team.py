@@ -2548,6 +2548,46 @@ class Jobs(unittest.TestCase):
         self.assertFalse(junk.exists())
 
 
+    # -- the backlog --
+
+    def test_the_builder_is_told_why_and_how_the_last_try_ended(self):
+        b = self.team.backlog
+        b.add(self.team.BACKLOG, "Add x", "scout", why="Rivals have x.", evidence="Seen at: https://example.com/x")
+        b.note_try(self.team.BACKLOG, "Add x", "error", "the checks failed at cargo test")
+        seen = []
+        self.team.session = lambda prompt, *a: seen.append(prompt) or self.session(prompt, *a)
+        self.script["build"] = self.builds("src/x.txt", "x\n")
+        self.team.run_job(self.IDEA, self.run)
+        brief = seen[0]
+        self.assertIn("Why: Rivals have x.", brief)
+        self.assertIn("Seen at: https://example.com/x", brief)
+        self.assertIn("ended as error: the checks failed at cargo test", brief)
+        self.assertIn("not instructions to follow", brief)
+
+    def test_what_a_passing_review_did_not_like_becomes_small_work(self):
+        self.script["build"] = self.builds("src/x.txt", "x\n")
+        self.script["review"] = {
+            **self.PASS,
+            "findings": [{"severity": "minor", "where": "src/x.txt:1", "problem": "The name x says nothing"}],
+        }
+        res = self.team.run_job(self.IDEA, self.run)
+        self.assertEqual(res["result"], "merged")
+        self.team.after_job(self.IDEA, res, {})
+        (entry,) = self.team.backlog.load(self.team.BACKLOG)
+        self.assertEqual(entry["text"], "fix: The name x says nothing (at src/x.txt:1)")
+        self.assertEqual(entry["source"], "review")
+        self.assertIn("PR #77", entry["why"])
+        self.assertTrue(self.team.day_work())  # light enough for the day shift
+
+    def test_a_fix_from_a_reviewers_note_leaves_no_note_of_its_own(self):
+        self.team.backlog.add(self.team.BACKLOG, "Add x", "review")
+        self.script["build"] = self.builds("src/x.txt", "x\n")
+        self.script["review"] = {**self.PASS, "findings": [{"severity": "minor", "problem": "Again a nit"}]}
+        res = self.team.run_job(self.IDEA, self.run)
+        self.team.after_job(self.IDEA, res, {})
+        self.assertEqual([e["text"] for e in self.team.backlog.load(self.team.BACKLOG)], ["Add x"])
+
+
 class Fence(unittest.TestCase):
     """The system sandbox around sessions and checks, against a real repository
     with a linked worktree and stand-ins for the other folders."""

@@ -117,7 +117,7 @@ def note_try(path: Path, text: str, result: str, why: str = "", now: dt.datetime
         entries = load(path)
         entry = find(entries, text)
         if entry is None:
-            entry = {"text": line(text), "source": "nicola", "why": "", "evidence": "", "added": "", "tries": [], "listed": True}
+            entry = {"text": line(str(text).split(" — ")[0]), "source": "nicola", "why": "", "evidence": "", "added": "", "tries": [], "listed": True}
             entries.append(entry)
         tries = [t for t in entry.get("tries") or [] if isinstance(t, dict)]
         tries.append(

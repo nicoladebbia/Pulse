@@ -37,6 +37,31 @@ Every PR is looked at again right before its job, because the night's list can b
 
 `~/.pulse-team/IDEAS.md` holds one idea per line. `- [ ]` is open, `- [x]` is built (merged, or waiting in the pull request named on the line), `- [?]` stopped with a question or a reason written after it. Fix the line and set it back to `[ ]` to try again.
 
+## The backlog
+
+`backlog.py` keeps, next to the idea list, what the team knows about every
+idea: who put it there (Nicola, a reviewer's note, the market scout), why, the
+evidence, and how the last three tries ended (`~/.pulse-team/backlog.json`;
+`team.py backlog` prints it in build order, and the night page shows it).
+`IDEAS.md` stays the list the team builds from and the only place that says
+open, built or waiting.
+
+- **Order**: Nicola's ideas first, then reviewers' notes, then the scout's;
+  inside each as the list has them.
+- **The builder gets the whole entry**, quoted as background and not as
+  instructions (part of it was written by a session that read the web).
+- **Reviewers' notes**: the `minor` findings of a review that passed become
+  `fix:` ideas of the team's own (at most `rules.REVIEW_NOTES_MAX` a merged
+  change, and none from a fix that itself came from a note). They join the
+  list by themselves and are light enough for the day shift.
+- **The scout's ideas** are all kept, also the ones over the weekly cap. They
+  are built only after Nicola's yes while `rules.BACKLOG_NEEDS_YES` names the
+  scout.
+- **Nothing runs out**: an idea he did not answer in a week goes back in line
+  and is asked again after `LATER_DAYS` (a question about a stopped job still
+  expires). `team.py backlog --restore` puts back the ones that ran out before.
+- A line he deletes from `IDEAS.md` stays deleted: an entry joins the list once.
+
 ## Telegram
 
 `team.py chat pair` ties one bot to one chat: the token from BotFather is typed once (hidden), then the phone sends the bot a one-time code. The token lives in `~/.pulse-team/secrets/telegram.json` (owner-only) and is read by `chat.py` alone; sessions are fenced off from that folder. A listener (launchd `com.pulse.team.chat`, started by `install` and by `chat pair` from the installed copy, always on) waits on Telegram.
