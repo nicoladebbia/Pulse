@@ -1900,7 +1900,8 @@ def main_ci_passed(sha: str) -> bool:
     failed, is still running, none ran, or GitHub could not be asked."""
     try:
         runs = gh_json(
-            "run", "list", "--commit", sha, "--limit", "50", "--json", "status,conclusion"
+            "run", "list", "--commit", sha, "--limit", "50",
+            "--json", "status,conclusion,workflowName,event",
         )
     except (RuntimeError, ValueError):
         return False
@@ -2315,8 +2316,9 @@ def weekly_board(run: dict, state: dict, name: str, text_of) -> None:
     # The night copies the database only when it has a job. A board counts a
     # whole week, so it gets a copy of today even on a night without one (a
     # failed copy leaves the older one, and the text below says so).
-    if not copied_today(today):
-        copy_database()
+    if not copied_today(today) and not run.get("copy_failed"):
+        # Tried once a night: the second board does not wait for it again.
+        run["copy_failed"] = bool(copy_database())
     if not DB_COPY.exists():
         return
     try:

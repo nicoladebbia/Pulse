@@ -1213,13 +1213,17 @@ class TheQueue(unittest.TestCase):
 
 class WhatGitHubSaidAboutACommit(unittest.TestCase):
     def test_only_runs_that_all_finished_well_count_as_a_pass(self):
-        ok = {"status": "completed", "conclusion": "success"}
+        ok = {"status": "completed", "conclusion": "success", "workflowName": "CI", "event": "push"}
         skipped = {"status": "completed", "conclusion": "skipped"}
+        release = {**ok, "workflowName": "Release"}
+        from_a_pr = {**ok, "event": "pull_request"}
         self.assertTrue(rules.runs_passed([ok, skipped]))
         for runs in (
             [],
             None,
             [skipped],  # nothing really ran
+            [release],  # not main's checks
+            [from_a_pr, skipped],
             [ok, {"status": "in_progress", "conclusion": ""}],
             [ok, {"status": "completed", "conclusion": "failure"}],
             [ok, {"status": "completed", "conclusion": "cancelled"}],
@@ -1372,7 +1376,14 @@ class TheRunLoop(unittest.TestCase):
                 return {"owner": {"login": OWNER}, "nameWithOwner": f"{OWNER}/Pulse"}
             if a[0] == "run":
                 asked.append(a)
-                return [{"status": "completed", "conclusion": "success"}]
+                return [
+                    {
+                        "status": "completed",
+                        "conclusion": "success",
+                        "workflowName": "CI",
+                        "event": "push",
+                    }
+                ]
             return []
 
         self.team.gh_json = gh_json

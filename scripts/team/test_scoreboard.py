@@ -674,8 +674,12 @@ class Weekly(unittest.TestCase):
     def test_an_old_copy_of_the_database_is_named(self):
         old = dt.datetime.combine(self.sunday, dt.time(2, 30)).timestamp()
         os.utime(self.team.DB_COPY, (old, old))
-        self.team.copy_database = lambda: "the live database is busy"
-        self.team.weekly_scoreboard({"scheduled": True}, {})
+        tried = []
+        self.team.copy_database = lambda: tried.append(1) or "the live database is busy"
+        run = {"scheduled": True}
+        self.team.weekly_scoreboard(run, {})
+        self.team.weekly_newsboard(run, {})
+        self.assertEqual(tried, [1])  # the second board does not wait for it again
         self.assertIn(
             f"database copy made on {self.sunday.day} {self.sunday:%b}: anything after it "
             "is missing.",

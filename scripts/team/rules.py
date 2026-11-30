@@ -284,7 +284,14 @@ def runs_passed(runs) -> bool:
         for r in runs
     ):
         return False
-    return any(r.get("conclusion") == "success" for r in runs)
+    # The pass has to be the CI workflow's run for the push to main: a release
+    # build or a PR's run on the same commit says nothing about main's checks.
+    return any(
+        r.get("conclusion") == "success"
+        and r.get("workflowName") == "CI"
+        and r.get("event") == "push"
+        for r in runs
+    )
 
 
 def retry_now(state: dict, key: str) -> None:
