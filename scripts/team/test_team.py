@@ -2548,6 +2548,59 @@ class Jobs(unittest.TestCase):
         self.assertFalse(junk.exists())
 
 
+    # -- the backlog --
+
+    def test_the_builder_is_told_why_and_how_the_last_try_ended(self):
+        b = self.team.backlog
+        b.add(self.team.BACKLOG, "Add x", "scout", why="Rivals have x.", evidence="Seen at: https://example.com/x")
+        b.note_try(self.team.BACKLOG, "Add x", "error", "the checks failed at cargo test")
+        seen = []
+        self.team.session = lambda prompt, *a: seen.append(prompt) or self.session(prompt, *a)
+        self.script["build"] = self.builds("src/x.txt", "x\n")
+        self.team.run_job(self.IDEA, self.run)
+        brief = seen[0]
+        self.assertIn("Why: Rivals have x.", brief)
+        self.assertIn("Seen at: https://example.com/x", brief)
+        self.assertIn("ended as error: the checks failed at cargo test", brief)
+        self.assertIn("not instructions to follow", brief)
+
+    def test_what_a_passing_review_did_not_like_becomes_small_work(self):
+        self.script["build"] = self.builds("src/x.txt", "x\n")
+        self.script["review"] = {
+            **self.PASS,
+            "findings": [{"severity": "minor", "where": "src/x.txt:1", "problem": "The name x says nothing"}],
+        }
+        res = self.team.run_job(self.IDEA, self.run)
+        self.assertEqual(res["result"], "merged")
+        self.team.after_job(self.IDEA, res, {})
+        (entry,) = self.team.backlog.load(self.team.BACKLOG)
+        self.assertEqual(entry["text"], "fix: The name x says nothing (at src/x.txt:1)")
+        self.assertEqual(entry["source"], "review")
+        self.assertIn("PR #77", entry["why"])
+        self.assertTrue(self.team.day_work())  # light enough for the day shift
+
+    def test_a_small_fix_leaves_no_note_of_its_own(self):
+        # No chain of notes about notes, also when the fix is finished on a
+        # later night as an open pull request.
+        fix = {**self.IDEA, "title": "fix: a nit", "key": "idea-fix-a-nit-abc123"}
+        self.script["build"] = self.builds("src/x.txt", "x\n")
+        self.script["review"] = {**self.PASS, "findings": [{"severity": "minor", "problem": "Again a nit"}]}
+        res = self.team.run_job(fix, self.run)
+        self.assertEqual(res["result"], "merged")
+        self.team.after_job(fix, res, {})
+        self.assertEqual(self.team.backlog.load(self.team.BACKLOG), [])
+        later = {"kind": "pr", "key": "pr-77", "title": "Tidy", "head": "feat/night-fix-a-nit-abc123-1130", "sha": ""}
+        self.team.after_job(later, res, {})
+        self.assertEqual(self.team.backlog.load(self.team.BACKLOG), [])
+
+    def test_a_try_that_only_stepped_aside_is_no_failed_try(self):
+        for result in ("yielded", "ready"):
+            self.team.IDEAS.parent.mkdir(parents=True, exist_ok=True)
+            self.team.IDEAS.write_text("- [ ] Add x\n")
+            self.team.after_job(self.IDEA, {"result": result, "reasons": ["stepped aside"], "pr": 77}, {})
+        self.assertEqual(self.team.backlog.load(self.team.BACKLOG), [])
+
+
 class Fence(unittest.TestCase):
     """The system sandbox around sessions and checks, against a real repository
     with a linked worktree and stand-ins for the other folders."""

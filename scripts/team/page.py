@@ -327,6 +327,40 @@ def market_section(market) -> str:
     )
 
 
+FROM = {
+    "nicola": "you",
+    "review": "a reviewer's note",
+    "tester": "the tester",
+    "scout": "the market scout",
+}
+WAITS = {"waiting": "stopped, waits for your answer", "unasked": "waits for your yes"}
+
+
+def backlog_section(report: dict) -> str:
+    """Everything the team holds that is not built yet, in build order, with
+    where each came from. A report from before the backlog shows its open ideas."""
+    rows = report.get("backlog")
+    if rows is None:
+        rows = [
+            {"text": i["text"], "source": "nicola", "state": "open", "why": ""}
+            for i in report.get("ideas", [])
+            if i.get("state") == "open"
+        ]
+    lis = "".join(
+        f"<li>{e(r['text'])} <span class=\"sub\">from {e(FROM.get(r['source'], 'you'))}"
+        + (f"; {e(WAITS[r['state']])}" if r["state"] in WAITS else "")
+        + "</span></li>"
+        for r in rows[:15]
+    ) or "<li>The backlog is empty.</li>"
+    more = f'<p class="sub">and {len(rows) - 15} more</p>' if len(rows) > 15 else ""
+    return (
+        f'<section id="up-next"><h2>Backlog</h2><ol class="plain">{lis}</ol>{more}'
+        '<p class="sub">To add an idea, tell Claude <code>Pulse idea: …</code> in any session. '
+        "The team builds from the top, after open pull requests: your ideas first, then "
+        "what reviewers left, then the scout's. Nothing here runs out.</p></section>"
+    )
+
+
 def render(history: list[dict], market: dict | None = None, agents: str = "") -> str:
     report = history[0] if history else {}
     night = last_night(history)
@@ -377,21 +411,7 @@ def render(history: list[dict], market: dict | None = None, agents: str = "") ->
             f'<section id="skipped"><h2>Left alone</h2><ul class="plain">{lis}</ul></section>'
         )
 
-    open_ideas = [i for i in report.get("ideas", []) if i.get("state") == "open"]
-    lis = (
-        "".join(f"<li>{e(i['text'])}</li>" for i in open_ideas[:10])
-        or "<li>The idea list is empty.</li>"
-    )
-    more = (
-        f'<p class="sub">and {len(open_ideas) - 10} more</p>'
-        if len(open_ideas) > 10
-        else ""
-    )
-    sections.append(
-        f'<section id="up-next"><h2>Up next</h2><ul class="plain">{lis}</ul>{more}'
-        '<p class="sub">To add an idea, tell Claude <code>Pulse idea: …</code> in any session. '
-        "The team builds from the top, after open pull requests.</p></section>"
-    )
+    sections.append(backlog_section(report))
 
     sections.append(market_section(market))
     sections.append(agents)  # the scorecard, made by agents.as_html

@@ -141,6 +141,12 @@ def job_records(day: str, report) -> list[dict]:
     return out
 
 
+def _unanswered(p: dict) -> bool:
+    """A text that ran out, also an idea that went back in line for it (until
+    he answers it after all)."""
+    return p.get("state") == "expired" or (p.get("state") == "queued" and bool(p.get("unanswered")))
+
+
 def read_ledger(path: Path) -> list[dict]:
     """The ledger's lines that can be read; a broken line is skipped."""
     try:
@@ -248,8 +254,8 @@ def card(
         "failed": sum(1 for s in scouted if not s["ok"]),
         "ideas": len(told),
         "taken": sum(1 for p in told if p.get("state") in ("approved", "consumed")),
-        "put_off": sum(1 for p in told if p.get("state") == "queued"),
-        "lost": sum(1 for p in told if p.get("state") == "expired"),
+        "put_off": sum(1 for p in told if p.get("state") == "queued" and not p.get("unanswered")),
+        "lost": sum(1 for p in told if _unanswered(p)),
         "cost": cost(scouted),
     }
 
@@ -267,7 +273,7 @@ def card(
         "undone": None if undone is None else len(undone),
         "questions": len(asked),
         # One sent this morning is not unanswered yet: only one that ran out.
-        "unanswered": sum(1 for p in asked if p.get("state") == "expired"),
+        "unanswered": sum(1 for p in asked if _unanswered(p)),
         "cost": round(builder["cost"] + reviewer["cost"] + scout["cost"] + talker["cost"], 2),
         # A session that timed out or was stopped left no cost figure.
         "uncounted": sum(1 for s in ses if s["outcome"] in ("timeout", "stepped aside")),
