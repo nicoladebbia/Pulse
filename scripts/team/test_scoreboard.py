@@ -613,6 +613,7 @@ class Weekly(unittest.TestCase):
         else:
             os.environ["PULSE_TEAM_HOME"] = saved
         self.team.log = lambda msg: None
+        self.team.LIVE_DB = self.home / "no-live.db"  # never the real one
         self.sent = []
         self.addCleanup(setattr, chat, "send", chat.send)
         chat.send = lambda text, **k: self.sent.append(text) or "sent"
@@ -652,10 +653,33 @@ class Weekly(unittest.TestCase):
         self.team.weekly_scoreboard({"scheduled": True}, state)
         self.assertEqual(self.sent, [])
 
+    def test_a_night_without_a_job_still_reads_a_copy_made_today(self):
+        old = dt.datetime.combine(self.sunday, dt.time(2, 30)).timestamp()
+        os.utime(self.team.DB_COPY, (old, old))
+        copies = []
+
+        def copy():
+            copies.append(1)
+            os.utime(self.team.DB_COPY)  # made now
+            return ""
+
+        self.team.copy_database = copy
+        self.team.weekly_scoreboard({"scheduled": True}, {})
+        self.assertEqual(copies, [1])
+        self.assertNotIn("database copy made on", self.sent[0])
+        # The news board of the same night reads that copy: no second one.
+        self.team.weekly_newsboard({"scheduled": True}, {})
+        self.assertEqual(copies, [1])
+
     def test_an_old_copy_of_the_database_is_named(self):
         old = dt.datetime.combine(self.sunday, dt.time(2, 30)).timestamp()
         os.utime(self.team.DB_COPY, (old, old))
-        self.team.weekly_scoreboard({"scheduled": True}, {})
+        tried = []
+        self.team.copy_database = lambda: tried.append(1) or "the live database is busy"
+        run = {"scheduled": True}
+        self.team.weekly_scoreboard(run, {})
+        self.team.weekly_newsboard(run, {})
+        self.assertEqual(tried, [1])  # the second board does not wait for it again
         self.assertIn(
             f"database copy made on {self.sunday.day} {self.sunday:%b}: anything after it "
             "is missing.",

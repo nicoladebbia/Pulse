@@ -1056,6 +1056,23 @@ class Runner(ChatCase):
             set(job["EnvironmentVariables"]), {"PATH", "HOME", "PULSE_TEAM_HOME"}
         )
 
+    def test_the_listener_can_find_the_programs_the_talker_starts(self):
+        where = {"claude": "/opt/node/bin/claude", "gh": "/opt/homebrew/bin/gh"}
+        dirs = self.team.tool_dirs(which=where.get)
+        self.assertEqual(
+            dirs,
+            ["/opt/node/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"],
+        )
+        job = self.team.chat_job("/usr/bin/python3", self.home / "bin", dirs)
+        self.assertEqual(job["EnvironmentVariables"]["PATH"], ":".join(dirs))
+        # Left to itself it looks them up on this machine and keeps the
+        # system folders (on a machine with a tool in /usr/bin that one moves up).
+        path = self.team.chat_job("/usr/bin/python3", self.home / "bin")[
+            "EnvironmentVariables"
+        ]["PATH"].split(":")
+        self.assertLessEqual({"/usr/bin", "/bin", "/usr/sbin", "/sbin"}, set(path))
+        self.assertEqual(len(path), len(set(path)))
+
     def test_sessions_never_get_the_token(self):
         env = self.team.night_env()
         self.assertFalse(any(TOKEN in str(v) for v in env.values()))

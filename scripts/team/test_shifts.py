@@ -1211,6 +1211,34 @@ class TheQueue(unittest.TestCase):
         self.assertTrue(lines[2].startswith("On"))
 
 
+class WhatGitHubSaidAboutACommit(unittest.TestCase):
+    def test_only_runs_that_all_finished_well_count_as_a_pass(self):
+        ok = {"status": "completed", "conclusion": "success", "workflowName": "CI", "event": "push"}
+        skipped = {"status": "completed", "conclusion": "skipped"}
+        release = {**ok, "workflowName": "Release"}
+        from_a_pr = {**ok, "event": "pull_request"}
+        self.assertTrue(rules.runs_passed([ok, skipped]))
+        for runs in (
+            [],
+            None,
+            [skipped],  # nothing really ran
+            [release],  # not main's checks
+            [from_a_pr, skipped],
+            [ok, {"status": "in_progress", "conclusion": ""}],
+            [ok, {"status": "completed", "conclusion": "failure"}],
+            [ok, {"status": "completed", "conclusion": "cancelled"}],
+            [ok, "not a run"],
+        ):
+            with self.subTest(runs=runs):
+                self.assertFalse(rules.runs_passed(runs))
+
+    def test_closed_prs_are_dropped_and_open_ones_and_ideas_kept(self):
+        state = {"attempts": {"pr-1": {}, "pr-2": {}, "idea-x": {}, "main": {}}}
+        rules.forget_closed(state, [2])
+        self.assertEqual(sorted(state["attempts"]), ["idea-x", "main", "pr-2"])
+        rules.forget_closed({}, [])  # nothing remembered yet
+
+
 class TheRunLoop(unittest.TestCase):
     """team.work from the list of jobs to the report, against a temporary
     home. GitHub and the jobs themselves are played by the test."""
@@ -1337,6 +1365,42 @@ class TheRunLoop(unittest.TestCase):
         self.state["main_ok_sha"] = "an older one"
         self.assertEqual(self.work(), [])
         self.assertNotIn("main", self.report)  # and the day says nothing about main
+
+    def test_by_day_a_main_that_github_passed_is_good_enough_for_a_small_fix(self):
+        self.run["shift"] = "day"
+        self.state["main_ok_sha"] = "an older one"
+        asked = []
+
+        def gh_json(*a):
+            if a[0] == "repo":
+                return {"owner": {"login": OWNER}, "nameWithOwner": f"{OWNER}/Pulse"}
+            if a[0] == "run":
+                asked.append(a)
+                return [
+                    {
+                        "status": "completed",
+                        "conclusion": "success",
+                        "workflowName": "CI",
+                        "event": "push",
+                    }
+                ]
+            return []
+
+        self.team.gh_json = gh_json
+        self.assertEqual(self.work(), [("idea", "merged")])
+        self.assertIn("sha", asked[0])  # asked about this very commit
+        self.assertTrue(self.report["main"]["ok"])
+        # The night still runs its own checks: the day's word is not kept.
+        self.assertEqual(self.state["main_ok_sha"], "an older one")
+
+    def test_a_pr_that_is_no_longer_open_is_forgotten(self):
+        self.state["attempts"] = {
+            "pr-56": {"sha": "a", "result": "needs_user", "tries": 1, "parked": True},
+            "idea-abc": {"sha": "", "result": "error", "tries": 1, "parked": False},
+        }
+        self.team.IDEAS.write_text("# Pulse ideas\n")
+        self.work()
+        self.assertEqual(list(self.state["attempts"]), ["idea-abc"])
 
     def test_a_turn_for_a_serious_problem_does_that_alone(self):
         self.run["shift"] = "incident"
