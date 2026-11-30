@@ -3498,10 +3498,14 @@ def answer_text(line, text: str) -> None:
         for t in turns[-rules.TALK_HISTORY :]
         if isinstance(t, dict)
     )
-    res = talk_session(text, talk_context(cards, problem, switches, release_facts()), history, run)
-    # An answer leaves no file of its own (talk.json is written over each
-    # time), so the scorecard counts texts from this line.
-    agents.note(LEDGER, {"what": "text", "ok": bool(res["ok"]), "cost": round(run["cost"], 4)})
+    res = {"ok": False}
+    try:
+        res = talk_session(text, talk_context(cards, problem, switches, release_facts()), history, run)
+    finally:
+        # An answer leaves no file of its own (talk.json is written over each
+        # time), so the scorecard counts texts from this line, also one that
+        # ended in an error.
+        agents.note(LEDGER, {"what": "text", "ok": bool(res["ok"]), "cost": round(run["cost"], 4)})
     if not res["ok"]:
         log(f"talk: the session failed: {res.get('error', '')[:200]}")
         line.say("I could not answer that just now. Try again in a minute.")
