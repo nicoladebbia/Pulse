@@ -37,6 +37,35 @@ Every PR is looked at again right before its job, because the night's list can b
 
 `~/.pulse-team/IDEAS.md` holds one idea per line. `- [ ]` is open, `- [x]` is built (merged, or waiting in the pull request named on the line), `- [?]` stopped with a question or a reason written after it. Fix the line and set it back to `[ ]` to try again.
 
+## Alone, with limits
+
+- **The switch** (`team.py autonomy`, `~/.pulse-team/autonomy.json`, out of
+  every session's reach): `team.py autonomy features on` lets the team build
+  its own ideas, the scout's included, without asking first
+  (`team.needs_yes()` is then empty and the scout texts no "Build it?"). It
+  cannot be switched on before an undo and a rollback have each been done once
+  on this Mac (`rules.rehearsed` reads the ledger). Off is the default.
+- **The brake**: `rules.BRAKE_UNDONE` merges taken back within
+  `rules.BRAKE_DAYS` days switch it off again at the next run, with a text.
+  Only Nicola switches it back on. Only what was taken back since the switch
+  went on counts. Switched off (by him or by the brake), ideas of the team's
+  own that already joined the list wait again too.
+- **Trading changes need proof** (`rules.trading_proof`): a change to
+  `rules.TRADING_GLOBS` in work the team thought of itself (a reviewer's note,
+  a scout idea he did not say yes to, the tester, a job finished on a later
+  night) merges alone only when a backtest under `research/` was committed
+  before the first commit that touches trading code, the builder says what it
+  showed (`trading_proof`) and the reviewer re-ran it and set `proof_ok`. The
+  proof is on the page and in the pull request. Without it the job stops for
+  Nicola. An idea he wrote or said yes to, and an undo, are his wish and pass
+  as before; an incident's fix still always waits.
+- **The day's money**: no new job and no new session starts once the day's
+  runs have spent `COST_CAP` dollars on AI (25; `PULSE_TEAM_COST_CAP`). The
+  report says so. A serious problem in the running app and an undo are still
+  looked into.
+- The hard list does not move: protected files, the live broker address,
+  secrets, releases, deleting data.
+
 ## Decide instead of ask
 
 - The brief (end of this file) tells a builder to make every choice that can

@@ -61,6 +61,11 @@ GIT_GLOBAL_DIR = Path.home() / ".config/git"
 DB_COPY = HOME / "db/pulse-copy.db"  # tonight's copy of the live database
 DB_JOB = HOME / "db/job.db"  # what sessions use; a fresh clone of the copy per job
 IDEAS = HOME / "IDEAS.md"
+AUTONOMY = HOME / "autonomy.json"  # what the team may do without a yes (team.py autonomy)
+try:
+    COST_CAP = float(os.environ.get("PULSE_TEAM_COST_CAP") or 25)
+except ValueError:
+    COST_CAP = 25.0  # dollars of AI a day
 BACKLOG = HOME / "backlog.json"  # what the team knows about each idea (backlog.py)
 UNDO_DIR = HOME / "undo"  # one file for each undo that was asked for
 LEDGER = HOME / "ledger.jsonl"  # what the scorecard counts beside the run folders
@@ -179,6 +184,7 @@ BUILDER_SCHEMA = {
         "summary": {"type": "string"},
         "question": {"type": "string"},
         "decisions": {"type": "array", "items": {"type": "string"}},
+        "trading_proof": {"type": "string"},
         "pr_title": {"type": "string"},
         "pr_body": {"type": "string"},
         "try_it": {"type": "array", "items": {"type": "string"}},
@@ -209,6 +215,7 @@ REVIEW_SCHEMA = {
         "not_verified": {"type": "array", "items": {"type": "string"}},
         "try_it": {"type": "array", "items": {"type": "string"}},
         "new_dependencies": {"type": "array", "items": {"type": "string"}},
+        "proof_ok": {"type": "boolean"},
     },
     "required": ["verdict", "summary", "findings"],
 }
@@ -224,6 +231,8 @@ You are on a new branch made from the latest main.
 2. If it is too big for one night, build the smallest slice that is useful by itself and say what is left.
 3. Build it with tests, run the checks, and see it working for real where you safely can.
 4. Commit. Do not push.
+
+If the job changes what Pulse buys or sells, how much, or where its stops are: first write a backtest under `research/` with its pass mark stated in it, and commit it BEFORE you touch the trading code. Run it. If it does not clear its mark, do not make the change: return `blocked` and say what the backtest showed. If it does, put what it tested and its numbers in `trading_proof`. Never move the mark after seeing the result.
 
 Return `done` with `pr_title`, `pr_body` (markdown: what and why, how you verified it, a short "Try it yourself" list), `summary`, `try_it` and `decisions` (the choices you made for him, as the brief says; with a `question` too if a part is left that needs his answer). Return `needs_user` with one `question` only for what the brief names as his, or `blocked` with the reason in `summary`."""
 
@@ -290,6 +299,7 @@ See it with `git diff origin/{base}...HEAD` and `git log origin/{base}..HEAD`. T
 4. If it edits CLAUDE.md or other instructions for Claude sessions: it may only describe the code. Anything that changes how sessions behave or loosens a rule is a `blocker`.
 5. Run the tests that matter and, where it is safe, see the change working for real (the run-pulse skill explains how). List what you actually ran in `verified` and what you could not check in `not_verified`.
 6. List new dependencies in `new_dependencies`.
+7. If it changes what Pulse buys or sells, how much, or where its stops are: it needs a backtest under `research/` that was committed before the trading code changed (`git log` shows the order). Run it yourself. Set `proof_ok` to true only if it runs, its pass mark was written down before the result and not moved since, it tests the very rule this change ships, and the result clears that mark. In every other case set it to false and say what is missing; that alone is not a `fail`, it only means Nicola decides.
 
 Do not edit or commit anything. Verdict `fail` if there is any `blocker` or `major` finding; `minor` findings alone pass. Be concrete: file, line, what goes wrong and with which input.
 `summary`: two or three plain sentences, for a non-developer, on what this change does. `try_it`: steps Nicola can follow to see it."""
@@ -608,6 +618,11 @@ def session(
     prompt: str, cwd: Path, schema: dict, minutes: int, name: str, run: dict
 ) -> dict:
     """One unattended `claude -p` session. Returns {ok, data, error}."""
+    urgent = run.get("shift") == "incident" or (run.get("job") or {}).get("kind") in ("incident", "undo")
+    if not urgent and "spent_before" in run and over_cost(run):
+        # No new session once the day's money for AI is spent. (A serious
+        # problem in the running app is still looked into.)
+        return {"ok": False, "data": {}, "error": f"the day's ${COST_CAP:.0f} for AI was spent"}
     cmd = [
         "claude",
         "-p",
@@ -1002,6 +1017,8 @@ def finished(b: dict, res: dict) -> bool:
     res["decisions"] = list(
         dict.fromkeys((res.get("decisions") or []) + rules.decisions(data.get("decisions")))
     )[: rules.DECISIONS_MAX]
+    if str(data.get("trading_proof") or "").strip():
+        res["proof"] = " ".join(str(data["trading_proof"]).split())[:900]
     if data.get("status") == "done":
         if str(data.get("question") or "").strip():
             res["open_question"] = " ".join(str(data["question"]).split())[:600]
@@ -1026,6 +1043,7 @@ def publish(wt: Path, branch: str, res: dict, title: str, body: str) -> str:
     body_file.write_text(
         (body or res["summary"] or title)
         + rules.decisions_text(res.get("decisions") or [])
+        + (f"\n\n### The proof for the trading change\n\n{res['proof']}" if res.get("proof") else "")
         + "\n\n_Built by the Pulse team, with nobody at the keyboard._\n"
     )
     code, out = gh(
@@ -1253,6 +1271,19 @@ def land(
                 )
             keep_work(job, res, wt, branch, base, title, body, built)
             return ""
+    elif not his_own(job):
+        # Its own idea (a reviewer's note, the scout's, a job finished on a
+        # later night) that changes how Pulse trades: alone only with proof.
+        res.pop("proved", None)  # main may have moved since an earlier look
+        trading = gate_violations(wt, base, sha, trading=True)
+        if trading:
+            lacks = rules.trading_proof(commit_paths(wt, base, sha), res.get("proof") or "", res.get("proof_ok"))
+            if lacks:
+                res["result"] = "needs_user"
+                res["reasons"] += [*trading, f"it may not merge alone: {lacks}"]
+                keep_work(job, res, wt, branch, base, title, body, built)
+                return ""
+            res["proved"] = True
     now = fetch_base()
     if now != base:
         return now
@@ -1314,6 +1345,73 @@ def merge_commit(pr) -> str:
     except (RuntimeError, ValueError):
         return ""
     return str((view.get("mergeCommit") or {}).get("oid") or "")
+
+
+def his_own(job: dict) -> bool:
+    """Is this job an idea Nicola wrote or said yes to? Then a trading change
+    in it is his wish. A pull request finished on a later night does not say
+    where it came from, so it counts as the team's."""
+    if job["kind"] in ("undo", "main"):
+        return True  # he asked for it by name; a red main is fixed as it always was
+    if job["kind"] != "idea":
+        return job["kind"] == "pr" and not (job.get("head") or "").startswith(rules.TEAM_PREFIXES)
+    entries = backlog._read(BACKLOG)
+    if entries is None:  # a backlog that cannot be read vouches for nothing
+        return False
+    entry = backlog.find(entries, job["title"]) or {}
+    return bool(entry.get("approved")) or backlog.source_of([entry] if entry else [], job["title"]) == "nicola"
+
+
+def commit_paths(wt: Path, base: str, tip: str) -> list[list[str]]:
+    """The paths each commit of the change touched, oldest first (merges of
+    main left out)."""
+    code, out = git("log", "--reverse", "--no-merges", "--no-renames", "--name-only", "--format=%x00", f"{base}..{tip}", cwd=wt)
+    if code != 0:
+        return []
+    return [[p for p in block.split("\n") if p.strip()] for block in out.split("\x00") if block.strip()]
+
+
+# -- what the team may do without a yes --
+
+
+def autonomy() -> dict:
+    data = load_json(AUTONOMY, {})
+    return data if isinstance(data, dict) else {}
+
+
+def features_alone() -> bool:
+    return autonomy().get("features") is True
+
+
+def needs_yes() -> tuple[str, ...]:
+    """The sources whose ideas wait for Nicola's yes right now."""
+    return () if features_alone() else rules.BACKLOG_NEEDS_YES
+
+
+def apply_brake(report: dict) -> None:
+    """Too many merges taken back: the team asks again before it builds its
+    own ideas, until Nicola switches that back on."""
+    if not features_alone():
+        return
+    why = rules.brake(agents.read_ledger(LEDGER), dt.date.today(), str(autonomy().get("on_at") or ""))
+    if not why:
+        return
+    save_json(AUTONOMY, {**autonomy(), "features": False, "brake": f"{dt.date.today()}: {why}"})
+    said = (
+        f"The team put its own brake on: {why}. From now it asks before it builds its own ideas again. "
+        "Tell Claude \"team: features alone on\" when you want that back."
+    )
+    report["notes"].append(said)
+    with contextlib.suppress(Exception):
+        chat.send(said, serious=True)
+
+
+def spent_today(state: dict) -> float:
+    return float((state.get("spent") or {}).get(dt.date.today().isoformat()) or 0)
+
+
+def over_cost(run: dict) -> bool:
+    return run.get("spent_before", 0) + run["cost"] >= COST_CAP
 
 
 def note_merge(pr, title: str, by: str) -> None:
@@ -1536,6 +1634,7 @@ def do_job(job: dict, res: dict, run: dict) -> None:
                 ]
                 if review.get("verdict") == "pass" and not bad:
                     res["notes_left"] = rules.review_notes(review.get("findings") or [])
+                    res["proof_ok"] = review.get("proof_ok")
                     new_base = land(
                         job,
                         res,
@@ -2016,7 +2115,7 @@ def day_work() -> bool:
     ideas = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
     if any(i["state"] == "open" and rules.small_fix(i["text"]) for i in ideas):
         return True
-    if any(rules.small_fix(t) for t in backlog.ready(backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES)):
+    if any(rules.small_fix(t) for t in backlog.ready(backlog.load(BACKLOG), needs_yes())):
         return True  # a reviewer's note that has not joined the list yet
     if chat.INBOX.is_dir() and any(chat.INBOX.glob("*.json")):
         return True
@@ -2085,6 +2184,8 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         )
         run["nothing_done"] = True
         return
+    run["spent_before"] = spent_today(state)
+    apply_brake(report)
     log("fetching")
     if git("fetch", "origin", "--prune")[0] != 0:
         report["notes"].append("could not reach GitHub; nothing was done")
@@ -2099,7 +2200,14 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         pr["busy"] = local_work(pr.get("headRefName") or "")
     rules.forget_closed(state, [pr.get("number") for pr in prs])
     ideas = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
-    ideas = backlog.ranked(ideas, backlog.load(BACKLOG))
+    entries, hold = backlog.load(BACKLOG), needs_yes()
+    # An idea of the team's own that joined the list while it worked alone
+    # waits again once that is switched off (by him or by the brake).
+    ideas = [
+        i
+        for i in backlog.ranked(ideas, entries)
+        if not ((e := backlog.find(entries, i["text"])) and e.get("source") in hold and not e.get("approved"))
+    ]
 
     shift = run.get("shift", "night")
     main_sha = git("rev-parse", f"origin/{BASE}")[1]
@@ -2200,6 +2308,12 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
             why = f"stopped after {done} of {total} jobs ({why}); the rest wait"
         elif job["kind"] != "incident" and minutes_since(started) > BUDGET_MIN:
             why = f"ran out of time after {done} of {total} jobs; the rest wait for tomorrow"
+        elif job["kind"] not in ("incident", "undo") and over_cost(run):
+            why = (
+                f"the day's ${COST_CAP:.0f} for AI was spent (${run['spent_before'] + run['cost']:.2f}) "
+                f"after {done} of {total} jobs; the rest wait for tomorrow"
+            )
+            report["capped"] = True
         if why:
             report["notes"].append(why)
             break
@@ -2313,7 +2427,7 @@ def from_chat(state: dict, report: dict) -> None:
     for idea in ideas:  # texted or approved by him: his from here on, whoever found it
         backlog.approve(BACKLOG, idea)
     text, added = rules.add_ideas(text, ideas)
-    own = backlog.ready(backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES)
+    own = backlog.ready(backlog.load(BACKLOG), needs_yes())
     text, joined = rules.add_ideas(text, own)
     if joined:
         report["notes"].append(
@@ -2484,8 +2598,8 @@ def market_scout(run: dict, today: dt.date) -> tuple[bool, str]:
         # Every idea of the scout is kept, also the ones he is not asked about
         # this week: the backlog forgets nothing.
         backlog.add(BACKLOG, title, "scout", why=f"{f['title']}. {f['evidence']}", evidence=f"Seen at: {f['where']}")
-        if queued == scout.PROPOSALS_MAX:
-            continue
+        if queued == scout.PROPOSALS_MAX or features_alone():
+            continue  # with features alone it joins the list by itself: nothing to ask
         try:
             queued += bool(chat.propose("idea", title, text, key=key))
         except Exception as e:  # noqa: BLE001 - the look is kept without this idea
@@ -2591,6 +2705,10 @@ def finish(report: dict, run: dict, state: dict, started: dt.datetime) -> int:
     report["ideas"] = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
     report["backlog"] = backlog_rows()
     report["cost"] = round(run["cost"], 2)
+    today = dt.date.today().isoformat()
+    # One day's spend is kept, for the cap; older days are in the run files.
+    state["spent"] = {today: round(spent_today(state) + run["cost"], 4)}
+    report["alone"] = features_alone()
     report["minutes"] = round((dt.datetime.now() - started).total_seconds() / 60)
     report["finished"] = dt.datetime.now().isoformat(timespec="minutes")
     save_json(run["dir"] / "report.json", report)
@@ -4033,7 +4151,32 @@ def backlog_rows() -> list[dict]:
         declined = frozenset(
             str(p.get("title") or "") for p in items if p.get("kind") == "idea" and p.get("state") == "declined"
         )
-    return backlog.rows(ideas, backlog.load(BACKLOG), rules.BACKLOG_NEEDS_YES, declined)
+    return backlog.rows(ideas, backlog.load(BACKLOG), needs_yes(), declined)
+
+
+def cmd_autonomy(args) -> int:
+    """What the team may do without a yes. `features on` lets it build its own
+    ideas (the scout's too) without asking first; the hard list in rules.py
+    stays as it is."""
+    now = autonomy()
+    if args.what == "features" and args.to == "on":
+        why = rules.rehearsed(agents.read_ledger(LEDGER))
+        if why:
+            print(f"Not switched on: {why}.")
+            return 1
+        save_json(AUTONOMY, {"features": True, "since": dt.date.today().isoformat(), "on_at": f"{dt.datetime.now():%Y-%m-%d %H:%M}"})
+    elif args.what == "features" and args.to == "off":
+        save_json(AUTONOMY, {**now, "features": False})
+    now = autonomy()
+    print(
+        "The team builds its own ideas without asking first: "
+        + ("yes" if now.get("features") is True else "no")
+        + (f" (since {now['since']})" if now.get("features") is True and now.get("since") else "")
+    )
+    if now.get("brake") and now.get("features") is not True:
+        print(f"Its own brake went on {now['brake']}.")
+    print(f"AI spend today: ${spent_today(load_json(HOME / 'state.json', {})):.2f} of ${COST_CAP:.0f}.")
+    return 0
 
 
 def cmd_backlog(args) -> int:
@@ -4109,6 +4252,10 @@ def main() -> int:
     rb.add_argument("--dry", action="store_true", help="only say what would happen")
     rb.add_argument("--tell", action="store_true")
     rb.set_defaults(fn=cmd_rollback)
+    au = sub.add_parser("autonomy", help="what the team may do without a yes")
+    au.add_argument("what", nargs="?", choices=["features"])
+    au.add_argument("to", nargs="?", choices=["on", "off"])
+    au.set_defaults(fn=cmd_autonomy)
     bl = sub.add_parser("backlog", help="the ideas the team holds, in build order")
     bl.add_argument("--restore", action="store_true", help="put back the ideas whose text ran out unanswered")
     bl.set_defaults(fn=cmd_backlog)

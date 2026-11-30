@@ -107,6 +107,7 @@ TRADING_GLOBS = [
     "crates/pulse-fetcher/src/pipeline/trading.rs",
     "crates/pulse-fetcher/src/pipeline/signals.rs",
     "crates/pulse-fetcher/src/pipeline/live.rs",
+    "crates/pulse-fetcher/src/pipeline/tickers.rs",  # which company a story or filing is booked to
     "crates/pulse-fetcher/src/pipeline/form4.rs",  # which insider buys become trades
     "crates/pulse-fetcher/src/sources/edgar.rs",
     "crates/pulse-fetcher/src/decisions.rs",  # runs inside every buy
@@ -138,6 +139,70 @@ def trading_violations(changes: list[tuple[str, str]]) -> list[str]:
         for _status, path in changes
         if any(fnmatch.fnmatch(path, g) for g in TRADING_GLOBS)
     ]
+
+
+# A change to how Pulse trades that the team thought of itself may merge alone
+# only with proof: a backtest committed BEFORE the first commit that changes
+# the trading code (so its bar was not fitted to the result), the builder's
+# account of it, and a reviewer who re-ran it and says it holds.
+PROOF_GLOBS = ("research/**",)
+
+
+def proof_first(commits: list[list[str]]) -> bool:
+    """`commits` are the changed paths of each commit of the change, oldest
+    first. True when a backtest was committed before any trading code."""
+    seen = traded = False
+    for paths in commits:
+        proof = any(fnmatch.fnmatch(p, g) for p in paths for g in PROOF_GLOBS)
+        if traded and proof:
+            return False  # a mark moved after the result is no proof
+        if any(fnmatch.fnmatch(p, g) for p in paths for g in TRADING_GLOBS):
+            if not seen:
+                return False
+            traded = True
+        seen = seen or proof
+    return traded
+
+
+def trading_proof(commits: list[list[str]], said: str, reviewer_ok) -> str:
+    """'' when a trading change may merge alone, else what its proof lacks."""
+    if not proof_first(commits):
+        return "no backtest was committed (under research/) before the trading code changed"
+    if not str(said or "").strip():
+        return "the builder gave no account of what the backtest shows"
+    if reviewer_ok is not True:
+        return "the reviewer did not confirm that the backtest supports the change"
+    return ""
+
+
+BRAKE_UNDONE, BRAKE_DAYS = 2, 7
+
+
+def brake(ledger: list[dict], today: dt.date, since: str = "") -> str:
+    """'' or why the team goes back to asking before it builds its own ideas:
+    too many of its merges were taken back lately."""
+    first = (today - dt.timedelta(days=BRAKE_DAYS - 1)).isoformat()
+    # Only what was taken back since it was switched on (`since`, as
+    # 'YYYY-MM-DD HH:MM'): the undo that rehearsed it, and whatever led to an
+    # earlier brake, do not count.
+    n = sum(
+        1
+        for r in ledger
+        if r.get("what") == "undone"
+        and first <= str(r.get("day") or "") <= today.isoformat()
+        and f"{r.get('day') or ''} {r.get('at') or '00:00'}" >= since
+    )
+    if n >= BRAKE_UNDONE:
+        return f"{n} merged changes were taken back in the last {BRAKE_DAYS} days"
+    return ""
+
+
+def rehearsed(ledger: list[dict]) -> str:
+    """'' when an undo and a rollback have each been done once on this Mac,
+    else what is missing. Until then the team does not work without a yes."""
+    done = {r.get("what") for r in ledger}
+    missing = [w for w, name in (("an undo", "undone"), ("a rollback", "rolled_back")) if name not in done]
+    return "" if not missing else f"{' and '.join(missing)} has not been tried once on this Mac yet"
 
 
 def forbidden_content(diff: str) -> list[str]:

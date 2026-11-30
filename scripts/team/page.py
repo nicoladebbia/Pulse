@@ -94,6 +94,9 @@ def _job(job: dict, repo: str) -> str:
         parts.append(f"<p>{e(job['summary'])}</p>")
     parts.append(_items("Why it stopped", job.get("reasons") or []))
     parts.append(_items("Decided for you", job.get("decisions") or []))
+    if job.get("proof"):
+        label = "Changes how Pulse trades; the proof" if job.get("proved") else "What the builder gave as proof"
+        parts.append(_items(label, [job["proof"]]))
     if job.get("open_question"):
         label = "Still open, asked with the week's questions" if job.get("follow_up") else "Still open, says the builder"
         parts.append(_items(label, [job["open_question"]]))
