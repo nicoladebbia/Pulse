@@ -32,6 +32,7 @@ ROLES = {
     "builder": "Builder",
     "reviewer": "Reviewer",
     "scout": "Market scout",
+    "tester": "Tester",
     "talker": "Telegram agent",
 }
 
@@ -63,6 +64,8 @@ def session_record(day: str, name: str, text: str) -> dict | None:
         job, part = m["job"], m["part"]
     elif name.endswith(("-market.jsonl", "-market.json")):
         role, job, part = "scout", "market", "market"
+    elif name.endswith("-tester.json"):
+        role, job, part = "tester", "tester", "tester"
     else:
         return None
     res = closing(text)
@@ -193,6 +196,7 @@ def card(
     proposals: list,
     today: dt.date,
     days: int,
+    backlog: list | None = None,
 ) -> dict:
     """The scorecard for the `days` days that end today."""
     first = f"{today - dt.timedelta(days=days - 1):%Y-%m-%d}"
@@ -259,6 +263,28 @@ def card(
         "cost": cost(scouted),
     }
 
+    looks = [s for s in ses if s["role"] == "tester"]
+    # What became of its findings is in the backlog: each entry keeps its tries.
+    mine = [
+        e
+        for e in backlog or []
+        if isinstance(e, dict) and e.get("source") == "tester" and first <= str(e.get("added") or "")[:10] <= last
+    ]
+
+    def ended(e: dict) -> str:
+        tries = [t for t in e.get("tries") or [] if isinstance(t, dict)]
+        return str(tries[-1].get("result") or "") if tries else ""
+
+    tester = {
+        "sessions": len(looks),
+        "failed": sum(1 for s in looks if not s["ok"]),
+        "found": sum(int(r.get("found") or 0) for r in led if r.get("what") == "tested"),
+        "filed": len(mine),
+        "merged": sum(1 for e in mine if ended(e) == "merged"),
+        "dropped": sum(1 for e in mine if ended(e) in STOPS),
+        "cost": cost(looks),
+    }
+
     texts = [r for r in led if r.get("what") == "text"]
     talker = {
         "sessions": len(texts),
@@ -274,7 +300,7 @@ def card(
         "questions": len(asked),
         # One sent this morning is not unanswered yet: only one that ran out.
         "unanswered": sum(1 for p in asked if _unanswered(p)),
-        "cost": round(builder["cost"] + reviewer["cost"] + scout["cost"] + talker["cost"], 2),
+        "cost": round(builder["cost"] + reviewer["cost"] + scout["cost"] + tester["cost"] + talker["cost"], 2),
         # A session that timed out or was stopped left no cost figure.
         "uncounted": sum(1 for s in ses if s["outcome"] in ("timeout", "stepped aside")),
     }
@@ -284,6 +310,7 @@ def card(
         "builder": builder,
         "reviewer": reviewer,
         "scout": scout,
+        "tester": tester,
         "talker": talker,
     }
 
@@ -332,6 +359,14 @@ def line(role: str, c: dict) -> str:
         if r["failed"]:
             parts.append(f"{r['failed']} failed")
         return ", ".join(parts)
+    if role == "tester":
+        parts = [
+            _n(r["sessions"], "look"),
+            f"{_n(r['filed'], 'finding')} filed: {r['merged']} merged, {r['dropped']} dropped",
+        ]
+        if r["failed"]:
+            parts.append(f"{r['failed']} failed")
+        return ", ".join(parts)
     return (
         f"{_n(r['sessions'], 'text')}: {r['answered']} answered, {r['failed']} failed"
     )
@@ -349,6 +384,9 @@ def warning(role: str, c: dict) -> str:
         return "passed a change that was undone later"
     if role == "scout" and r["ideas"] >= 3 and not r["taken"]:
         return "many ideas, none taken up"
+    # The same bar as tester.room, which then lets it file one finding a night.
+    if role == "tester" and r["merged"] + r["dropped"] >= 6 and r["merged"] * 3 < r["merged"] + r["dropped"]:
+        return "most of its findings come to nothing: it files one a night until that changes"
     if role == "talker" and r["failed"]:
         return "a text went unanswered"
     return ""
@@ -416,5 +454,10 @@ def build(home: Path, today: dt.date) -> tuple[dict, dict]:
         proposals = json.loads((home / "proposals.json").read_text())
     except (OSError, ValueError):
         proposals = []
+    try:
+        entries = json.loads((home / "backlog.json").read_text())
+    except (OSError, ValueError):
+        entries = []
     args = (sessions, jobs, ledger, proposals, today)
-    return card(*args, 7), card(*args, 30)
+    entries = entries if isinstance(entries, list) else []
+    return card(*args, 7, entries), card(*args, 30, entries)

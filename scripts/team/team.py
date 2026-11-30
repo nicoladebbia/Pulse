@@ -45,6 +45,7 @@ import rules  # noqa: E402
 import newsboard  # noqa: E402
 import scoreboard  # noqa: E402
 import scout  # noqa: E402
+import tester  # noqa: E402
 import watch  # noqa: E402
 
 HOME = Path(os.environ.get("PULSE_TEAM_HOME") or Path.home() / ".pulse-team")
@@ -94,12 +95,14 @@ def _int(name: str, default: int) -> int:
 
 MAX_JOBS = _int("PULSE_TEAM_MAX_JOBS", 3)
 BUDGET_MIN = _int("PULSE_TEAM_BUDGET_MIN", 240)  # no new job starts after this
-DAY_MIN = _int("PULSE_TEAM_DAY_MIN", 120)  # all the light work of one day, in minutes
+DAY_MIN = _int("PULSE_TEAM_DAY_MIN", 240)  # all the light work of one day, in minutes
 BUILDER_MIN = _int("PULSE_TEAM_BUILDER_MIN", 75)
 REVIEWER_MIN = _int("PULSE_TEAM_REVIEWER_MIN", 40)
 CHECKS_MIN = _int("PULSE_TEAM_CHECKS_MIN", 60)
 CI_MIN = _int("PULSE_TEAM_CI_MIN", 45)
 SCOUT_MIN = _int("PULSE_TEAM_SCOUT_MIN", 30)  # the weekly look at the market
+TESTER_MIN = _int("PULSE_TEAM_TESTER_MIN", 30)  # the tester's daily look
+TESTER_OFF = HOME / "tester-off"  # exists = no daily look (team.py tester off)
 JOB_MIN = _int("PULSE_TEAM_JOB_MIN", 180)  # one job starts no new pass after this
 MAX_FIX_ROUNDS = _int("PULSE_TEAM_FIX_ROUNDS", 2)
 MAX_MAIN_MOVES = 2  # times a job starts over because main changed under it
@@ -2362,6 +2365,7 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
         log(f"{BASE} has not been checked since it changed: small fixes wait for the night")
 
     weekly_market(run, state, report)
+    daily_tester(run, state, report)
 
     if re.fullmatch(r"pr-\d+", args.only or ""):
         rules.retry_now(state, args.only)  # asked for by name: forget its last stop
@@ -2632,6 +2636,91 @@ def tell(report: dict, run: dict) -> None:
         chat.send(page.chat_digest(report, url))
     except Exception as e:  # noqa: BLE001
         log(f"could not text the night's report: {type(e).__name__}")
+
+
+def daily_tester(run: dict, state: dict, report: dict) -> None:
+    """Once a scheduled night: the tester's look at Pulse (tester.py). What it
+    finds is filed in the backlog as small fixes; it builds nothing itself, is
+    tried once a night and never fails the night."""
+    today = dt.date.today()
+    if (
+        not run.get("scheduled")
+        or run.get("shift", "night") != "night"
+        or run.get("abort")
+        or paused()
+        or TESTER_OFF.exists()
+        or state.get("tester_day") == today.isoformat()
+    ):
+        return
+    # Counted before the session starts: a look that takes the run down with
+    # it is still tonight's look.
+    state["tester_day"] = today.isoformat()
+    save_json(HOME / "state.json", state)
+    entries = backlog.load(BACKLOG)
+    most, why = tester.quota(entries, today)
+    if not most:
+        report["notes"].append(f"the tester did not look tonight: {why}")
+        return
+    log("the tester's daily look")
+    try:
+        note = tester_look(run, report, entries, most, why)
+    except Yielded as y:
+        note = f"the tester's look was stopped ({y})"
+    except Exception as e:  # noqa: BLE001 - the night goes on without it
+        note = f"the tester's look failed ({type(e).__name__})"
+    report["notes"].append(note)
+
+
+def tester_look(run: dict, report: dict, entries: list[dict], most: int, why: str) -> str:
+    """The session on a checkout of main with a fresh copy of the database,
+    then at most `most` findings into the backlog. Returns the night's line."""
+    if not DB_COPY.exists() or dt.date.fromtimestamp(DB_COPY.stat().st_mtime) != dt.date.today():
+        fresh_database(report)  # a night without jobs made no copy yet
+    reset_job_db()
+    known = [str(e.get("text")) for e in entries if e.get("source") == "tester" and not e.get("tries")]
+    wt = make_worktree(f"origin/{BASE}", None)
+    try:
+        res = session(tester.prompt(known), wt, tester.SCHEMA, TESTER_MIN, f"{stamp()}-tester", run)
+    finally:
+        git("worktree", "remove", "--force", str(wt))
+    if not res["ok"]:
+        # The reason can hold words from the database's news: one plain line.
+        return f"the tester did not finish ({scout.one_line(res['error'], 120)})"
+    result = tester.clean(res["data"])
+    filed = 0
+    for f in result["findings"]:
+        if filed == most:
+            break
+        filed += bool(
+            backlog.add(
+                BACKLOG,
+                f["title"],
+                "tester",
+                why=f"The tester saw: {f['what']} ({f['severity']}, in the {f['where']})",
+                evidence=f["evidence"],
+            )
+        )
+    agents.note(LEDGER, {"what": "tested", "found": len(result["findings"]), "filed": filed})
+    report["tester"] = {**result, "filed": filed}
+    return tester.night_note(result, filed, why)
+
+
+def cmd_tester(args) -> int:
+    """`team.py tester [on|off]`: the daily look, and what became of its findings."""
+    if args.to == "off":
+        TESTER_OFF.write_text(dt.datetime.now().isoformat(timespec="seconds") + "\n")
+    elif args.to == "on":
+        TESTER_OFF.unlink(missing_ok=True)
+    entries, today = backlog.load(BACKLOG), dt.date.today()
+    rec = tester.record(entries, today)
+    most, why = tester.quota(entries, today)
+    print("The tester looks at Pulse every night: " + ("no (switched off)" if TESTER_OFF.exists() else "yes"))
+    print(
+        f"Last {tester.RECORD_DAYS} days: {rec['filed']} findings filed, {rec['merged']} merged, "
+        f"{rec['dropped']} dropped, {rec['open']} open."
+    )
+    print(f"Tonight it may file {most}" + (f": {why}." if why else "."))
+    return 0
 
 
 def weekly_market(run: dict, state: dict, report: dict) -> None:
@@ -4406,6 +4495,9 @@ def main() -> int:
     au.add_argument("what", nargs="?", choices=["features", "releases"])
     au.add_argument("to", nargs="?", choices=["on", "off"])
     au.set_defaults(fn=cmd_autonomy)
+    te = sub.add_parser("tester", help="the daily look at Pulse: on, off, and its record")
+    te.add_argument("to", nargs="?", choices=["on", "off"])
+    te.set_defaults(fn=cmd_tester)
     bl = sub.add_parser("backlog", help="the ideas the team holds, in build order")
     bl.add_argument("--restore", action="store_true", help="put back the ideas whose text ran out unanswered")
     bl.set_defaults(fn=cmd_backlog)

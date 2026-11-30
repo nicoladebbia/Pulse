@@ -39,6 +39,12 @@ Every PR is looked at again right before its job, because the night's list can b
 
 `~/.pulse-team/IDEAS.md` holds one idea per line. `- [ ]` is open, `- [x]` is built (merged, or waiting in the pull request named on the line), `- [?]` stopped with a question or a reason written after it. Fix the line and set it back to `[ ]` to try again.
 
+## The tester
+
+Once every scheduled night, before the jobs, one session uses Pulse the way Nicola does (`tester.py`, `team.daily_tester`): on a checkout of `main`, with a fresh copy of the database, it goes through the newest briefing, the signals and trades with their explanations, the calendar and the phone snapshot, and reports at most five things he would trip over, each with the query that shows it. It builds nothing. Its answer is read as text from a stranger (`tester.clean`: the database holds news from the web), and at most `tester.FINDINGS_MAX` findings a night are filed in the backlog as small fixes (`fix: …`, source `tester`), which the day shift and the night build like a reviewer's note. A trading change among them still needs proof (below).
+
+The scorecard decides its room (`tester.quota`): once `tester.JUDGED_MIN` of its findings of the last `tester.RECORD_DAYS` days have an outcome and fewer than a third of those were merged, it files one a night until its record is better, and the scorecard says so. With `tester.OPEN_MAX` findings still unbuilt it does not look at all. `team.py tester` shows its record, `team.py tester off|on` switches the look. A look costs one session (at most `PULSE_TEAM_TESTER_MIN` minutes) and counts toward the day's AI money.
+
 ## Alone, with limits
 
 - **The switch** (`team.py autonomy`, `~/.pulse-team/autonomy.json`, out of
@@ -181,7 +187,7 @@ launchd wakes the runner every hour at :30. `rules.shift_due` says what that hou
 
 - **The night** (02:30, as above): everything, heavy work included.
 - **A serious problem** waits in the queue: a turn for that and nothing else, at any hour, whoever is at the Mac.
-- **By day** (09:00 to 21:00): light work only, and only when some waits. Light work is an open idea whose line starts with `fix:`, and bringing in what Nicola sent through Telegram. Pull requests, a red `main`, features, the weekly boards and the market scout stay night work; when `main` changed since a night last checked it, the small fixes wait for the night too. A day has 120 minutes for the team in all (`PULSE_TEAM_DAY_MIN`), and an hour with nothing to do leaves no report and no text.
+- **By day** (09:00 to 21:00): light work only, and only when some waits. Light work is an open idea whose line starts with `fix:`, and bringing in what Nicola sent through Telegram. Pull requests, a red `main`, features, the weekly boards and the market scout stay night work; when `main` changed since a night last checked it, the small fixes wait for the night too. The tester's findings are filed as `fix:` lines, so they are day work too. A day has 240 minutes for the team in all (`PULSE_TEAM_DAY_MIN`), and an hour with nothing to do leaves no report and no text.
 - **Nothing**, when the team is paused.
 
 By day the team steps aside for Nicola. He counts as working when one of his own Claude sessions on this Mac wrote to its log in the last 10 minutes (`rules.owner_active` reads the times of the logs under `~/.claude/projects`, never what is in them). The team's own sessions and the ones other programs start in temporary folders do not count. No day turn starts while he works, and one that is running stops.
