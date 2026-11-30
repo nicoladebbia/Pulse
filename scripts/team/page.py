@@ -93,6 +93,10 @@ def _job(job: dict, repo: str) -> str:
     if job.get("summary"):
         parts.append(f"<p>{e(job['summary'])}</p>")
     parts.append(_items("Why it stopped", job.get("reasons") or []))
+    parts.append(_items("Decided for you", job.get("decisions") or []))
+    if job.get("open_question"):
+        label = "Still open, asked with the week's questions" if job.get("follow_up") else "Still open, says the builder"
+        parts.append(_items(label, [job["open_question"]]))
     parts.append(_items("Try it", job.get("try_it") or []))
     parts.append(_items("Not checked", job.get("not_verified") or []))
     parts.append(_items("New dependencies", job.get("new_dependencies") or []))
@@ -147,9 +151,15 @@ def needs_you(report: dict, night: dict | None = None) -> list[str]:
     if night:
         handled = frozenset(j["pr"] for j in report.get("jobs", []) if j.get("pr"))
         out += [w for w in _left(night, handled) if w not in out]
-    for i in report.get("ideas", []):
-        if i.get("state") == "waiting":
-            out.append(f"Idea: {i['text']}")
+    # One quiet line for every idea that stopped with a question, however long
+    # ago: he answers one in his own words when he likes, and it opens again.
+    parked = [i["text"].split(" — ")[0] for i in report.get("ideas", []) if i.get("state") == "waiting"]
+    if parked:
+        n = len(parked)
+        out.append(
+            f"{n} idea{'s' if n != 1 else ''} wait{'s' if n == 1 else ''} for an answer from you "
+            "(text it to the team in your own words, any time): " + "; ".join(p[:90] for p in parked[:5])
+        )
     # What the watch saw in the installed app when the night ended.
     for f in report.get("watch") or []:
         out.append(f"{'Serious, in' if f.get('serious') else 'In'} the running app: {f.get('text', '')}")
@@ -158,7 +168,7 @@ def needs_you(report: dict, night: dict | None = None) -> list[str]:
     asked = [
         a
         for a in report.get("asked") or []
-        if a.get("state") != "queued" or a.get("kind") == "question"
+        if a.get("state") != "queued" or (a.get("kind") == "question" and not a.get("not_before"))
     ]
     if asked:
         out.append(
@@ -213,6 +223,7 @@ def as_text(report: dict, night: dict | None = None) -> str:
         pr = f" (PR #{j['pr']})" if j.get("pr") else ""
         lines.append(f"  [{label}] {j.get('title', '')}{pr}")
         lines += [f"      {r}" for r in (j.get("reasons") or [])[:3]]
+        lines += [f"      decided for you: {d}" for d in (j.get("decisions") or [])[:5]]
     if not report.get("jobs"):
         lines.append("  Nothing to work on.")
     lines += [f"  note: {n}" for n in report.get("notes", [])]
@@ -242,7 +253,7 @@ def chat_digest(report: dict, url: str = "") -> str:
             ]
     stopped = [j for j in jobs if j.get("result") in ("needs_user", "blocked")]
     if stopped:
-        lines.append(f"Stopped for you: {len(stopped)}. I ask about each one below.")
+        lines.append(f"Stopped for you: {len(stopped)}. I ask about ideas on Monday, about anything else right after this.")
     retry = sum(1 for j in jobs if j.get("result") == "error")
     if retry:
         lines.append(f"Failed and will be tried again: {retry}")

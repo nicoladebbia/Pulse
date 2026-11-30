@@ -2601,6 +2601,45 @@ class Jobs(unittest.TestCase):
         self.assertEqual(self.team.backlog.load(self.team.BACKLOG), [])
 
 
+    # -- decide instead of ask --
+
+    def test_what_the_builder_decided_is_told_and_goes_into_the_pull_request(self):
+        done = {**self.DONE, "decisions": ["Called the page Listen; the other option was Audio.", "  ", 7]}
+        self.script["build"] = self.builds("src/x.txt", "x\n", done)
+        res = self.team.run_job(self.IDEA, self.run)
+        self.assertEqual(res["result"], "merged")
+        self.assertEqual(res["decisions"], ["Called the page Listen; the other option was Audio."])
+        self.assertIn("decided for you: Called the page Listen", page.as_text({"jobs": [res]}))
+        self.assertIn("Decided for you", page._job(res, "nicola/Pulse"))
+
+    def test_a_part_that_needs_his_answer_waits_as_an_idea_of_its_own(self):
+        done = {**self.DONE, "question": "Should the paid step be live trading? Yes, or keep all free."}
+        self.script["build"] = self.builds("src/x.txt", "x\n", done)
+        self.team.IDEAS.parent.mkdir(parents=True, exist_ok=True)
+        self.team.IDEAS.write_text("- [ ] Add x\n")
+        res = self.team.run_job(self.IDEA, self.run)
+        self.assertEqual(res["result"], "merged")  # the part that stands alone shipped
+        self.team.after_job(self.IDEA, res, {})
+        ideas = self.team.rules.parse_ideas(self.team.IDEAS.read_text())
+        self.assertEqual([i["state"] for i in ideas], ["done", "waiting"])
+        (w,) = self.team.waiting_ideas()
+        self.assertEqual(w["title"], "The rest of: Add x")
+        self.assertIn("Should the paid step be live trading?", w["question"])
+        self.assertEqual(res["follow_up"], w["key"])
+        # His answer by text opens it again, and the builder reads it.
+        plan = self.team.rules.talk_plan(
+            [{"kind": "answer", "idea": 1, "text": "Yes, live trading is the paid step"}], [], False,
+            waiting=self.team.waiting_ideas(),
+        )
+        self.assertIn("open again", self.team.do_now(plan["now"][0], False))
+        state = {}
+        self.team.from_chat(state, {"notes": []})
+        ideas = self.team.rules.parse_ideas(self.team.IDEAS.read_text())
+        self.assertEqual([(i["text"], i["state"]) for i in ideas][1], ("The rest of: Add x", "open"))
+        self.assertEqual(state["notes"][w["key"]], "Yes, live trading is the paid step")
+        self.assertEqual(self.team.waiting_ideas(), [])
+
+
 class Fence(unittest.TestCase):
     """The system sandbox around sessions and checks, against a real repository
     with a linked worktree and stand-ins for the other folders."""

@@ -191,7 +191,7 @@ def proposals():
         _save(PROPOSALS, items)
 
 
-def propose(kind: str, title: str, text: str, key: str, job: str = "") -> str:
+def propose(kind: str, title: str, text: str, key: str, job: str = "", not_before: dt.datetime | None = None) -> str:
     """Queue something to ask Nicola; the daemon texts it when it may. One per
     `key`: asked, waiting or declined is not asked again. Returns the id, or ''
     when it was already there."""
@@ -213,6 +213,7 @@ def propose(kind: str, title: str, text: str, key: str, job: str = "") -> str:
                 "text": text.strip()[:1500],
                 "state": "queued",
                 "created": now,
+                **({"not_before": _stamp(not_before)} if not_before else {}),
             }
         )
     return pid
