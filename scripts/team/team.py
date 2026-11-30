@@ -1419,8 +1419,10 @@ def auto_release(report: dict, state: dict) -> None:
     merged = sum(1 for j in report.get("jobs", []) if j.get("result") == "merged")
     facts = {}
     if merged:
-        git("fetch", "origin", "--prune", timeout=120)  # the night's merges were made on GitHub
-        facts = release_facts()
+        # The night's merges were made on GitHub: without a fetch the release
+        # would be of main as it was before them.
+        if git("fetch", "origin", "--prune", timeout=120)[0] == 0:
+            facts = release_facts()
     today = dt.date.today().isoformat()
     main_ok = bool(facts.get("sha")) and main_checks(facts["sha"]) in ("pass", "pending")
     why = rules.release_alone(merged, facts.get("new"), main_ok, str(state.get("released") or ""), today, paused())
@@ -1443,9 +1445,16 @@ def auto_release(report: dict, state: dict) -> None:
         )
 
 
-def self_check() -> str:
-    """Does the Pulse that was just installed work? '' or what is wrong: the
-    app must open and stay open, and its fetcher must answer."""
+SELF_CHECK_TRIES = 3
+
+
+def self_check(tag: str) -> str:
+    """Does the Pulse that was just installed work? '' or what is wrong: it
+    must be the version that was released, open and stay open, and have a
+    fetcher that starts. A fetcher that could not reach the broker (exit 1, or
+    no answer in time) says nothing about the release and is no failure."""
+    if installed_version() != tag.lstrip("v"):
+        return f"the installed app is version {installed_version() or 'unknown'}, not {tag}"
     was = app_running()
     sh(["open", "-a", "Pulse"], cwd=HOME, timeout=30)
     time.sleep(SELF_CHECK_S)
@@ -1457,9 +1466,15 @@ def self_check() -> str:
     if not watch.FETCHER.exists():
         return "the new app has no fetcher"
     # The call Pulse's own schedule makes: no lock, nothing written.
-    code = watch.exit_code([str(watch.FETCHER), "--mode", "market-open"])
-    if code not in (0, 3):
-        return f"its fetcher did not answer (exit {code})"
+    for n in range(SELF_CHECK_TRIES):
+        code = watch.exit_code([str(watch.FETCHER), "--mode", "market-open"])
+        if code in (0, 3):
+            return ""
+        if code not in (1, None):
+            return f"its fetcher did not start (exit {code})"
+        if n + 1 < SELF_CHECK_TRIES:
+            time.sleep(SELF_CHECK_S)
+    log("release: the broker could not be reached for the check of the fetcher; the release is kept")
     return ""
 
 
@@ -1495,7 +1510,7 @@ def release_followup() -> None:
         return
     RELEASE_CHECK.unlink(missing_ok=True)
     if how == "failed" and installed_version() == str(check["tag"]).lstrip("v"):
-        said = back_after(check["tag"], "the first briefing with it was not made")
+        said = back_after(check["tag"], "no briefing was made with it")
         log(f"release: {said}")
         chat.send(said, serious=True)
     elif how == "done":
@@ -2051,8 +2066,10 @@ def cmd_run(args) -> int:
     scheduled = getattr(args, "scheduled", False)
     if scheduled:  # proof that launchd still wakes the team
         (HOME / "wake.txt").write_text(started.isoformat(timespec="seconds") + "\n")
-        with contextlib.suppress(Exception):  # never in the way of the night
+        try:
             release_followup()
+        except Exception as e:  # noqa: BLE001 - never in the way of the night
+            log(f"release: the look at the first briefing broke off ({type(e).__name__}: {str(e)[-200:]})")
     with open(HOME / "lock", "w") as lock:  # held until the run is over
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2808,8 +2825,10 @@ def finish(report: dict, run: dict, state: dict, started: dt.datetime) -> int:
     state["spent"] = {today: round(spent_today(state) + run["cost"], 4)}
     report["alone"] = features_alone()
     if run.get("scheduled") and report.get("shift", "night") == "night" and releases_alone():
-        with contextlib.suppress(Exception):  # a release that cannot start never fails the night
+        try:
             auto_release(report, state)
+        except Exception as e:  # noqa: BLE001 - a release that cannot start never fails the night
+            log(f"release: could not start one ({type(e).__name__}: {str(e)[-200:]})")
     report["minutes"] = round((dt.datetime.now() - started).total_seconds() / 60)
     report["finished"] = dt.datetime.now().isoformat(timespec="minutes")
     save_json(run["dir"] / "report.json", report)
@@ -3943,6 +3962,13 @@ def cmd_release_finish(args) -> int:
         outcome = release_outcome(tag)
         if outcome != "success":
             said = f"Pulse {tag} was not installed: {outcome}. The app on this Mac is unchanged."
+        elif getattr(args, "auto", False) and (paused() or not releases_alone()):
+            # The wait for checks and the build is long: he, or the brake, may
+            # have said stop meanwhile.
+            said = (
+                f"Pulse {tag} is built, but I did not install it: releasing by itself was switched off "
+                "or the team paused while it was building. The app's Update button offers it."
+            )
         else:
             problem = install_release(tag)
             said = (
@@ -3953,7 +3979,7 @@ def cmd_release_finish(args) -> int:
             if not problem:
                 agents.note(LEDGER, {"what": "released", "tag": tag, "auto": bool(getattr(args, "auto", False))})
             if not problem and getattr(args, "auto", False):
-                wrong = self_check()
+                wrong = self_check(tag)
                 if wrong:
                     said = back_after(tag, wrong)
                 else:
@@ -4278,9 +4304,15 @@ def cmd_autonomy(args) -> int:
         if why:
             print(f"Not switched on: {why}.")
             return 1
-        keep = {k: v for k, v in now.items() if k in ("features", "releases")}
+        # Each switch keeps its own stamp: the brake counts what was taken
+        # back since features went on, whatever happens to the other switch.
+        keep = {k: v for k, v in now.items() if k in ("features", "releases", "since", "on_at", "releases_since")}
         stamp = dt.datetime.now()
-        save_json(AUTONOMY, {**keep, "since": f"{stamp:%Y-%m-%d}", "on_at": f"{stamp:%Y-%m-%d %H:%M}", args.what: True})
+        if args.what == "features":
+            keep.update(since=f"{stamp:%Y-%m-%d}", on_at=f"{stamp:%Y-%m-%d %H:%M}")
+        else:
+            keep["releases_since"] = f"{stamp:%Y-%m-%d}"
+        save_json(AUTONOMY, {**keep, args.what: True})
     elif args.what and args.to == "off":
         save_json(AUTONOMY, {**now, args.what: False})
     now = autonomy()

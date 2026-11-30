@@ -30,15 +30,19 @@ class Rules(unittest.TestCase):
             self.assertIn("nothing new", rules.release_alone(**{**ok, "new": new}))
         self.assertIn("one release a day", rules.release_alone(**{**ok, "released": "2026-11-30"}))
 
-    def test_the_first_briefing_after_a_release_decides(self):
-        since = NOW - dt.timedelta(hours=3)
+    def test_one_briefing_made_clears_a_release_and_one_not_made_does_not_blame_it(self):
+        since = NOW - dt.timedelta(hours=5)
+        fail = lambda h: ("brief_fail", since + dt.timedelta(hours=h), "morning 1")  # noqa: E731
         before = ("brief_fail", since - dt.timedelta(hours=1), "morning 1")
         self.assertEqual(rules.briefing_since([before], since, NOW), "wait")
         self.assertEqual(rules.briefing_since([before, ("brief_done", NOW, "morning")], since, NOW), "done")
-        late = [("brief_fail", since + dt.timedelta(hours=1), "x"), ("brief_done", NOW, "y")]
-        self.assertEqual(rules.briefing_since(late, since, NOW), "failed")  # the first one counts
+        self.assertEqual(rules.briefing_since([fail(1), fail(2)], since, NOW), "wait")  # no network at 08:00
+        self.assertEqual(rules.briefing_since([fail(1), fail(2), ("brief_done", NOW, "y")], since, NOW), "done")
+        self.assertEqual(rules.briefing_since([fail(1), fail(2), fail(3)], since, NOW), "failed")
         self.assertEqual(rules.briefing_since([("manage_ok", NOW, "")], since, NOW), "wait")
-        self.assertEqual(rules.briefing_since([], NOW - dt.timedelta(hours=37), NOW), "gone")
+        old = NOW - dt.timedelta(hours=37)
+        self.assertEqual(rules.briefing_since([], old, NOW), "gone")
+        self.assertEqual(rules.briefing_since([("brief_fail", NOW, "x")], old, NOW), "failed")
         self.assertEqual(rules.briefing_since(None, since, NOW), "gone")
 
 
@@ -128,16 +132,56 @@ class Alone(unittest.TestCase):
         self.assertEqual((self.rolled, self.sent), ([], []))
         self.assertTrue(any(r.get("what") == "release_ok" for r in t.agents.read_ledger(t.LEDGER)))
         self.followup([("brief_fail", dt.datetime.now(), "morning 1")])
+        self.assertEqual(self.rolled, [])  # one try not made is routine
+        self.followup([("brief_fail", dt.datetime.now(), "morning 1")] * 3)
         self.assertEqual(len(self.rolled), 1)
-        self.assertIn("first briefing", self.sent[0])
+        self.assertIn("no briefing was made", self.sent[0])
         self.assertFalse(t.RELEASE_CHECK.exists())
 
     def test_a_failed_briefing_on_another_version_rolls_nothing_back(self):
         t = self.team
         real = t.watch.read_events
         self.addCleanup(setattr, t.watch, "read_events", real)
-        self.followup([("brief_fail", dt.datetime.now(), "morning 1")], installed="0.8.9")
+        self.followup([("brief_fail", dt.datetime.now(), "morning 1")] * 3, installed="0.8.9")
         self.assertEqual((self.rolled, self.sent), ([], []))
+
+    def check(self, codes, installed="0.8.8"):
+        t = self.team
+        t.installed_version = lambda: installed
+        t.app_running = lambda: True
+        t.sh = lambda *a, **kw: (0, "", "")
+        self.addCleanup(setattr, t.time, "sleep", t.time.sleep)
+        t.time.sleep = lambda s: None
+        fetcher = self.home / "pulse-fetcher"
+        fetcher.write_text("")
+        real = (t.watch.FETCHER, t.watch.exit_code)
+        self.addCleanup(lambda: (setattr(t.watch, "FETCHER", real[0]), setattr(t.watch, "exit_code", real[1])))
+        t.watch.FETCHER = fetcher
+        left = list(codes)
+        t.watch.exit_code = lambda cmd, **kw: left.pop(0)
+        return t.self_check("v0.8.8")
+
+    def test_the_check_blames_the_release_only_for_what_is_the_releases(self):
+        self.assertEqual(self.check([0]), "")
+        self.assertEqual(self.check([3]), "")  # the market is closed: an answer
+        self.assertEqual(self.check([1, None, 1]), "")  # the broker was not reachable
+        self.assertEqual(self.check([1, 0]), "")
+        self.assertIn("did not start", self.check([2]))
+        self.assertIn("not v0.8.8", self.check([0], installed="0.8.7"))
+        self.team.installed_version = lambda: "0.8.8"
+        self.team.app_running = lambda: False
+        self.assertIn("did not stay open", self.team.self_check("v0.8.8"))
+
+    def test_a_release_built_after_the_switch_went_off_is_not_installed(self):
+        t = self.team
+        said = []
+        self.addCleanup(setattr, t.chat, "bot", t.chat.bot)
+        t.chat.bot = lambda: type("L", (), {"say": lambda self, text: said.append(text)})()
+        t.tag_release = lambda tag, sha: ""
+        t.release_outcome = lambda tag: "success"
+        t.install_release = lambda tag, app=None: self.fail("installed")
+        t.cmd_release_finish(argparse.Namespace(tag="v0.8.8", sha=SHA, auto=True))
+        self.assertIn("did not install it", said[0])
 
     def test_the_switch_needs_the_rehearsal_and_keeps_the_other_switch(self):
         t = self.team
@@ -148,6 +192,12 @@ class Alone(unittest.TestCase):
         t.cmd_autonomy(argparse.Namespace(what="features", to="on"))
         self.assertEqual(t.cmd_autonomy(on), 0)
         self.assertTrue(t.releases_alone() and t.features_alone())
+        now = t.autonomy()
+        self.assertTrue(now["on_at"] and now["releases_since"])
+        stamp = now["on_at"]
+        t.save_json(t.AUTONOMY, {**now, "on_at": "2026-01-01 00:00"})
+        t.cmd_autonomy(on)  # the other switch's stamp stays
+        self.assertEqual(t.autonomy()["on_at"], "2026-01-01 00:00", stamp)
         t.cmd_autonomy(argparse.Namespace(what="releases", to="off"))
         self.assertFalse(t.releases_alone())
         self.assertTrue(t.features_alone())
