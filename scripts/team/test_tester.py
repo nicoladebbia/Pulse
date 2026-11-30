@@ -95,6 +95,14 @@ class Room(unittest.TestCase):
         self.assertEqual((rec["role"], rec["ok"], rec["cost"]), ("tester", True, 2.0))
 
 
+class Installed(unittest.TestCase):
+    def test_every_module_of_the_team_is_installed(self):
+        team = importlib.import_module("team")
+        here = Path(__file__).resolve().parent
+        modules = {p.name for p in here.glob("*.py") if not p.name.startswith("test_")}
+        self.assertEqual(modules - set(team.INSTALLED), set())
+
+
 class Night(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
