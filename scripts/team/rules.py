@@ -262,6 +262,31 @@ def clear_attempt(state: dict, key: str) -> None:
     (state.get("attempts") or {}).pop(key, None)
 
 
+def forget_closed(state: dict, open_prs: list) -> None:
+    """Drop what is remembered about PRs that are no longer open (merged or
+    closed): they used to stay in the state as "parked" for good."""
+    attempts = state.get("attempts") or {}
+    keep = {f"pr-{n}" for n in open_prs}
+    for key in [k for k in attempts if re.fullmatch(r"pr-\d+", k) and k not in keep]:
+        del attempts[key]
+
+
+def runs_passed(runs) -> bool:
+    """GitHub's workflow runs on one commit: all finished, none failed, and at
+    least one that really ran."""
+    if not isinstance(runs, list) or not runs:
+        return False
+    good = {"success", "skipped", "neutral"}
+    if any(
+        not isinstance(r, dict)
+        or r.get("status") != "completed"
+        or r.get("conclusion") not in good
+        for r in runs
+    ):
+        return False
+    return any(r.get("conclusion") == "success" for r in runs)
+
+
 def retry_now(state: dict, key: str) -> None:
     """A job asked for by name: forget its last stop. If the team itself put the
     `needs-you` label on the PR, keep only that fact, so the team's own label

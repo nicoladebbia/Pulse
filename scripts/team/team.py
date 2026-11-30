@@ -1895,6 +1895,18 @@ def stepper(run: dict, state: dict, started: dt.datetime):
     return cancel
 
 
+def main_ci_passed(sha: str) -> bool:
+    """Did every GitHub check on this commit of main end well? False when one
+    failed, is still running, none ran, or GitHub could not be asked."""
+    try:
+        runs = gh_json(
+            "run", "list", "--commit", sha, "--limit", "50", "--json", "status,conclusion"
+        )
+    except (RuntimeError, ValueError):
+        return False
+    return rules.runs_passed(runs)
+
+
 def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> None:
     problem = fence_problem()
     if problem:
@@ -1916,12 +1928,18 @@ def work(args, run: dict, state: dict, report: dict, started: dt.datetime) -> No
     prs = gh_json("pr", "list", "--state", "open", "--limit", "50", "--json", PR_FIELDS)
     for pr in prs:
         pr["busy"] = local_work(pr.get("headRefName") or "")
+    rules.forget_closed(state, [pr.get("number") for pr in prs])
     ideas = rules.parse_ideas(IDEAS.read_text()) if IDEAS.exists() else []
 
     shift = run.get("shift", "night")
     main_sha = git("rev-parse", f"origin/{BASE}")[1]
     main_ok = state.get("main_ok_sha") == main_sha
     known = main_ok or shift == "night"  # only the night spends an hour on checking main
+    if not main_ok and shift == "day" and main_ci_passed(main_sha):
+        # A merge by day used to stop every small fix until the night. GitHub
+        # ran the same checks on that commit (checks.sh follows ci.yml), so
+        # its pass is enough for light work; the night still checks here.
+        main_ok = known = True
     if not main_ok and shift == "night":
         log(f"checking {BASE} ({main_sha[:7]})")
         wt = make_worktree(f"origin/{BASE}", None)
@@ -2291,9 +2309,15 @@ def weekly_board(run: dict, state: dict, name: str, text_of) -> None:
         not run.get("scheduled")
         or run.get("shift", "night") != "night"
         or run.get("nothing_done")
-        or not DB_COPY.exists()
         or not scoreboard.due(today, state.get(f"{name}_week", ""))
     ):
+        return
+    # The night copies the database only when it has a job. A board counts a
+    # whole week, so it gets a copy of today even on a night without one (a
+    # failed copy leaves the older one, and the text below says so).
+    if not copied_today(today):
+        copy_database()
+    if not DB_COPY.exists():
         return
     try:
         last_day = scoreboard.last_week_end(today)
@@ -2313,6 +2337,13 @@ def weekly_board(run: dict, state: dict, name: str, text_of) -> None:
         chat.send(scoreboard.shorten(text, whole=f"team.py {name}", warning=warning))
     except Exception as e:  # noqa: BLE001
         log(f"the weekly {name} failed: {type(e).__name__}")
+
+
+def copied_today(today: dt.date) -> bool:
+    try:
+        return dt.date.fromtimestamp(DB_COPY.stat().st_mtime) >= today
+    except OSError:
+        return False
 
 
 def scoreboard_text(last_day: dt.date, days: int = 7) -> str:
@@ -2335,7 +2366,9 @@ def finish(report: dict, run: dict, state: dict, started: dt.datetime) -> int:
     git("fetch", "origin", "--prune", "--tags")
     tag = git("describe", "--tags", "--abbrev=0", f"origin/{BASE}")[1]
     count = (
-        git("rev-list", "--count", "--merges", f"{tag}..origin/{BASE}")[1]
+        # Merges into main only: a branch that merged main into itself is
+        # not a change waiting for a release (it made 11 PRs read as 22).
+        git("rev-list", "--count", "--merges", "--first-parent", f"{tag}..origin/{BASE}")[1]
         if tag
         else "0"
     )
@@ -2429,6 +2462,19 @@ def publish_page(html: Path, url: str) -> bool:
 # ---------------------------------------------------------------- commands --
 
 
+# What the runner and the talker start by name. launchd gives a job no PATH of
+# its own, so the folders these live in are written into each job that needs
+# them when it is installed.
+TOOLS = ["claude", "gh", "pnpm", "node", "cargo", "rustc", "git", "sqlite3", "python3"]
+SYSTEM_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+
+def tool_dirs(which=shutil.which) -> list[str]:
+    """The folders of the tools that are installed, then the system's, each once."""
+    found = [which(t) for t in TOOLS]
+    return list(dict.fromkeys([str(Path(f).parent) for f in found if f] + SYSTEM_DIRS))
+
+
 def launchd_job(python: str, bin_dir: Path, dirs: list[str]) -> dict:
     """The launchd agent: an hourly wake-up, never an Hour (see RUN_AT)."""
     return {
@@ -2474,27 +2520,11 @@ def cmd_install(_args) -> int:
             "`[x]` = built (merged, or waiting in the pull request named on the line), "
             "`[?]` = it stopped and says why; fix the line and set it back to `[ ]`.\n\n"
         )
-    tools = [
-        "claude",
-        "gh",
-        "pnpm",
-        "node",
-        "cargo",
-        "rustc",
-        "git",
-        "sqlite3",
-        "python3",
-    ]
-    missing = [t for t in tools if not shutil.which(t)]
+    missing = [t for t in TOOLS if not shutil.which(t)]
     if missing:
         print(f"missing tools: {', '.join(missing)}")
         return 1
-    dirs = list(
-        dict.fromkeys(
-            [str(Path(shutil.which(t)).parent) for t in tools]
-            + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        )
-    )
+    dirs = tool_dirs()
     plist = launchd_job(shutil.which("python3"), bin_dir, dirs)
     PLIST.parent.mkdir(parents=True, exist_ok=True)
     PLIST.write_bytes(plistlib.dumps(plist))
@@ -2513,8 +2543,11 @@ def cmd_install(_args) -> int:
     return 0
 
 
-def chat_job(python: str, bin_dir: Path) -> dict:
-    """The launchd agent that keeps the Telegram listener running."""
+def chat_job(python: str, bin_dir: Path, dirs: list[str] | None = None) -> dict:
+    """The launchd agent that keeps the Telegram listener running. The listener
+    starts the talker (`chat.wake_talker`), which starts `claude`, `gh` and
+    `git` by name: without their folders in PATH every plain-words text failed
+    (27 Nov 2026: "execvp() of 'claude' failed")."""
     return {
         "Label": CHAT_LABEL,
         "ProgramArguments": [python, str(bin_dir / "team.py"), "chat", "run"],
@@ -2524,7 +2557,7 @@ def chat_job(python: str, bin_dir: Path) -> dict:
         "StandardOutPath": str(HOME / "chat.log"),
         "StandardErrorPath": str(HOME / "chat.log"),
         "EnvironmentVariables": {
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "PATH": ":".join(dirs if dirs is not None else tool_dirs()),
             "HOME": str(Path.home()),
             "PULSE_TEAM_HOME": str(HOME),
         },
