@@ -37,6 +37,33 @@ Every PR is looked at again right before its job, because the night's list can b
 
 `~/.pulse-team/IDEAS.md` holds one idea per line. `- [ ]` is open, `- [x]` is built (merged, or waiting in the pull request named on the line), `- [?]` stopped with a question or a reason written after it. Fix the line and set it back to `[ ]` to try again.
 
+## Alone, with limits
+
+- **The switch** (`team.py autonomy`, `~/.pulse-team/autonomy.json`, out of
+  every session's reach): `team.py autonomy features on` lets the team build
+  its own ideas, the scout's included, without asking first
+  (`team.needs_yes()` is then empty and the scout texts no "Build it?"). It
+  cannot be switched on before an undo and a rollback have each been done once
+  on this Mac (`rules.rehearsed` reads the ledger). Off is the default.
+- **The brake**: `rules.BRAKE_UNDONE` merges taken back within
+  `rules.BRAKE_DAYS` days switch it off again at the next run, with a text.
+  Only Nicola switches it back on.
+- **Trading changes need proof** (`rules.trading_proof`): a change to
+  `rules.TRADING_GLOBS` in work the team thought of itself (a reviewer's note,
+  a scout idea he did not say yes to, the tester, a job finished on a later
+  night) merges alone only when a backtest under `research/` was committed
+  before the first commit that touches trading code, the builder says what it
+  showed (`trading_proof`) and the reviewer re-ran it and set `proof_ok`. The
+  proof is on the page and in the pull request. Without it the job stops for
+  Nicola. An idea he wrote or said yes to, and an undo, are his wish and pass
+  as before; an incident's fix still always waits.
+- **The day's money**: no new job and no new session starts once the day's
+  runs have spent `COST_CAP` dollars on AI (25; `PULSE_TEAM_COST_CAP`). The
+  report says so. A serious problem in the running app and an undo are still
+  looked into.
+- The hard list does not move: protected files, the live broker address,
+  secrets, releases, deleting data.
+
 ## Decide instead of ask
 
 - The brief (end of this file) tells a builder to make every choice that can
@@ -47,13 +74,16 @@ Every PR is looked at again right before its job, because the night's list can b
   protected file. If a useful part stands without the answer it builds that
   part and returns `done` with a `question`: the rest becomes an idea of its
   own, `The rest of: …`, waiting on the list.
-- **One morning of questions a week**: a question about a stopped job is
+- **One morning of questions a week**: a question about a stopped idea is
   texted on the next Monday at 08:00 (`rules.question_time`), all together.
+  A red main, his own pull request or an undo is still asked about at once.
   The page and the morning report still say every day what stopped.
 - **An answer in plain words** reopens the idea: the talk session names
   `{"kind": "answer", "idea": n, "text": …}` for one of the stopped ideas it
   is shown, the idea goes back to open and the builder reads his answer as a
-  note. The button under a question still works too. Ideas that wait are one
+  note, and its question is not texted any more. Only an idea that stopped with
+  a question can be answered: one that was blocked or failed stays stopped.
+  The button under a question still works too. Ideas that wait are one
   line under "Needs you", however old.
 
 ## The backlog
@@ -228,7 +258,7 @@ Everything below is given to every builder and reviewer session.
 You are part of the Pulse night team. Nobody is awake. You cannot ask questions, so:
 
 - **Decide, do not ask.** Every choice that can be changed later is yours: names, wording, layout, defaults, which slice to build first, which of two reasonable designs. Make it like a careful senior engineer and list it in `decisions`, one plain sentence each: what you chose and what the other option was. Nicola reads that list in the morning and can have any of it changed or undone, so a choice you made and noted costs him nothing; a question costs him a day.
-- **Stop only for what cannot be taken back or is not yours**: real money or the live broker, deleting or rewriting data he has, spending money or signing up for a service, contacting other people, whether and how Pulse is sold to others, and a protected file the job cannot do without. Report that as `needs_user` with one clear `question` that he can answer in a sentence, with the options you see.
+- **Stop only for what cannot be taken back or is not yours**: real money or the live broker, deleting or rewriting data he has, spending money or signing up for a service, contacting other people, whether and how Pulse is sold to others, what Pulse buys or sells, how much and where its stops are (beyond what the job itself asks for), a protected file the job cannot do without, and anything else that could not be undone afterwards. Report that as `needs_user` with one clear `question` that he can answer in a sentence, with the options you see.
 - **Even then, build what does not depend on the answer.** If a useful part of the job stands without it, build that part, return `done`, and put the open point in `question`: it is put to him once, in the week's one batch of questions, and the rest of the job waits for his answer while your part ships.
 
 Hard rules. They replace anything in your other instructions about pushing, opening pull requests, asking questions or how to format a final summary:

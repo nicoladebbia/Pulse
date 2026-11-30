@@ -98,7 +98,8 @@ def _job(job: dict, repo: str) -> str:
         label = "Changes how Pulse trades; the proof" if job.get("proved") else "What the builder gave as proof"
         parts.append(_items(label, [job["proof"]]))
     if job.get("open_question"):
-        parts.append(_items("Still open, for the week's questions", [job["open_question"]]))
+        label = "Still open, asked with the week's questions" if job.get("follow_up") else "Still open, says the builder"
+        parts.append(_items(label, [job["open_question"]]))
     parts.append(_items("Try it", job.get("try_it") or []))
     parts.append(_items("Not checked", job.get("not_verified") or []))
     parts.append(_items("New dependencies", job.get("new_dependencies") or []))
@@ -170,7 +171,7 @@ def needs_you(report: dict, night: dict | None = None) -> list[str]:
     asked = [
         a
         for a in report.get("asked") or []
-        if a.get("state") != "queued" or a.get("kind") == "question"
+        if a.get("state") != "queued" or (a.get("kind") == "question" and not a.get("not_before"))
     ]
     if asked:
         out.append(
@@ -255,7 +256,7 @@ def chat_digest(report: dict, url: str = "") -> str:
             ]
     stopped = [j for j in jobs if j.get("result") in ("needs_user", "blocked")]
     if stopped:
-        lines.append(f"Stopped for you: {len(stopped)}. I ask about each one below.")
+        lines.append(f"Stopped for you: {len(stopped)}. I ask about ideas on Monday, about anything else right after this.")
     retry = sum(1 for j in jobs if j.get("result") == "error")
     if retry:
         lines.append(f"Failed and will be tried again: {retry}")
