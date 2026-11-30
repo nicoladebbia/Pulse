@@ -1370,6 +1370,10 @@ def proposal_step(p: dict, answer: str) -> tuple[str, str]:
     first answer stands; a later press only hears what was recorded. A trading
     change is asked twice."""
     state, kind = p.get("state"), p.get("kind")
+    if state == "queued" and kind == "idea" and p.get("unanswered"):
+        # An idea that went back in line still has its buttons in the old
+        # text: a late tap there is his answer all the same.
+        state = "sent"
     if state == "sent":
         if answer == "yes":
             if kind == "trading":
@@ -1439,6 +1443,9 @@ def settle(p: dict, state: str, now: dt.datetime) -> None:
         p["message_id"] = None
 
 
+ASK_AGAIN_MAX = 2  # then its text is closed; the backlog still holds the idea
+
+
 def ask_again(p: dict, now: dt.datetime) -> None:
     """An idea nobody answered is not lost: it goes back in line and is put to
     him again later. `unanswered` counts how often that happened."""
@@ -1457,7 +1464,8 @@ def expire(proposals: list[dict], now: dt.datetime) -> int:
         last = max(p.get("sent_at") or "", p.get("answered_at") or "")
         if p.get("state") in OPEN_STATES and last and last < limit:
             closed += 1
-            if p.get("kind") == "idea" and p.get("state") == "sent":
+            asked = int(p.get("unanswered") or 0)
+            if p.get("kind") == "idea" and p.get("state") == "sent" and asked < ASK_AGAIN_MAX:
                 ask_again(p, now)
             else:
                 p["state"] = "expired"

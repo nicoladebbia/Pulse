@@ -40,10 +40,37 @@ class Entries(unittest.TestCase):
     def test_a_line_cannot_end_its_quote_or_its_idea(self):
         self.assertEqual(backlog.line('Say "hi" — then leave'), "Say 'hi' - then leave")
 
-    def test_a_broken_file_is_an_empty_backlog(self):
+    def test_a_file_that_cannot_be_read_is_never_written_over(self):
         self.path.write_text("{not json")
         self.assertEqual(backlog.load(self.path), [])
-        self.assertTrue(backlog.add(self.path, "Add x", "nicola"))
+        self.assertFalse(backlog.add(self.path, "Add x", "nicola"))
+        backlog.note_try(self.path, "Add x", "error")
+        self.assertEqual(self.path.read_text(), "{not json")
+
+    def test_a_line_he_wrote_with_quotes_and_a_dash_is_still_the_same_idea(self):
+        raw = 'add a "dark" mode — for charts'
+        backlog.add(self.path, raw, "nicola", why="His.")
+        for line in (raw, raw + " — merged 2026-11-30 (PR #9)", raw.upper()):
+            self.assertEqual((backlog.find(backlog.load(self.path), line) or {}).get("why"), "His.", line)
+        backlog.note_try(self.path, raw + " — it stopped", "error", "why")
+        self.assertEqual(len(backlog.load(self.path)), 1)
+
+    def test_his_yes_makes_a_scout_idea_his_own(self):
+        backlog.add(self.path, "From the web", "scout", why="Rivals.")
+        backlog.add(self.path, "fix: a nit", "review")
+        backlog.approve(self.path, "From the web")
+        backlog.approve(self.path, "Typed by him")
+        entries = backlog.load(self.path)
+        ideas = [{"text": t, "state": "open"} for t in ("fix: a nit", "From the web", "Typed by him")]
+        self.assertEqual([i["text"] for i in backlog.ranked(ideas, entries)], ["From the web", "Typed by him", "fix: a nit"])
+        self.assertIn("the market scout, and Nicola said yes to it", backlog.brief(backlog.find(entries, "From the web")))
+        self.assertEqual(backlog.ready(entries, ()), ["fix: a nit"])
+
+    def test_an_idea_he_said_no_to_waits_for_nothing(self):
+        backlog.add(self.path, "From the web", "scout")
+        backlog.add(self.path, "Another", "scout")
+        rows = backlog.rows([], backlog.load(self.path), ("scout",), frozenset({"From the web"}))
+        self.assertEqual([r["text"] for r in rows], ["Another"])
 
     def test_the_last_tries_are_remembered_also_for_a_line_he_wrote_himself(self):
         for n in range(5):
@@ -118,6 +145,18 @@ class Rules(unittest.TestCase):
         self.assertEqual(rules.due_proposals(props, NOW), [])
         self.assertEqual(rules.due_proposals(props, NOW + dt.timedelta(days=15)), [props[0]])
 
+    def test_a_late_tap_on_an_idea_that_went_back_in_line_still_counts(self):
+        p = {"kind": "idea", "state": "queued", "unanswered": 1}
+        self.assertEqual(rules.proposal_step(p, "yes")[0], "approved")
+        self.assertEqual(rules.proposal_step(p, "no")[0], "declined")
+        fresh = {"kind": "idea", "state": "queued"}
+        self.assertEqual(rules.proposal_step(fresh, "yes")[0], "queued")
+
+    def test_an_idea_is_asked_again_twice_and_then_its_text_is_closed(self):
+        p = {"kind": "idea", "state": "sent", "sent_at": "2026-11-01T08:00:00", "unanswered": rules.ASK_AGAIN_MAX}
+        rules.expire([p], NOW)
+        self.assertEqual(p["state"], "expired")
+
     def test_only_minor_findings_become_notes_and_few_of_them(self):
         found = [
             {"severity": "major", "problem": "breaks"},
@@ -185,6 +224,15 @@ class Runner(unittest.TestCase):
         self.assertEqual(t.cmd_backlog(argparse.Namespace(restore=True)), 0)
         with t.chat.proposals() as items:
             self.assertEqual([p["state"] for p in items], ["queued", "expired", "consumed"])
+            # One the scout has put to him again since is not asked twice.
+            items += [
+                {"id": "d", "kind": "idea", "key": "market:z", "title": "Again", "state": "expired"},
+                {"id": "e", "kind": "idea", "key": "market:z", "title": "Again", "state": "sent"},
+            ]
+        t.cmd_backlog(argparse.Namespace(restore=True))
+        with t.chat.proposals() as items:
+            self.assertEqual([p["state"] for p in items][3:], ["expired", "sent"])
+            del items[3:]
         (entry,) = t.backlog.load(t.BACKLOG)
         self.assertEqual((entry["text"], entry["source"], entry["why"]), ("Ran out", "scout", "Why: rivals."))
         self.assertEqual(t.cmd_backlog(argparse.Namespace(restore=True)), 0)  # twice changes nothing

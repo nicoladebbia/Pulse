@@ -2579,13 +2579,26 @@ class Jobs(unittest.TestCase):
         self.assertIn("PR #77", entry["why"])
         self.assertTrue(self.team.day_work())  # light enough for the day shift
 
-    def test_a_fix_from_a_reviewers_note_leaves_no_note_of_its_own(self):
-        self.team.backlog.add(self.team.BACKLOG, "Add x", "review")
+    def test_a_small_fix_leaves_no_note_of_its_own(self):
+        # No chain of notes about notes, also when the fix is finished on a
+        # later night as an open pull request.
+        fix = {**self.IDEA, "title": "fix: a nit", "key": "idea-fix-a-nit-abc123"}
         self.script["build"] = self.builds("src/x.txt", "x\n")
         self.script["review"] = {**self.PASS, "findings": [{"severity": "minor", "problem": "Again a nit"}]}
-        res = self.team.run_job(self.IDEA, self.run)
-        self.team.after_job(self.IDEA, res, {})
-        self.assertEqual([e["text"] for e in self.team.backlog.load(self.team.BACKLOG)], ["Add x"])
+        res = self.team.run_job(fix, self.run)
+        self.assertEqual(res["result"], "merged")
+        self.team.after_job(fix, res, {})
+        self.assertEqual(self.team.backlog.load(self.team.BACKLOG), [])
+        later = {"kind": "pr", "key": "pr-77", "title": "Tidy", "head": "feat/night-fix-a-nit-abc123-1130", "sha": ""}
+        self.team.after_job(later, res, {})
+        self.assertEqual(self.team.backlog.load(self.team.BACKLOG), [])
+
+    def test_a_try_that_only_stepped_aside_is_no_failed_try(self):
+        for result in ("yielded", "ready"):
+            self.team.IDEAS.parent.mkdir(parents=True, exist_ok=True)
+            self.team.IDEAS.write_text("- [ ] Add x\n")
+            self.team.after_job(self.IDEA, {"result": result, "reasons": ["stepped aside"], "pr": 77}, {})
+        self.assertEqual(self.team.backlog.load(self.team.BACKLOG), [])
 
 
 class Fence(unittest.TestCase):
