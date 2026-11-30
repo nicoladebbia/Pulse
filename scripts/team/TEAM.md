@@ -31,7 +31,9 @@ A change that stops (the gate says no, the reviewer still objects after two fix 
 
 Every PR is looked at again right before its job, because the night's list can be hours old by then: one that was closed, marked as draft, labelled or edited on this Mac in the meantime is left alone. A local branch of the team's own is deleted after a job only when GitHub has every commit on it. One job starts no new round after 180 minutes (`PULSE_TEAM_JOB_MIN`); it stops as a technical failure and keeps its work.
 
-**The team never releases by itself.** A merge changes `main` only. The installed app changes when a `v*` tag is pushed, and the runner pushes one only as a step of a plan Nicola pressed `Do it` on in Telegram ("Plain words" below). No session can tag.
+**The team releases by itself only when that is switched on** (`team.py autonomy releases on`, off by default; next paragraph). Otherwise a merge changes `main` only: the installed app changes when a `v*` tag is pushed, and the runner pushes one only as a step of a plan Nicola pressed `Do it` on in Telegram ("Plain words" below). No session can tag.
+
+**Releases alone** (`team.auto_release`, `rules.release_alone`). Switched on (it needs the same rehearsal as `features`: one undo and one rollback done on this Mac), a scheduled night that merged at least one change ends by starting `team.py release-finish <tag> <sha> --auto`: at most one a day, never while paused, never on a main whose checks failed or could not be read, and never when main changed `migrations/` since the last release (a rollback cannot take that back, so that release stays Nicola's). After the install it checks the new app (`team.self_check`: it opens and stays open for `SELF_CHECK_S` seconds, and its fetcher answers `--mode market-open`). A failed check puts the previous release back at once (`team.back_after`, the rollback below), switches releases-alone off and texts him. A passed one is texted, and the hourly wake-up then watches for the first briefing with the new version (`team.release_followup`, `rules.briefing_since`, at most 36 hours): if that briefing is not made, the previous release goes back the same way. The brake (two merges taken back in a week) switches releases-alone off too.
 
 ## Ideas
 
@@ -47,7 +49,9 @@ Every PR is looked at again right before its job, because the night's list can b
   on this Mac (`rules.rehearsed` reads the ledger). Off is the default.
 - **The brake**: `rules.BRAKE_UNDONE` merges taken back within
   `rules.BRAKE_DAYS` days switch it off again at the next run, with a text.
-  Only Nicola switches it back on.
+  Only Nicola switches it back on. Only what was taken back since the switch
+  went on counts. Switched off (by him or by the brake), ideas of the team's
+  own that already joined the list wait again too.
 - **Trading changes need proof** (`rules.trading_proof`): a change to
   `rules.TRADING_GLOBS` in work the team thought of itself (a reviewer's note,
   a scout idea he did not say yes to, the tester, a job finished on a later

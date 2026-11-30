@@ -107,6 +107,7 @@ TRADING_GLOBS = [
     "crates/pulse-fetcher/src/pipeline/trading.rs",
     "crates/pulse-fetcher/src/pipeline/signals.rs",
     "crates/pulse-fetcher/src/pipeline/live.rs",
+    "crates/pulse-fetcher/src/pipeline/tickers.rs",  # which company a story or filing is booked to
     "crates/pulse-fetcher/src/pipeline/form4.rs",  # which insider buys become trades
     "crates/pulse-fetcher/src/sources/edgar.rs",
     "crates/pulse-fetcher/src/decisions.rs",  # runs inside every buy
@@ -150,12 +151,17 @@ PROOF_GLOBS = ("research/**",)
 def proof_first(commits: list[list[str]]) -> bool:
     """`commits` are the changed paths of each commit of the change, oldest
     first. True when a backtest was committed before any trading code."""
-    seen = False
+    seen = traded = False
     for paths in commits:
+        proof = any(fnmatch.fnmatch(p, g) for p in paths for g in PROOF_GLOBS)
+        if traded and proof:
+            return False  # a mark moved after the result is no proof
         if any(fnmatch.fnmatch(p, g) for p in paths for g in TRADING_GLOBS):
-            return seen
-        seen = seen or any(fnmatch.fnmatch(p, g) for p in paths for g in PROOF_GLOBS)
-    return False
+            if not seen:
+                return False
+            traded = True
+        seen = seen or proof
+    return traded
 
 
 def trading_proof(commits: list[list[str]], said: str, reviewer_ok) -> str:
@@ -199,11 +205,20 @@ def briefing_since(events: list[tuple] | None, since: dt.datetime, now: dt.datet
 BRAKE_UNDONE, BRAKE_DAYS = 2, 7
 
 
-def brake(ledger: list[dict], today: dt.date) -> str:
+def brake(ledger: list[dict], today: dt.date, since: str = "") -> str:
     """'' or why the team goes back to asking before it builds its own ideas:
     too many of its merges were taken back lately."""
     first = (today - dt.timedelta(days=BRAKE_DAYS - 1)).isoformat()
-    n = sum(1 for r in ledger if r.get("what") == "undone" and first <= str(r.get("day") or "") <= today.isoformat())
+    # Only what was taken back since it was switched on (`since`, as
+    # 'YYYY-MM-DD HH:MM'): the undo that rehearsed it, and whatever led to an
+    # earlier brake, do not count.
+    n = sum(
+        1
+        for r in ledger
+        if r.get("what") == "undone"
+        and first <= str(r.get("day") or "") <= today.isoformat()
+        and f"{r.get('day') or ''} {r.get('at') or '00:00'}" >= since
+    )
     if n >= BRAKE_UNDONE:
         return f"{n} merged changes were taken back in the last {BRAKE_DAYS} days"
     return ""
