@@ -125,6 +125,12 @@ const WALL_MARKERS: &[&str] = &[
     "risposte alle domande più frequenti",
     "accedere senza limiti a tutti i contenuti",
     "scegli il piano di abbonamento",
+    // ANSA's page footer, after the article: on a short brief it would be
+    // read as part of the story.
+    "attivaci come fonte preferita",
+    "iscrizione al registro della stampa",
+    "certificazione iso 9001",
+    "certificazione uni pdr",
     // The common English consent / paywall lines.
     "accept all cookies",
     "subscribe to continue reading",
@@ -426,7 +432,9 @@ mod tests {
     fn a_cookie_wall_ahead_of_the_article_is_dropped_and_the_article_kept() {
         let article = "Il consiglio comunale ha approvato ieri sera il nuovo piano per il trasporto pubblico, \
                        che entrer&agrave; in vigore a gennaio con tre linee in pi&ugrave;.";
-        let html = format!("<html><body>{ANSA_WALL}<p class=\"title\">Titolo</p><p>{article}</p></body></html>");
+        let footer = "<p>Vuoi vedere pi&ugrave; spesso le notizie del sito nelle tue ricerche? Attivaci come fonte preferita</p>\
+                      <p>Periodicit&agrave; quotidiana - Iscrizione al Registro della Stampa presso il Tribunale di Roma</p>";
+        let html = format!("<html><body>{ANSA_WALL}<p class=\"title\">Titolo</p><p>{article}</p>{footer}</body></html>");
         let text = extract_paragraphs(&html);
         assert_eq!(
             text,
@@ -434,7 +442,7 @@ mod tests {
              che entrerà in vigore a gennaio con tre linee in più."
         );
         let lower = text.to_lowercase();
-        for wall in ["consentless", "cookie", "abbonamento", "16,99"] {
+        for wall in ["consentless", "cookie", "abbonamento", "16,99", "fonte preferita", "registro"] {
             assert!(!lower.contains(wall), "{wall} leaked into: {text}");
         }
     }
