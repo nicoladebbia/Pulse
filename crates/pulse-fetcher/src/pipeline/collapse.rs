@@ -19,10 +19,14 @@
 //! story.
 //!
 //! Twins are not thrown away for entity extraction. News momentum and the news
-//! tone signal count `entity_mentions` rows, so a briefing with fewer stories
-//! would quietly change what Pulse trades. [`extraction_plan`] hands extraction
-//! the curated list as it was before folding, in the same order, with each
-//! twin's mentions booked to the story it was folded into.
+//! tone signal count `entity_mentions` rows, and source diversity (a gate of
+//! convergence trades) counts the distinct outlets behind them, so a briefing
+//! with fewer stories would quietly change what Pulse trades.
+//! [`extraction_plan`] hands extraction the curated list as it was before
+//! folding, in the same order; [`extraction_tags`] books each twin's mentions to
+//! the story it was folded into, with the twin's own outlet in
+//! `entity_mentions.outlet` (migration 050). `signals::folded_mentions_tests`
+//! checks that every signal comes out the same as with one row per copy.
 
 use std::collections::{HashMap, HashSet};
 
@@ -281,6 +285,8 @@ pub struct ExtractionEntry<'a> {
     pub story: &'a SummarizedStory,
     /// Position of the story the mentions are booked to, in the folded list.
     pub kept: usize,
+    /// That story (the entry itself when it was not folded).
+    pub home: &'a SummarizedStory,
     /// True when this entry needs a tag of its own in the extraction prompt: a
     /// twin whose headline differs from the kept story's. A twin with the very
     /// same headline shares the kept story's tag, as both copies did before
@@ -298,15 +304,12 @@ pub fn extraction_plan<'a>(
     original_order
         .iter()
         .filter_map(|slot| match *slot {
-            Slot::Kept(k) => kept.get(k).map(|story| ExtractionEntry {
-                story,
-                kept: k,
-                own_tag: false,
-            }),
+            Slot::Kept(k) => kept.get(k).map(|story| ExtractionEntry { story, kept: k, home: story, own_tag: false }),
             Slot::Twin(t) => twins.get(t).and_then(|twin| {
                 kept.get(twin.kept).map(|home| ExtractionEntry {
                     story: &twin.story,
                     kept: twin.kept,
+                    home,
                     own_tag: twin.story.headline != home.headline,
                 })
             }),
@@ -314,26 +317,46 @@ pub fn extraction_plan<'a>(
         .collect()
 }
 
+/// What a `[Story N]` number in the extraction prompt stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagTarget {
+    /// The story row its mentions are booked to (0: none, nothing is booked).
+    pub row: i64,
+    /// The sector given to the entities found in it.
+    pub sector: String,
+    /// The outlet its mentions came from when that is not the row's own
+    /// (`entity_mentions.outlet`), so counts of distinct outlets per topic are
+    /// what they were when every copy had a row of its own.
+    pub outlet: Option<String>,
+}
+
 /// How the stories of an extraction plan are named in the prompt.
 pub struct ExtractionTags {
     /// The `[Story N]` number of each plan entry, in plan order.
     pub tags: Vec<i64>,
-    /// What a number stands for: the story row its mentions are booked to, and
-    /// the sector given to the entities found in it.
-    pub targets: HashMap<i64, (i64, String)>,
+    pub targets: HashMap<i64, TagTarget>,
 }
 
-/// Numbers each plan entry for the extraction prompt. `rows[k]` is the story
-/// row of kept story `k` (0 when it was not found, which books no mentions, as
-/// before). A kept story is called by its row id, as before folding; a folded
-/// copy with a headline of its own gets the next number from `first_free` up
-/// (above every story id) and stands for the kept story's row with its own
-/// sector, as when it had a row of its own. A number used twice stands for the
-/// first entry that used it, as the old lookup by id found the first story.
+/// Numbers each plan entry for the extraction prompt, reproducing what the
+/// extraction booked before folding, when every copy had a row of its own and
+/// a copy's row was found by its exact headline (the latest row with it).
+///
+/// `rows[k]` is the row of kept story `k` (0 when it was not found, which books
+/// no mentions, as before). A kept story is called by its row id. A folded copy
+/// with a headline of its own gets the next number from `first_free` up (above
+/// every story id) and stands for the kept row, with its own sector and outlet,
+/// as when it had its own row. Copies with the very same headline share the kept
+/// row's number, as they shared the latest such row before: the sector is the
+/// first copy's (the old lookup by id found the first) and the outlet the last
+/// copy's (whose row the headline lookup found).
 pub fn extraction_tags(plan: &[ExtractionEntry<'_>], rows: &[i64], first_free: i64) -> ExtractionTags {
+    let outlet_of = |entry: &ExtractionEntry<'_>| -> Option<String> {
+        let own = &entry.story.article.source_name;
+        (own != &entry.home.article.source_name).then(|| own.clone())
+    };
     let mut next = first_free;
     let mut tags = Vec::with_capacity(plan.len());
-    let mut targets: HashMap<i64, (i64, String)> = HashMap::new();
+    let mut targets: HashMap<i64, TagTarget> = HashMap::new();
     for entry in plan {
         let row = rows.get(entry.kept).copied().unwrap_or(0);
         let tag = if entry.own_tag {
@@ -344,7 +367,12 @@ pub fn extraction_tags(plan: &[ExtractionEntry<'_>], rows: &[i64], first_free: i
             row
         };
         tags.push(tag);
-        targets.entry(tag).or_insert_with(|| (row, entry.story.article.sector.clone()));
+        match targets.entry(tag) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(TagTarget { row, sector: entry.story.article.sector.clone(), outlet: outlet_of(entry) });
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => o.get_mut().outlet = outlet_of(entry),
+        }
     }
     ExtractionTags { tags, targets }
 }
@@ -699,11 +727,42 @@ mod tests {
         // Kept stories by their row; the Miami rewrite by a number of its own;
         // the second Ars copy shares the Ars row's number, as before folding.
         assert_eq!(t.tags, vec![501, 502, 900, 502]);
-        assert_eq!(t.targets[&501], (501, "ai".to_string()));
-        assert_eq!(t.targets[&502], (502, "tech".to_string()));
-        // The Miami copy's entities keep its own sector and land on the Ars row.
-        assert_eq!(t.targets[&900], (502, "miami".to_string()));
+        let target = |row: i64, sector: &str, outlet: Option<&str>| TagTarget {
+            row,
+            sector: sector.to_string(),
+            outlet: outlet.map(str::to_string),
+        };
+        assert_eq!(t.targets[&501], target(501, "ai", None));
+        assert_eq!(t.targets[&502], target(502, "tech", None));
+        // The Miami copy's entities keep its own sector and outlet and land on the Ars row.
+        assert_eq!(t.targets[&900], target(502, "miami", Some("source of https://local10/2")));
         assert_eq!(t.targets.len(), 3);
+    }
+
+    /// Two links with the very same AI headline: before folding both rows were
+    /// written and the extraction booked both copies to the later row, whose
+    /// outlet the diversity count then saw.
+    #[test]
+    fn copies_with_the_same_headline_book_the_later_copys_outlet() {
+        let mut a = story("https://a/0", "ai", "Amazon Launches Ergo Model For Agents", 9);
+        a.article.source_name = "Wired".into();
+        let mut b = story("https://b/1", "tech", "Amazon Launches Ergo Model For Agents", 7);
+        b.article.source_name = "Slashdot".into();
+        let c = collapse_repeats(analysis(vec![a.clone(), b.clone()]));
+        let plan = extraction_plan(&c.analysis.curated_stories, &c.twins, &c.original_order);
+        let t = extraction_tags(&plan, &[70], 900);
+        assert_eq!(t.tags, vec![70, 70]);
+        assert_eq!(
+            t.targets[&70],
+            TagTarget { row: 70, sector: "ai".into(), outlet: Some("Slashdot".into()) }
+        );
+
+        // The later copy ranks higher: it stays, and its own outlet is the row's.
+        a.importance_score = 5;
+        let c = collapse_repeats(analysis(vec![a, b]));
+        let plan = extraction_plan(&c.analysis.curated_stories, &c.twins, &c.original_order);
+        let t = extraction_tags(&plan, &[71], 900);
+        assert_eq!(t.targets[&71], TagTarget { row: 71, sector: "ai".into(), outlet: None });
     }
 
     #[test]
@@ -712,7 +771,7 @@ mod tests {
         let plan = extraction_plan(&c.analysis.curated_stories, &c.twins, &c.original_order);
         let t = extraction_tags(&plan, &[], 10);
         assert_eq!(t.tags, vec![0]);
-        assert_eq!(t.targets[&0].0, 0);
+        assert_eq!(t.targets[&0].row, 0);
     }
 
     #[test]

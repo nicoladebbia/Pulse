@@ -1689,14 +1689,15 @@ Focus on MOST important entities (max 5 per story). Prioritize companies, key pe
                 let nn = ent.name.to_lowercase().trim().to_string();
                 if nn.is_empty() { continue; }
 
-                // Find the story row and sector for this tag. A tag the model made
-                // up is kept as a row id, as before.
+                // Find the story row, sector and outlet for this tag. A tag the
+                // model made up is kept as a row id, as before.
                 let target = ent.story_id.and_then(|tag| tag_target.get(&tag));
-                let sector = target.map(|(_, s)| s.as_str()).unwrap_or("general");
+                let sector = target.map(|t| t.sector.as_str()).unwrap_or("general");
                 let mention_story_id = match (ent.story_id, target) {
-                    (_, Some((row, _))) => Some(*row),
+                    (_, Some(t)) => Some(t.row),
                     (tag, None) => tag,
                 };
+                let outlet = target.and_then(|t| t.outlet.as_deref());
 
                 if let Err(e) = conn.execute(
                     "INSERT INTO entities (name, name_normalized, entity_type, sector, first_seen, last_seen, mention_count, sentiment_avg)
@@ -1722,9 +1723,9 @@ Focus on MOST important entities (max 5 per story). Prioritize companies, key pe
 
                         if let Some(eid) = entity_id
                             && let Err(e) = conn.execute(
-                                "INSERT INTO entity_mentions (entity_id, story_id, sentiment, context, mentioned_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                                rusqlite::params![eid, story_id, ent.sentiment, ent.context, today],
+                                "INSERT INTO entity_mentions (entity_id, story_id, sentiment, context, mentioned_at, outlet)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                rusqlite::params![eid, story_id, ent.sentiment, ent.context, today, outlet],
                             ) {
                                 tracing::warn!("entity_mention insert failed for '{}': {}", ent.name, e);
                             }
@@ -3037,7 +3038,7 @@ fn extract_entities_from_financial_metadata(db_path: &Path) -> anyhow::Result<us
 
     // Update source_diversity in signals table for entities with financial mentions
     let mut div_stmt = conn.prepare(
-        "SELECT e.name, COUNT(DISTINCT s.source_name) as src_count
+        "SELECT e.name, COUNT(DISTINCT COALESCE(em.outlet, s.source_name)) as src_count
          FROM entity_mentions em
          JOIN entities e ON e.id = em.entity_id
          JOIN stories s ON s.id = em.story_id
