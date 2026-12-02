@@ -254,8 +254,9 @@ pub(crate) fn recompute_signals_pipeline(conn: &rusqlite::Connection, today: &st
     // `positive>=2 && src_diversity>=2` convergence branch to ~32 of 2712 signals.
     // 30d aligns both writers and the news timescale (raises it to ~133; the
     // positive>=2 + compound>0.3 gates keep candidate volume bounded, not a firehose).
+    // `em.outlet`: a folded copy's own outlet (migration 050, `pipeline::collapse`).
     let diversity_map: HashMap<Key, f64> = load_metric(
-        "SELECT tm.topic, tm.sector, CAST(COUNT(DISTINCT s.source_name) AS REAL)
+        "SELECT tm.topic, tm.sector, CAST(COUNT(DISTINCT COALESCE(em.outlet, s.source_name)) AS REAL)
          FROM entity_mentions em
          JOIN temp_topic_map tm ON tm.entity_id = em.entity_id
          JOIN stories s ON s.id = em.story_id
@@ -1067,5 +1068,112 @@ mod news_momentum_tests {
         assert_eq!(w7, 11, "activity still counts every mention (the 7-day window spans 8 dates)");
         assert_eq!(news_w7, 3, "news momentum sees only the news stories");
         assert!((news_acc - 30.0 / 7.0).abs() < 1e-9, "three news stories, all this week: {news_acc}");
+    }
+}
+
+/// Folding repeated stories of the daily briefing (`pipeline::collapse`) must
+/// leave every signal as it was: the folded copies' mentions are booked to the
+/// kept story, with their own outlet in `entity_mentions.outlet`.
+#[cfg(test)]
+mod folded_mentions_tests {
+    use super::recompute_signals_pipeline;
+
+    const TODAY: &str = "2026-11-25";
+
+    fn db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO briefings (id, date) VALUES (1, '2026-11-25');
+             INSERT INTO entities (id, name, name_normalized, entity_type, first_seen, last_seen)
+                 VALUES (1, 'SpaceX', 'spacex', 'company', '2026-11-01', '2026-11-25'),
+                        (2, 'FCC', 'fcc', 'regulation', '2026-11-01', '2026-11-25');",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn story(conn: &rusqlite::Connection, id: i64, source: &str) {
+        conn.execute(
+            "INSERT INTO stories (id, briefing_id, sector, original_title, original_url, source_name, headline,
+                 summary, key_facts, why_it_matters, what_to_watch, url_hash, title_hash, source_type)
+             VALUES (?1, 1, 'tech', 't', 'u', ?2, 'h', '', '', '', '', ?1, ?1, 'news')",
+            rusqlite::params![id, source],
+        )
+        .unwrap();
+    }
+
+    fn mention(conn: &rusqlite::Connection, entity: i64, story: i64, sentiment: f64, outlet: Option<&str>) {
+        conn.execute(
+            "INSERT INTO entity_mentions (entity_id, story_id, sentiment, mentioned_at, outlet)
+             VALUES (?1, ?2, ?3, '2026-11-25', ?4)",
+            rusqlite::params![entity, story, sentiment, outlet],
+        )
+        .unwrap();
+    }
+
+    /// Every signal column except its timestamp, per topic.
+    fn signals(conn: &rusqlite::Connection) -> Vec<Vec<String>> {
+        let cols: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('signals') WHERE name NOT IN ('id', 'updated_at')")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let sql = format!(
+            "SELECT {} FROM signals ORDER BY topic",
+            cols.iter().map(|c| format!("quote({c})")).collect::<Vec<_>>().join(", ")
+        );
+        conn.prepare(&sql)
+            .unwrap()
+            .query_map([], |r| (0..cols.len()).map(|i| r.get::<_, String>(i)).collect())
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn diversity(conn: &rusqlite::Connection, topic: &str) -> f64 {
+        conn.query_row("SELECT source_diversity FROM signals WHERE topic = ?1", [topic], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn folding_leaves_every_signal_as_it_was() {
+        // Before folding: Ars and CNBC each had a row. Both mentioned SpaceX; only
+        // Ars mentioned the FCC.
+        let unfolded = db();
+        story(&unfolded, 10, "Ars Technica");
+        story(&unfolded, 11, "CNBC");
+        mention(&unfolded, 1, 10, 0.6, None);
+        mention(&unfolded, 1, 11, 0.4, None);
+        mention(&unfolded, 2, 10, 0.1, None);
+
+        // Folded: only the Ars row is written; CNBC's mention keeps its outlet.
+        let folded = db();
+        story(&folded, 10, "Ars Technica");
+        mention(&folded, 1, 10, 0.6, None);
+        mention(&folded, 1, 10, 0.4, Some("CNBC"));
+        mention(&folded, 2, 10, 0.1, None);
+
+        recompute_signals_pipeline(&unfolded, TODAY, 90).unwrap();
+        recompute_signals_pipeline(&folded, TODAY, 90).unwrap();
+        assert!(!signals(&unfolded).is_empty());
+        assert_eq!(signals(&folded), signals(&unfolded));
+        // Two outlets wrote about SpaceX; one about the FCC. Counting the kept
+        // story's sources instead would give the FCC two.
+        assert_eq!(diversity(&folded, "SpaceX"), 2.0);
+        assert_eq!(diversity(&folded, "FCC"), 1.0);
+    }
+
+    #[test]
+    fn without_the_outlet_the_count_would_drop() {
+        // Guards the guard: the same folded rows with no outlet lose CNBC.
+        let folded = db();
+        story(&folded, 10, "Ars Technica");
+        mention(&folded, 1, 10, 0.6, None);
+        mention(&folded, 1, 10, 0.4, None);
+        recompute_signals_pipeline(&folded, TODAY, 90).unwrap();
+        assert_eq!(diversity(&folded, "SpaceX"), 1.0);
     }
 }
