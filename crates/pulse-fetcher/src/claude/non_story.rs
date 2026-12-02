@@ -18,11 +18,14 @@
 //!   the curator asks for Miami crime and weather and Serie A results on their
 //!   own merit.
 //!
-//! The phrases are matched only where the summarizer puts them (the headline's
-//! start or after a separator, the summary's first sentences when they talk
-//! about "the provided source"), so a real headline such as "Study Finds No AI
-//! Impact on Jobs" or "Benchmark Gaps May Become Irrelevant" is left alone.
-//! Checked against every news story stored from March to December 2026.
+//! The phrases are matched only where and how the summarizer writes them: a
+//! verdict starts the headline or follows a separator and runs to the end of its
+//! clause, and the summary's first sentences talk about "the provided source". So
+//! real headlines such as "Study Finds No AI Impact on Jobs", "Ukraine War: No
+//! Impact on AI Chips, Says Nvidia" or "Hospital Fire, No Verifiable Details on
+//! Casualties" are left alone.
+//! Checked against every news story stored from March to December 2026 (34,474):
+//! 97 dropped, 40 headlines cut back to the news.
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -45,42 +48,56 @@ pub const LABEL_HEADLINE: &str = "only a label is left once the relevance verdic
 pub const MODEL_NO_CONTENT: &str = "the model found no news in the source";
 
 /// Where the summarizer starts a verdict: the headline's start, or right after
-/// `;` `:` `|` `,` or a spaced dash. Kept as a prefix of each headline pattern so
-/// the match position tells front from tail.
+/// `;` `:` `|` `,` or a spaced dash.
 const ANCHOR: &str = r"(?:^|[;:|,]|\s[-\x{2013}\x{2014}])\s*";
+
+/// Where a verdict stops: the headline's end, or a separator before more text.
+const END: &str = r"\s*(?:$|[;:|]|\s[-\x{2013}\x{2014}]\s)";
 
 /// The reader-relevance words the summarizer qualifies its verdicts with. No
 /// "business", "market" or "iOS": "No Market Impact" is a real claim in a finance
 /// story.
 const TECH: &str = r"(?:tech(?:nology|nical)?|ai|e-?com(?:merce)?|founder|reader)";
 
-/// Earliest relevance verdict in a headline that sits at an [`ANCHOR`].
-static RELEVANCE_ANCHORED: LazyLock<Regex> = LazyLock::new(|| {
+/// Who a verdict says the story is irrelevant to: "for Miami-Based AI Founder",
+/// "to Smart Home or Tech Sector", "on Miami Tech Sector".
+const SCOPE: &str = r"\s+(?:for|to|on)\s+(?:(?:the|a|an|our|your|any)\s+)?(?:[\w/&'\x{2019}-]+\s+){0,4}?(?:founder|reader|sector|stack|strategy|industry|profile|audience|briefing|tech|ai|e-?com(?:merce)?)\b";
+
+/// Which article a verdict was about: "in Local Crime Report", "from Italy".
+const ARTICLE: &str = r"\s+in\s+(?:[\w'\x{2019}-]+\s+){0,3}?(?:report|article|recap|news|item|feed|briefing|data|content|source)\b|\s+from\s+[\w'\x{2019}-]+";
+
+/// A relevance verdict, from its [`ANCHOR`] to its [`END`]. What may follow the
+/// verdict before it ends is only a [`SCOPE`] or an [`ARTICLE`], then "Provided" /
+/// "Available". A real claim goes on with its own words ("No Impact on AI Chips,
+/// Says Nvidia") and so never reaches an [`END`].
+static RELEVANCE: LazyLock<Regex> = LazyLock::new(|| {
     let techs = format!(r"{TECH}(?:(?:\s*[/,&]\s*|\s+)(?:(?:or|and)\s+)?{TECH})*");
     let pattern = format!(
-        r"(?i){ANCHOR}(?:irrelevant\b|no\s+(?:(?:direct|major|significant|immediate|real|clear|actionable|relevant|viable|notable|specific)\s+)*{techs}\s+(?:relevance|impact|implications?|signal|intel|intelligence|developments?|angle|details)\b|no\s+(?:(?:direct|major|significant|immediate|real|clear)\s+)*(?:relevance|relevant|impact|implications?|signal)\s+(?:to|for|on)\b(?:\W+\w+){{0,3}}?\W+{TECH}\b|no\s+(?:(?:actionable|viable|relevant|usable)\s+)+(?:intel|intelligence)\b|no\s+relevance\b)"
+        r"(?i){ANCHOR}(?:no\s+(?:(?:direct|major|significant|immediate|real|clear|actionable|relevant|viable|notable|specific)\s+)*{techs}\s+(?:relevance|impact|implications?|signal|intel|intelligence|developments?|angle|details)\b|no\s+(?:(?:direct|major|significant|immediate|real|clear)\s+)*(?:relevance|relevant|impact|implications?|signal){SCOPE}|no\s+(?:(?:actionable|viable|relevant|usable)\s+)+(?:intel|intelligence)\b|no\s+relevance\b|irrelevant(?:(?:\s+[\w'\x{{2019}}-]+){{0,4}}?\s+(?:report|news|data|content|item|feed|article|information|listing)\b)?)(?:{SCOPE}|{ARTICLE})?(?:\s+(?:provided|available|detected|found))?{END}"
     );
     Regex::new(&pattern).expect("relevance pattern")
 });
 
-/// "… Irrelevant to Tech Founder" woven into a headline without a separator.
+/// "… Irrelevant to Tech Sector" woven into the end of a headline without a separator.
 static RELEVANCE_WOVEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\birrelevant\s+(?:to|for)\b(?:\W+\w+){0,3}?\W+(?:founder|reader|sector|stack|briefing|profile|audience)\b")
+    Regex::new(r"(?i)\birrelevant\s+(?:to|for)\s+(?:[\w/&'\x{2019}-]+\s+){0,3}?(?:founder|reader|sector|stack|briefing|profile|audience)\s*$")
         .expect("woven relevance pattern")
 });
 
-/// A headline that says the source itself was empty.
+/// A headline that says the source itself was empty. At the start only, except for
+/// phrases no real headline uses: "No Verifiable Details on Casualties" after a
+/// comma is reporting, not an empty page.
 static NO_CONTENT_IN_HEADLINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!(
-        r"(?i){ANCHOR}(?:no\s+substantive(?:\s+\w+){{0,2}}\s+(?:content|information|news|details|data|coverage|reporting)|no\s+verifiable\s+(?:details|information)|insufficient\s+information)\b|\bcannot\s+generate\b(?:\W+\w+){{0,2}}?\W+(?:intelligence|briefing|summary|analysis)\b"
-    ))
-    .expect("no-content headline pattern")
+    Regex::new(r"(?i)^\W*(?:no\s+substantive(?:\s+\w+){0,2}\s+(?:content|information|news|details|data|coverage|reporting)|no\s+verifiable\s+(?:details|information)|insufficient\s+information)\b|\bno\s+substantive\s+content\b|\bcannot\s+generate\b(?:\W+\w+){0,2}?\W+(?:intelligence|briefing|summary|analysis)\b")
+        .expect("no-content headline pattern")
 });
 
-/// A summary that opens by talking about its input ("The provided source
-/// material…", "The source article…").
+/// A summary that talks about its input: it opens with "The provided source
+/// material…", "The source article…", "The input…", or says "the provided source
+/// text" in its first sentences. "The article provides no factual basis for the
+/// claim" is reporting, so a bare "The article" does not count.
 static ABOUT_THE_INPUT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\W*(?:the|this)\s+(?:(?:provided|available|supplied|original|linked|given|raw|input|source)\s+)*(?:source|input|text|article|snippet|material|page|feed)\b")
+    Regex::new(r"(?i)^\W*(?:the|this)\s+(?:(?:(?:provided|available|supplied|original|linked|given|raw|input|source)\s+)+(?:source|input|text|article|snippet|material|page|feed|content)|(?:source|input|snippet|material))\b|\bthe\s+provided\s+(?:source|input|text|article|snippet|material)\b")
         .expect("input-opening pattern")
 });
 
@@ -92,17 +109,19 @@ const JUNK: &str = r"(?:cookie|consent|javascript|metadata|rss|script|privacy|su
 /// not a sentence end.
 static NO_ARTICLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"(?i)\b(?:consists?|consisting|composed|comprised?)\s+(?:(?:almost|nearly)\s+)?(?:entirely|solely|only|exclusively|primarily|mostly|largely|mainly|chiefly|predominantly)\s+of\b(?:[^.]|\.\S){{0,80}}?\b{JUNK}|\bcontains?\s+only\b(?:[^.]|\.\S){{0,60}}?\b(?:{JUNK}|headline|title|link)|\brather\s+than\s+(?:the\s+|a\s+|an\s+|any\s+)?(?:(?:actual|substantive|full|real|readable|journalistic|original)\s+)+(?:article|news|story|report|content|text|reporting)|\brather\s+than\s+(?:journalistic|news)\s+(?:content|reporting)|\b(?:contains?|provides?|offers?|has|holds?|includes?)\s+(?:no|zero)\s+(?:substantive|relevant|factual|actual|usable)\b|\bnot\s+(?:been\s+)?included\s+in\s+the\s+(?:provided|input|source|snippet|text)|\bdoes\s+not\s+(?:contain|include)\s+(?:any\s+)?(?:substantive|factual|actual)|\b(?:consists?\s+of|is)\s+(?:only\s+)?(?:a|an)\s+(?:raw\s+)?(?:google\s+news\s+)?rss\s+(?:feed\s+)?(?:entry|wrapper|item|link|snippet)"
+        r"(?i)\b(?:consists?|consisting|composed|comprised?)\s+(?:(?:almost|nearly)\s+)?(?:entirely|solely|only|exclusively|primarily|mostly|largely|mainly|chiefly|predominantly)\s+of\b(?:[^.]|\.\S){{0,80}}?\b{JUNK}|\bcontains?\s+only\b(?:[^.]|\.\S){{0,60}}?\b(?:{JUNK}|headline|title|link)|\brather\s+than\s+(?:the\s+|a\s+|an\s+|any\s+)?(?:(?:actual|substantive|full|real|readable|journalistic|original)\s+)+(?:article|news|story|report|content|text|reporting)|\brather\s+than\s+(?:journalistic|news)\s+(?:content|reporting)|\b(?:contains?|provides?|offers?|has|holds?|includes?)\s+(?:no|zero)\s+(?:substantive|relevant|factual|actual|usable)\s+(?:[\w-]+\s+){{0,2}}?(?:content|information|details|text|news|reporting|data|article|material)\b|\bnot\s+(?:been\s+)?included\s+in\s+the\s+(?:provided|input|source|snippet|text)|\bdoes\s+not\s+(?:contain|include)\s+(?:any\s+)?(?:substantive|factual|actual)|\b(?:consists?\s+of|is)\s+(?:only\s+)?(?:a|an)\s+(?:raw\s+)?(?:google\s+news\s+)?rss\s+(?:feed\s+)?(?:entry|wrapper|item|link|snippet)"
     ))
     .expect("no-article pattern")
 });
 
 /// What is left of "Local Crime Report: No Relevance to Tech or AI Sector" once
-/// the verdict is cut: a label for a kind of article, not a headline.
+/// the verdict is cut: a label for a kind of article, not a headline. Only a short
+/// head counts; "Apple Posts Record Earnings Report" is news.
 static LABEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:report|news|item|article|analysis|data|content|feed|artifact|snippet|coverage)\W*$")
         .expect("label pattern")
 });
+const LABEL_MAX_WORDS: usize = 4;
 
 /// How much of the summary's start is read: the opening sentence or two, where the
 /// summarizer puts its remarks about the input. Counted in chars, never bytes.
@@ -136,21 +155,25 @@ pub fn classify(headline: &str, summary: &str) -> Verdict {
         return Verdict::Drop(NO_CONTENT_HEADLINE);
     }
 
-    let anchored = RELEVANCE_ANCHORED.find(headline).map(|m| m.start());
-    let woven = RELEVANCE_WOVEN.find(headline).map(|m| m.start());
-    let cut_at = match (anchored, woven) {
-        (None, None) => return Verdict::Keep,
-        // Woven into the sentence: there is no clean headline to keep.
-        (None, Some(_)) => return Verdict::Drop(RELEVANCE_HEADLINE),
-        (Some(a), Some(w)) if w < a => return Verdict::Drop(RELEVANCE_HEADLINE),
-        (Some(a), _) => a,
+    let Some(verdict) = RELEVANCE.find(headline) else {
+        // Woven in with no separator: there is no clean headline to keep.
+        if RELEVANCE_WOVEN.is_match(headline) {
+            return Verdict::Drop(RELEVANCE_HEADLINE);
+        }
+        return Verdict::Keep;
     };
 
-    let head = trim_separators(&headline[..cut_at]).trim();
+    let head = trim_separators(&headline[..verdict.start()]).trim();
     if head.is_empty() {
+        // The verdict opens the headline: the summarizer framed it as a non-story.
         return Verdict::Drop(RELEVANCE_HEADLINE);
     }
-    if LABEL.is_match(head) {
+    if verdict.end() < headline.len() {
+        // More text follows the verdict ("X: No Tech Relevance; Y"): not a shape the
+        // summarizer writes, and cutting it would lose Y. Leave the headline alone.
+        return Verdict::Keep;
+    }
+    if head.split_whitespace().count() <= LABEL_MAX_WORDS && LABEL.is_match(head) {
         return Verdict::Drop(LABEL_HEADLINE);
     }
     Verdict::Retitle(head.to_string())
@@ -185,21 +208,13 @@ mod tests {
             ),
             Verdict::Drop(NO_CONTENT_SUMMARY)
         );
-        // Caught by the summary even if the headline were fine…
+        // Caught by its summary, which says the source was only a feed entry.
         assert_eq!(
             classify(
                 "Miami Beach Real Estate Listing Analysis: No Actionable Tech Intelligence",
                 "The provided input consists of a raw Google News RSS feed entry for a specific residential property listing at 6365 Collins Ave, Miami Beach, FL 33141."
             ),
             Verdict::Drop(NO_CONTENT_SUMMARY)
-        );
-        // …and by the headline alone: "…Listing Analysis" is a label, not news.
-        assert_eq!(
-            classify(
-                "Miami Beach Real Estate Listing Analysis: No Actionable Tech Intelligence",
-                REAL
-            ),
-            Verdict::Drop(LABEL_HEADLINE)
         );
     }
 
@@ -273,6 +288,8 @@ mod tests {
             ("Crime Report: Domestic Homicide in Lombardy; No Tech Relevance", "Crime Report: Domestic Homicide in Lombardy"),
             ("EDEN Miami Art Week 2026 Announced by Artsy; No Tech or AI Details Provided", "EDEN Miami Art Week 2026 Announced by Artsy"),
             ("Rep. Salazar Wins FL-27 Recount \u{2014} No Direct AI/Tech Impact for Miami Founder", "Rep. Salazar Wins FL-27 Recount"),
+            // A long head that ends in "Report" is still news, not a label.
+            ("Apple Posts Record Earnings Report; No Direct AI Impact", "Apple Posts Record Earnings Report"),
         ] {
             assert_eq!(classify(headline, REAL), Verdict::Retitle(kept.to_string()), "{headline}");
         }
@@ -290,6 +307,19 @@ mod tests {
             "Fed Holds Rates: No Market Impact Expected",
             "Limited Information Available on Eni's $50B Argentine Gas Export Project",
             "Court Rules AI Cannot Generate Copyrightable Works",
+            // Reporting that details are scarce, after a separator, is still news.
+            "Hospital Fire, No Verifiable Details on Casualties",
+            "Iran Strike: Insufficient Information Emerges From Tehran",
+            "Talks End; No Substantive Information Released",
+            "Lawsuit Filed - No Substantive Information Disclosed By Company",
+            // The same verdict words, going on into a real claim.
+            "Ukraine War: No Impact on AI Chips, Says Nvidia",
+            "Tesla Recall: No Relevance Found in Probe",
+            "Fed Chair: Irrelevant Data Won't Sway Rates",
+            "No Relevance Found Between Vaccines and Autism, Study Says",
+            "Report: Hackers Posted Data, No Technical Details Released",
+            "No AI Impact Seen on Jobs Yet, Fed Study Says",
+            "Pentagon: No Actionable Intelligence Before the Attack",
         ] {
             assert_eq!(classify(headline, REAL), Verdict::Keep, "{headline}");
         }
@@ -305,6 +335,10 @@ mod tests {
             "The provided source text is a paywall-gated article from ANSA Economia dated November 26, 2026, focusing on Fabio De Cos, the Governor of the Bank of Italy.",
             // Not about the input at all, so the absence words don't count.
             "Meta's new runtime consists primarily of JavaScript and Rust, the company said.",
+            // "The article" reporting on a claim is not the summarizer describing its input.
+            "The article provides no factual basis for the senator's claim, fact-checkers say.",
+            "This article consists entirely of a cookie policy debate in the EU parliament.",
+            "The provided source text has no substantive rebuttal to the claim, critics said.",
         ] {
             assert!(!summary_admits_no_content(summary), "should keep: {summary}");
         }

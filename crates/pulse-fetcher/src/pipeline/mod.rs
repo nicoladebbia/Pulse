@@ -993,6 +993,9 @@ fn no_news_reason(failure: Option<&str>, non_stories: i64) -> String {
     }
 }
 
+/// Below this many attempted stories the share of non-stories raises no alert.
+const NON_STORY_ALERT_MIN_ATTEMPTED: i64 = 20;
+
 /// The DEGRADED alert after summarization, if one is due.
 ///
 /// Fires when fewer than half the attempted stories were answered at all (the
@@ -1013,7 +1016,9 @@ fn degraded_summary_alert(attempted: i64, kept: i64, non_stories: i64, failure: 
             failure.unwrap_or("No per-story errors were recorded.")
         ));
     }
-    if non_stories * 3 > attempted {
+    // A small run (a retry of a few stories) is not judged on its share: one drop in
+    // two would read as a gutted briefing.
+    if attempted >= NON_STORY_ALERT_MIN_ATTEMPTED && non_stories * 3 > attempted {
         return Some(format!(
             "{non_stories} of {attempted} news summaries were dropped as non-stories (no article \
              in the source, or only a relevance verdict). Briefing is thin; check the summarizer."
@@ -3493,6 +3498,9 @@ mod summary_accounting_tests {
         assert!(msg.starts_with("45 of 120 news summaries were dropped as non-stories"), "{msg}");
         // Exactly a third is still fine.
         assert_eq!(degraded_summary_alert(120, 80, 40, None), None);
+        // A tiny run is not judged on its share.
+        assert_eq!(degraded_summary_alert(2, 1, 1, None), None);
+        assert_eq!(degraded_summary_alert(19, 9, 10, None), None);
     }
 
     #[test]
