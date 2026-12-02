@@ -1480,9 +1480,9 @@ fn write_to_db(db_path: &Path, analysis: &crate::claude::AnalysisResult, twins: 
         )?;
         for other in other_sources.get(i).into_iter().flatten() {
             tx.execute(
-                "INSERT INTO story_sources (story_id, source_name, source_url, article_url, is_primary)
-                 VALUES (?1, ?2, ?3, ?4, 0)",
-                rusqlite::params![story_id, other.source_name, other.source_url, other.url],
+                "INSERT INTO story_sources (story_id, source_name, source_url, article_url, is_primary, original_title)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                rusqlite::params![story_id, other.source_name, other.source_url, other.url, other.title],
             )?;
         }
     }
@@ -3594,9 +3594,10 @@ mod folded_write_tests {
         assert!(link.0.starts_with("FCC Authorizes SpaceX"));
         assert!(link.1.starts_with("Italy Fines Meta"));
 
-        // Tomorrow's repeat check knows CNBC's link, so the folded article cannot
-        // come back as new.
-        let (hashes, _) = crate::dedup::load_recent_hashes(&conn, 7);
+        // Tomorrow's repeat check knows CNBC's link and title, so the folded
+        // article cannot come back as new, not even under another link.
+        let (hashes, titles) = crate::dedup::load_recent_hashes(&conn, 7);
         assert!(hashes.contains(&crate::dedup::url_hash("https://cnbc.example/y")));
+        assert!(titles.contains(&"spacex secures fcc approval for 1 million orbital data center satellites".to_string()));
     }
 }

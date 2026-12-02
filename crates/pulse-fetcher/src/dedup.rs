@@ -109,19 +109,24 @@ pub fn load_recent_hashes(conn: &rusqlite::Connection, days: i64) -> (HashSet<St
         }
 
     // Articles folded into another story of the daily briefing (other outlets'
-    // copies of the same news) are not rows of `stories`; their links are kept as
-    // that story's extra sources. Without them a folded article would come back
-    // the next day as if it were new.
+    // copies of the same news) are not rows of `stories`; their links and titles
+    // are kept as that story's extra sources. Without them a folded article would
+    // come back the next day as if it were new.
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT ss.article_url FROM story_sources ss
+        "SELECT ss.article_url, ss.original_title FROM story_sources ss
          JOIN stories s ON s.id = ss.story_id
          JOIN briefings b ON b.id = s.briefing_id
          WHERE ss.is_primary = 0 AND b.date >= date('now', ?1)"
     )
-        && let Ok(rows) = stmt.query_map([&offset], |row| row.get::<_, String>(0)) {
-            for url in rows.flatten() {
+        && let Ok(rows) = stmt.query_map([&offset], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        }) {
+            for (url, title) in rows.flatten() {
                 if !url.is_empty() {
                     url_hashes.insert(hash_url(&url));
+                }
+                if let Some(title) = title.filter(|t| !t.is_empty()) {
+                    titles.push(normalize_title(&title));
                 }
             }
         }

@@ -1,4 +1,4 @@
--- Migration 050: the outlet a mention came from, when it is not the story's own.
+-- Migration 050: what the daily briefing keeps of the stories it folds together.
 --
 -- The daily briefing folds repeated stories into one (the same article twice,
 -- the same AI headline, or another outlet's rewrite of the same event;
@@ -10,3 +10,10 @@
 -- row of its own. NULL means the story's own outlet: every row written before
 -- this migration, and every mention of a story that was not folded.
 ALTER TABLE entity_mentions ADD COLUMN outlet TEXT;
+
+-- The folded copies' articles are kept as the kept story's extra sources
+-- (story_sources rows with is_primary = 0). Their feed titles go here so the
+-- next day's repeat check (`dedup::load_recent_hashes`) knows them, as it knew
+-- each copy's `stories.original_title` when the copy had a row of its own.
+-- NULL on every primary row (the title is the story's own).
+ALTER TABLE story_sources ADD COLUMN original_title TEXT;

@@ -62,7 +62,7 @@ const MIGRATION_046: &str = include_str!("../../../migrations/046_decision_direc
 const MIGRATION_047: &str = include_str!("../../../migrations/047_earnings_calendar.sql");
 const MIGRATION_048: &str = include_str!("../../../migrations/048_feed_runs.sql");
 const MIGRATION_049: &str = include_str!("../../../migrations/049_prediction_markets.sql");
-const MIGRATION_050: &str = include_str!("../../../migrations/050_mention_outlet.sql");
+const MIGRATION_050: &str = include_str!("../../../migrations/050_folded_stories.sql");
 
 /// Check if a column exists on a table via PRAGMA table_info.
 fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
