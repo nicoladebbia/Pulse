@@ -111,25 +111,22 @@ fn decode_entities(text: &str) -> String {
 /// (every section) serves its "Consentless" subscription offer as the first
 /// `<p>`s of each article page, ahead of the real article; read as the article,
 /// it made the summaries describe cookie notices ("Limited information
-/// available…"). A paragraph with one of these is skipped and reading goes on.
-/// Matched on lowercased, entity-decoded paragraph text. Each phrase is the
-/// wall's own wording, specific enough that a news paragraph using it is almost
-/// surely boilerplate; the cost of a false match is one dropped paragraph.
+/// available…"). A paragraph with one of these is skipped and reading goes on;
+/// a page with no `<p>`s that holds one gives no body at all. Matched on
+/// lowercased, entity-decoded text. Each phrase is the wall's own wording (from
+/// live ANSA pages, 2026-12-02), never words a news story about cookies or
+/// terms of service would use too: a false match costs a paragraph, or in the
+/// no-`<p>` fallback the whole body.
 const WALL_MARKERS: &[&str] = &[
-    // ANSA's consent/subscription wall (Italian).
     "consentless",
-    "condizioni generali di servizio",
+    "ti invitiamo a leggere le condizioni generali di servizio",
     "contenuti ogni 30 giorni",
     "accedere senza limiti a tutti i contenuti",
     "non ti vuoi abbonare",
     "esprimere il tuo consenso ai cookie",
-    "terze parti selezionate",
+    "terze parti selezionate utilizzeremo cookie",
     "per maggiori informazioni sui servizi di",
     "risposte alle domande più frequenti",
-    "scegli il piano di abbonamento",
-    // The common English consent / paywall lines.
-    "accept all cookies",
-    "subscribe to continue reading",
 ];
 
 /// Phrases of a publisher's page footer: the article is over when one shows
@@ -201,10 +198,10 @@ pub fn extract_paragraphs(html: &str) -> String {
         // Note whether any word sits outside a link: a paragraph that is all
         // link is another story's headline (ANSA's teasers), not this story.
         let mut text = String::with_capacity(content.len());
+        let mut outside_links = String::new();
         let mut tag = String::new();
         let mut in_tag = false;
         let mut link_depth = 0usize;
-        let mut words_outside_links = false;
         for ch in content.chars() {
             match ch {
                 '<' => {
@@ -214,7 +211,8 @@ pub fn extract_paragraphs(html: &str) -> String {
                 '>' => {
                     if in_tag {
                         let name = tag_name(&tag);
-                        if name.eq_ignore_ascii_case("a") {
+                        // `<a name="x"/>` is an anchor with nothing inside it.
+                        if name.eq_ignore_ascii_case("a") && !tag.trim_end().ends_with('/') {
                             link_depth += 1;
                         } else if name.eq_ignore_ascii_case("/a") {
                             link_depth = link_depth.saturating_sub(1);
@@ -224,14 +222,16 @@ pub fn extract_paragraphs(html: &str) -> String {
                 }
                 c if in_tag => tag.push(c),
                 c => {
-                    if link_depth == 0 && c.is_alphanumeric() {
-                        words_outside_links = true;
+                    if link_depth == 0 {
+                        outside_links.push(c);
                     }
                     text.push(c);
                 }
             }
         }
         let text = decode_entities(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+        // Decoded, so an `&nbsp;` or `&raquo;` after a headline isn't a word.
+        let words_outside_links = decode_entities(&outside_links).chars().any(char::is_alphanumeric);
 
         // The page footer: the article is over, and nothing after it (nor the
         // whole-page fallback below) is the story.
@@ -550,28 +550,37 @@ mod tests {
         ] {
             assert_eq!(extract_paragraphs(&format!("<p>{para}</p>")), para);
         }
-        assert_eq!(
-            extract_paragraphs("<p>To keep reading, accept all cookies or subscribe to continue reading for 1 euro a week, cancel any time.</p>"),
-            ""
-        );
+        // The same holds for a page with no <p>s: the whole-page fallback keeps it.
+        let terms = "<div>L'Antitrust ha multato la compagnia telefonica perché le condizioni generali di servizio \
+                     cambiavano senza preavviso. Il sito chiedeva di accettare i cookie di profilazione o pagare, \
+                     e la sanzione arriva a tre milioni di euro.</div>";
+        assert!(extract_paragraphs(terms).starts_with("L'Antitrust ha multato"));
     }
 
     /// A paragraph that is only a link is another story's headline; a link
     /// inside a sentence is part of the story.
     #[test]
     fn a_paragraph_that_is_only_a_link_is_skipped() {
-        let headline = "<p class=\"title\"><a href=\"/other\"><span>Another story's headline, long enough to pass the length filter on its own</span></a></p>";
+        let headline = "<p class=\"title\"><a href=\"/other\"><span>Another story's headline, written long enough to pass the paragraph length filter all on its own</span></a></p>";
         let story = "<p>The council <a href=\"/plan\">approved the transport plan</a> last night, and it takes effect in January with three new lines.</p>";
         assert_eq!(
             extract_paragraphs(&format!("{headline}{story}")),
             "The council approved the transport plan last night, and it takes effect in January with three new lines."
         );
-        // An <abbr> or <article> tag is not a link.
-        let abbr = "<p><abbr title=\"European Union\">EU</abbr> ministers agreed on Tuesday to extend the sanctions on Russian banks for six more months.</p>";
-        assert_eq!(
-            extract_paragraphs(abbr),
-            "EU ministers agreed on Tuesday to extend the sanctions on Russian banks for six more months."
-        );
+        let sentence = "EU ministers agreed on Tuesday to extend the sanctions on Russian banks for six more months.";
+        // Tags that start with an "a" but are not links, an anchor that closes
+        // itself, and a paragraph with the link's text repeated outside it.
+        for html in [
+            format!("<p><abbr title=\"x\">{sentence}</abbr></p>"),
+            format!("<p><ARTICLE>{sentence}</ARTICLE></p>"),
+            format!("<p><a name=\"top\"/>{sentence}</p>"),
+            format!("<p><A HREF=\"/eu\">EU</A> {}</p>", &sentence[3..]),
+        ] {
+            assert_eq!(extract_paragraphs(&html), sentence, "{html}");
+        }
+        // An entity next to a headline link is not a word of its own.
+        let with_entity = "<p><a href=\"/x\">Another story's headline, written long enough to pass the paragraph length filter all on its own</a>&nbsp;&raquo;</p>";
+        assert_eq!(extract_paragraphs(with_entity), "");
     }
 
     #[test]
