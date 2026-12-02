@@ -59,22 +59,120 @@ pub fn strip_tags(html: &str) -> String {
             _ => {}
         }
     }
-    let text = text
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">");
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    decode_entities(&text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Decode the HTML entities publishers actually send. Italian pages (ANSA)
+/// write accents and curly quotes as named entities (`pi&ugrave;`,
+/// `all&rsquo;abbonamento`), which reached the summarizer undecoded. `&amp;`
+/// goes last so `&amp;lt;` stays the literal text `&lt;`.
+fn decode_entities(text: &str) -> String {
+    const ENTITIES: &[(&str, &str)] = &[
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&rsquo;", "\u{2019}"),
+        ("&lsquo;", "\u{2018}"),
+        ("&rdquo;", "\u{201D}"),
+        ("&ldquo;", "\u{201C}"),
+        ("&laquo;", "\u{AB}"),
+        ("&raquo;", "\u{BB}"),
+        ("&ndash;", "\u{2013}"),
+        ("&mdash;", "\u{2014}"),
+        ("&hellip;", "\u{2026}"),
+        ("&euro;", "\u{20AC}"),
+        ("&agrave;", "\u{E0}"),
+        ("&egrave;", "\u{E8}"),
+        ("&eacute;", "\u{E9}"),
+        ("&igrave;", "\u{EC}"),
+        ("&ograve;", "\u{F2}"),
+        ("&ugrave;", "\u{F9}"),
+        ("&Agrave;", "\u{C0}"),
+        ("&Egrave;", "\u{C8}"),
+        ("&Eacute;", "\u{C9}"),
+        ("&amp;", "&"),
+    ];
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (entity, ch) in ENTITIES {
+        if out.contains(entity) {
+            out = out.replace(entity, ch);
+        }
+    }
+    out
+}
+
+/// Phrases that only appear in a cookie-consent or subscription wall. ANSA
+/// (every section) serves its "Consentless" subscription offer as the first
+/// `<p>`s of each article page, ahead of the real article; read as the article,
+/// it made the summaries describe cookie notices ("Limited information
+/// available…"). A paragraph with one of these is skipped and reading goes on;
+/// a page with no `<p>`s that holds one gives no body at all. Matched on
+/// lowercased, entity-decoded text. Each phrase is the wall's own wording (from
+/// live ANSA pages, 2026-12-02), never words a news story about cookies or
+/// terms of service would use too: a false match costs a paragraph, or in the
+/// no-`<p>` fallback the whole body.
+const WALL_MARKERS: &[&str] = &[
+    "consentless",
+    "ti invitiamo a leggere le condizioni generali di servizio",
+    "contenuti ogni 30 giorni",
+    "accedere senza limiti a tutti i contenuti",
+    "non ti vuoi abbonare",
+    "esprimere il tuo consenso ai cookie",
+    "terze parti selezionate utilizzeremo cookie",
+    "per maggiori informazioni sui servizi di",
+    "risposte alle domande più frequenti",
+];
+
+/// Phrases of a publisher's page footer: the article is over when one shows
+/// up, so reading stops there. After ANSA's article come its promo, legal line
+/// and certifications, then sponsored "ANSAcom" blocks and other stories'
+/// headlines (new ones every day, so they can't be listed). On a short brief
+/// they filled most of the body. Taken from the `<p>`s of live ANSA pages
+/// (2026-12-02); several, in case one is missing from a page.
+const END_MARKERS: &[&str] = &[
+    "informazione di ansa sempre con te",
+    "raccogliamo, pubblichiamo e distribuiamo informazione giornalistica",
+    "iscrizione al registro della stampa presso il tribunale",
+    "certificati secondo la normativa internazionale uni en iso 9001",
+    "parità di genere nel contesto lavorativo relativo alla produzione",
+    "contenuti multimediali realizzati in collaborazione con enti o imprese",
+    "responsabilita editoriale di questo contenuto",
+];
+
+fn has_marker(text: &str, markers: &[&str]) -> bool {
+    let lower = text.to_lowercase();
+    markers.iter().any(|m| lower.contains(m))
+}
+
+/// Whether a paragraph of page text is part of a cookie or subscription wall.
+fn is_wall_text(text: &str) -> bool {
+    has_marker(text, WALL_MARKERS)
+}
+
+/// Whether a paragraph of page text is a page footer that ends the article.
+fn is_page_end(text: &str) -> bool {
+    has_marker(text, END_MARKERS)
+}
+
+/// The name of a tag from the text between `<` and `>` (`a href="…"` → `a`).
+fn tag_name(tag: &str) -> &str {
+    tag.split(|c: char| c.is_whitespace()).next().unwrap_or("")
 }
 
 /// Extract readable paragraph text from raw HTML: the contents of <p>…</p>
-/// blocks, tags stripped, entities minimally decoded, boilerplate-length
-/// filtered, joined until BODY_CAP. Falls back to whole-document tag stripping
-/// when no <p> structure exists (plain-text or <div>-only content). Pure
-/// function — unit-tested below.
+/// blocks, tags stripped, entities decoded, joined until BODY_CAP. Skipped:
+/// boilerplate-length paragraphs, cookie/subscription-wall paragraphs
+/// (`WALL_MARKERS`) and paragraphs that are only a link (other stories'
+/// headlines). Reading stops at a page footer (`END_MARKERS`). Falls back to
+/// whole-document tag stripping when no <p> structure exists (plain-text or
+/// <div>-only content), unless that text holds a wall. Pure function —
+/// unit-tested below.
 pub fn extract_paragraphs(html: &str) -> String {
     let mut out = String::new();
     // ASCII lowercase only: the offsets found in `lower` slice `html`, so the
@@ -97,27 +195,52 @@ pub fn extract_paragraphs(html: &str) -> String {
         pos = content_start + close_rel + 3;
 
         // Strip inner tags (<a>, <em>, …) and decode the common entities.
+        // Note whether any word sits outside a link: a paragraph that is all
+        // link is another story's headline (ANSA's teasers), not this story.
         let mut text = String::with_capacity(content.len());
+        let mut outside_links = String::new();
+        let mut tag = String::new();
         let mut in_tag = false;
+        let mut link_depth = 0usize;
         for ch in content.chars() {
             match ch {
-                '<' => in_tag = true,
-                '>' => in_tag = false,
-                c if !in_tag => text.push(c),
-                _ => {}
+                '<' => {
+                    in_tag = true;
+                    tag.clear();
+                }
+                '>' => {
+                    if in_tag {
+                        let name = tag_name(&tag);
+                        // `<a name="x"/>` is an anchor with nothing inside it.
+                        if name.eq_ignore_ascii_case("a") && !tag.trim_end().ends_with('/') {
+                            link_depth += 1;
+                        } else if name.eq_ignore_ascii_case("/a") {
+                            link_depth = link_depth.saturating_sub(1);
+                        }
+                    }
+                    in_tag = false;
+                }
+                c if in_tag => tag.push(c),
+                c => {
+                    if link_depth == 0 {
+                        outside_links.push(c);
+                    }
+                    text.push(c);
+                }
             }
         }
-        let text = text
-            .replace("&amp;", "&")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&nbsp;", " ")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">");
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = decode_entities(&text).split_whitespace().collect::<Vec<_>>().join(" ");
+        // Decoded, so an `&nbsp;` or `&raquo;` after a headline isn't a word.
+        let words_outside_links = decode_entities(&outside_links).chars().any(char::is_alphanumeric);
 
-        if text.len() >= MIN_PARAGRAPH_CHARS {
+        // The page footer: the article is over, and nothing after it (nor the
+        // whole-page fallback below) is the story.
+        if is_page_end(&text) {
+            return out;
+        }
+        // A cookie/subscription wall sits in the same <p>s as the story; skip
+        // its paragraphs and keep reading for the article after it.
+        if text.len() >= MIN_PARAGRAPH_CHARS && words_outside_links && !is_wall_text(&text) {
             if !out.is_empty() {
                 out.push(' ');
             }
@@ -131,8 +254,10 @@ pub fn extract_paragraphs(html: &str) -> String {
     if out.is_empty() {
         // No <p> structure — fall back to whole-document stripping, but only
         // when that yields substantial text (a nav-only shell stays empty).
+        // A wall in there can't be cut out of one block of text: use none of it,
+        // so the story keeps its feed snippet.
         let mut stripped = strip_tags(html);
-        if stripped.len() >= MIN_PARAGRAPH_CHARS * 2 {
+        if stripped.len() >= MIN_PARAGRAPH_CHARS * 2 && !is_wall_text(&stripped) {
             truncate_at_char_boundary(&mut stripped, BODY_CAP);
             return stripped;
         }
@@ -346,6 +471,127 @@ mod tests {
         assert!(!wants_body(&RawArticle { content_snippet: grounded.to_string(), ..news }));
     }
 
+    /// The shape of an ANSA article page: its "Consentless" cookie/subscription
+    /// offer comes first, in plain `<p>`s, then the article. Read as one body,
+    /// the offer filled the whole 1,600-char budget and every ANSA story was
+    /// summarized from a cookie notice. The wall goes, the article stays.
+    const ANSA_WALL: &str = r#"
+        <p>Se hai scelto di non accettare i cookie di  profilazione e tracciamento, puoi aderire all&rsquo;abbonamento "Consentless" a un  costo molto accessibile, oppure scegliere un altro abbonamento per accedere ad ANSA.it.</p>
+        <p>Ti invitiamo a leggere le <a href="/x">Condizioni  Generali di Servizio</a>, la Cookie Policy e l'Informativa Privacy.</p>
+        <p><strong>Puoi leggere tutti i titoli di ANSA.it<br> e 10  contenuti ogni 30 giorni<br>a &euro;16,99/anno</strong></p>
+        <p class="txt-subtitle"><br><strong>Per accedere senza limiti a tutti i contenuti di ANSA.it</strong></p>
+        <p>Se hai cambiato idea e non ti vuoi abbonare, puoi sempre esprimere il tuo consenso ai cookie di profilazione e tracciamento per leggere tutti i titoli di ANSA.it.</p>
+        <p class="footer_text">Se accetti tutti i cookie di profilazione pubblicitaria e di tracciamento, noi e 750 terze parti selezionate utilizzeremo cookie e tecnologie simili.</p>
+        <p class="footer_text">Per maggiori informazioni sui servizi di ANSA.it, puoi consultare le nostre risposte alle domande pi&ugrave; frequenti, oppure contattarci per email o telefono.</p>
+    "#;
+
+    /// What follows the article on a live ANSA page (trimmed, 2026-12-02): a
+    /// video teaser (all link), the promo, the about line, the legal line, the
+    /// certifications, a sponsored "ANSAcom" block and more teasers. On a short
+    /// brief all of it fit under the body cap and was read as the story.
+    const ANSA_FOOTER: &str = r#"
+        <p class="title" id="teaser-video-1-title"><a href="/sito/videogallery/mondo/x.html"> <span class="title-text"> Ucraina, non si fermano i raid russi: feriti e danni in edifici e infrastrutture </span> </a></p>
+        <p>
+          Tutta l&rsquo;informazione di ANSA sempre con te. <span class="promo-extra">Notizie in tempo reale, foto, video e podcast.</span>
+        </p>
+        <p>Raccogliamo, pubblichiamo e distribuiamo informazione giornalistica <strong>dal 1945</strong> con sedi in Italia e nel mondo.</p>
+        <p class="legal">Periodicit&agrave; quotidiana - Iscrizione al Registro della Stampa presso il Tribunale di Roma n. 212/1948 &mdash; &copy; Copyright ANSA Tutti i diritti riservati</p>
+        <h2 id="footer-cert-0">Certificazione ISO 9001</h2>
+        <p>I processi di produzione, distribuzione e pubblicazione di notizie giornalistiche in formato multimediale, servizi di informazione e comunicazione giornalistica ANSA sono certificati secondo la normativa internazionale UNI EN ISO 9001:2015.</p>
+        <p>Misure per garantire la parit&agrave; di genere nel contesto lavorativo relativo alla produzione, distribuzione e pubblicazione di notizie giornalistiche in formato multimediale.</p>
+        <p class="acom-title"><span class="inner-text"><strong>ANSA</strong>com Economia</span> <button class="info-trigger" type="button"><svg class="icon"><use href="/i.svg#info"></use></svg></button> <span class="info-tooltip" role="tooltip" hidden>Contenuti multimediali realizzati in collaborazione con enti o imprese.</span></p>
+        <p class="title" id="teaser-mondo--ansacom-title"><a href="/sito/x.html"><span class="title-text">Med Dialogues: a Napoli il Business Forum Ispi-Deloitte per l'integrazione digitale</span></a></p>
+        <p>Un paragrafo lungo dopo il pi&egrave; di pagina, senza link, che parla di tutt&rsquo;altro e non fa parte della notizia che si sta leggendo.</p>
+    "#;
+
+    const ANSA_ARTICLE: &str = "Il consiglio comunale ha approvato ieri sera il nuovo piano per il trasporto pubblico, \
+                                che entrer&agrave; in vigore a gennaio con tre linee in pi&ugrave;.";
+    const ANSA_ARTICLE_TEXT: &str = "Il consiglio comunale ha approvato ieri sera il nuovo piano per il trasporto pubblico, \
+                                     che entrerà in vigore a gennaio con tre linee in più.";
+
+    #[test]
+    fn a_cookie_wall_ahead_of_the_article_is_dropped_and_the_article_kept() {
+        let html = format!(
+            "<html><body>{ANSA_WALL}<p class=\"title\">Titolo</p><p>{ANSA_ARTICLE}</p>{ANSA_FOOTER}</body></html>"
+        );
+        let text = extract_paragraphs(&html);
+        assert_eq!(text, ANSA_ARTICLE_TEXT);
+        let lower = text.to_lowercase();
+        for junk in [
+            "consentless", "cookie", "abbonamento", "16,99", // the wall
+            "ucraina", "sempre con te", "dal 1945", "registro", "iso 9001", "parità di genere", // the footer
+            "ansacom", "med dialogues", "tutt’altro", // after the footer
+        ] {
+            assert!(!lower.contains(junk), "{junk} leaked into: {text}");
+        }
+    }
+
+    /// A page that is only the wall gives no body at all, so `fetch_body`
+    /// returns nothing and the story is summarized from its feed snippet.
+    #[test]
+    fn a_page_that_is_only_a_cookie_wall_gives_no_body() {
+        assert_eq!(extract_paragraphs(&format!("<html><body>{ANSA_WALL}</body></html>")), "");
+        // The wall and the footer with no article between them: reading stops at
+        // the footer, and the whole-page fallback does not read past it either.
+        assert_eq!(extract_paragraphs(&format!("<html><body>{ANSA_WALL}{ANSA_FOOTER}</body></html>")), "");
+        // The same wall with no <p> structure: the whole-page fallback refuses it.
+        let divs = ANSA_WALL.replace("<p", "<div").replace("</p>", "</div>");
+        assert_eq!(extract_paragraphs(&divs), "");
+    }
+
+    /// A news paragraph about cookies is not a wall: only the wall's own
+    /// phrases are.
+    #[test]
+    fn a_story_about_cookies_keeps_its_paragraphs() {
+        for para in [
+            "Il Garante della privacy ha multato tre siti per i banner dei cookie, giudicati poco chiari per gli utenti che vogliono rifiutarli.",
+            "Il Garante ha sanzionato un editore che installava cookie di profilazione senza chiedere il consenso ai lettori del suo sito.",
+            "Regulators fined three publishers over cookie banners that made it harder to refuse tracking than to accept it, the agency said.",
+        ] {
+            assert_eq!(extract_paragraphs(&format!("<p>{para}</p>")), para);
+        }
+        // The same holds for a page with no <p>s: the whole-page fallback keeps it.
+        let terms = "<div>L'Antitrust ha multato la compagnia telefonica perché le condizioni generali di servizio \
+                     cambiavano senza preavviso. Il sito chiedeva di accettare i cookie di profilazione o pagare, \
+                     e la sanzione arriva a tre milioni di euro.</div>";
+        assert!(extract_paragraphs(terms).starts_with("L'Antitrust ha multato"));
+    }
+
+    /// A paragraph that is only a link is another story's headline; a link
+    /// inside a sentence is part of the story.
+    #[test]
+    fn a_paragraph_that_is_only_a_link_is_skipped() {
+        let headline = "<p class=\"title\"><a href=\"/other\"><span>Another story's headline, written long enough to pass the paragraph length filter all on its own</span></a></p>";
+        let story = "<p>The council <a href=\"/plan\">approved the transport plan</a> last night, and it takes effect in January with three new lines.</p>";
+        assert_eq!(
+            extract_paragraphs(&format!("{headline}{story}")),
+            "The council approved the transport plan last night, and it takes effect in January with three new lines."
+        );
+        let sentence = "EU ministers agreed on Tuesday to extend the sanctions on Russian banks for six more months.";
+        // Tags that start with an "a" but are not links, an anchor that closes
+        // itself, and a paragraph with the link's text repeated outside it.
+        for html in [
+            format!("<p><abbr title=\"x\">{sentence}</abbr></p>"),
+            format!("<p><ARTICLE>{sentence}</ARTICLE></p>"),
+            format!("<p><a name=\"top\"/>{sentence}</p>"),
+            format!("<p><A HREF=\"/eu\">EU</A> {}</p>", &sentence[3..]),
+        ] {
+            assert_eq!(extract_paragraphs(&html), sentence, "{html}");
+        }
+        // An entity next to a headline link is not a word of its own.
+        let with_entity = "<p><a href=\"/x\">Another story's headline, written long enough to pass the paragraph length filter all on its own</a>&nbsp;&raquo;</p>";
+        assert_eq!(extract_paragraphs(with_entity), "");
+    }
+
+    #[test]
+    fn named_entities_italian_pages_use_are_decoded() {
+        assert_eq!(
+            strip_tags("<b>Citt&agrave;</b> pi&ugrave; &laquo;forte&raquo; &ndash; costa &euro;5 &amp;lt;"),
+            "Città più «forte» – costa €5 &lt;"
+        );
+        assert_eq!(super::decode_entities("no entities"), "no entities");
+    }
+
     /// Content with no <p> structure but substantial text (common in
     /// content:encoded) must fall back to whole-document stripping.
     #[test]
@@ -356,5 +602,4 @@ mod tests {
         assert!(!text.contains('<'));
     }
 }
-
 
