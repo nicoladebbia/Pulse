@@ -178,7 +178,7 @@
 		loadExplanations();
 		// A trade sold in parts stores only its last part; fetch what went in and the average sale.
 		getWholeTrades(p.closed_trades.map(t => t.id))
-			.then(w => { wholeTrades = w; })
+			.then(w => { if (explainKey === key) wholeTrades = w; })
 			.catch(() => {});
 	});
 	$effect(() => {

@@ -499,23 +499,36 @@ pub fn get_or_generate_journal(conn: &Connection, trade_id: i64) -> Result<Trade
     // Parse signal breakdown
     let signal_breakdown = parse_signal_breakdown(&signal_profile);
 
-    let journal = if let Some(existing) = existing {
+    // A trade sold in parts was journaled with what was left before its last sale and that
+    // sale's price; tell it whole instead. Built fresh each time and not stored, so the text
+    // written at the close stays as it was.
+    let whole = (status != "open")
+        .then(|| pulse_snapshot::whole_trade::whole_trade(conn, trade_id))
+        .flatten()
+        .filter(|w| w.sales > 1 || w.estimated);
+    let inputs = |position_size: f64, exit_price: Option<f64>, exit_sales: u32, approx_size: bool| JournalInputs {
+        ticker: &ticker,
+        entity_name: entity_name.as_deref(),
+        entry_date: &entry_date,
+        exit_date: exit_date.as_deref(),
+        entry_price,
+        exit_price,
+        position_size,
+        approx_size,
+        exit_sales,
+        pnl_pct,
+        pnl,
+        status: &status,
+        exit_reason: exit_reason.as_deref(),
+        signals: &signal_breakdown,
+    };
+
+    let journal = if let Some(w) = whole {
+        generate_journal_text(&inputs(w.invested, Some(w.exit_price), w.sales, w.estimated))
+    } else if let Some(existing) = existing {
         existing
     } else {
-        let generated = generate_journal_text(&JournalInputs {
-            ticker: &ticker,
-            entity_name: entity_name.as_deref(),
-            entry_date: &entry_date,
-            exit_date: exit_date.as_deref(),
-            entry_price,
-            exit_price,
-            position_size,
-            pnl_pct,
-            pnl,
-            status: &status,
-            exit_reason: exit_reason.as_deref(),
-            signals: &signal_breakdown,
-        });
+        let generated = generate_journal_text(&inputs(position_size, exit_price, 0, false));
         // Store it
         conn.execute(
             "UPDATE paper_trades SET trade_journal = ?1 WHERE id = ?2",
@@ -557,6 +570,10 @@ struct JournalInputs<'a> {
     entry_price: f64,
     exit_price: Option<f64>,
     position_size: f64,
+    /// `position_size` is an estimate (an old trade whose earlier sales were not recorded).
+    approx_size: bool,
+    /// How many sales closed the trade. Above 1, `exit_price` is their average.
+    exit_sales: u32,
     pnl_pct: Option<f64>,
     pnl: Option<f64>,
     status: &'a str,
@@ -575,6 +592,8 @@ fn generate_journal_text(t: &JournalInputs<'_>) -> String {
         entry_price,
         exit_price,
         position_size,
+        approx_size,
+        exit_sales,
         pnl_pct,
         pnl,
         status,
@@ -601,8 +620,8 @@ fn generate_journal_text(t: &JournalInputs<'_>) -> String {
     };
 
     parts.push(format!(
-        "Entered {} long on {} at ${:.2} driven by {}. Position size: ${:.0}.",
-        name, entry_date, entry_price, drivers, position_size,
+        "Entered {} long on {} at ${:.2} driven by {}. Position size: {}${:.0}.",
+        name, entry_date, entry_price, drivers, if approx_size { "about " } else { "" }, position_size,
     ));
 
     // Exit narrative
@@ -630,6 +649,8 @@ fn generate_journal_text(t: &JournalInputs<'_>) -> String {
             "trailing_stop" => "the trailing stop was hit",
             "signal_decay" => "signal decay triggered an exit",
             "profit_target" => "the profit target was reached",
+            "broker_stop" => "the broker stop order sold it",
+            "max_hold" => "it reached the longest it is held for its signal type",
             "hard_stop_loss" => "the -15% hard stop was hit",
             "fixed_stop_loss" => "the fixed -10% stop was hit (no ATR data)",
             "manual" | "manual_not_held" => "it was closed manually",
@@ -649,9 +670,14 @@ fn generate_journal_text(t: &JournalInputs<'_>) -> String {
             format!("{}{:.1}%", if pnl_p >= 0.0 { "+" } else { "" }, pnl_p)
         };
 
+        let sold = if exit_sales > 1 {
+            format!(", sold in {exit_sales} parts at an average of ${exit_p:.2}")
+        } else {
+            format!(" at ${exit_p:.2}")
+        };
         parts.push(format!(
-            "Exited after {} days at ${:.2} — {} because {}.",
-            holding_days, exit_p, pnl_str, exit_reason,
+            "Exited after {} days{} — {} because {}.",
+            holding_days, sold, pnl_str, exit_reason,
         ));
     }
 
@@ -705,6 +731,7 @@ mod tests {
             ticker: "LION", entity_name: Some("Lionsgate"),
             entry_date: "2026-09-22", exit_date: Some("2026-09-29"),
             entry_price: 11.40, exit_price: Some(10.83), position_size: 3879.57,
+            approx_size: false, exit_sales: 0,
             pnl_pct: Some(-5.0), pnl: Some(-192.68), status, exit_reason, signals: &[],
         };
         let decay = super::generate_journal_text(&inputs("closed", Some("signal_decay (orig 0.36, pnl -5.6%)")));
@@ -717,6 +744,39 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_trade_sold_in_parts_is_journaled_whole_without_touching_the_stored_text() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT, direction TEXT,
+                 entry_price REAL, entry_date TEXT, exit_price REAL, exit_date TEXT, position_size REAL,
+                 pnl REAL, pnl_pct REAL, signal_profile TEXT, status TEXT, confidence REAL,
+                 exit_reason TEXT, trade_journal TEXT, half_closed_at TEXT);
+             CREATE TABLE trade_events (id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER, kind TEXT,
+                 price REAL, qty REAL, detail TEXT);
+             INSERT INTO entities VALUES (1, 'Accenture');
+             INSERT INTO paper_trades VALUES (65, 1, 'ACN', 'long', 185.382179, '2026-09-12', 239.754, '2026-11-17',
+                 116.99053282446981, 2142.0843474742424, 22.54092451980171, '{}', 'stopped_out', 0.5,
+                 'broker_stop (remainder after the stop sold)', 'Position size: $4752. Exited at $239.75.', '2026-10-12');
+             INSERT INTO paper_trades VALUES (7, 1, 'ACN', 'long', 100, '2026-09-01', 110, '2026-09-10',
+                 1000, 100, 10, '{}', 'closed', 0.5, 'signal_decay', 'Kept as written.', NULL);
+             INSERT INTO trade_events (trade_id, kind, price, qty) VALUES
+                 (65, 'half_close', 213.349243, 25.631077558), (65, 'stop_sale', 241.02, 25.0),
+                 (65, 'close', 239.754, 0.631077558), (7, 'close', 110, 10);",
+        )
+        .unwrap();
+        let j = get_or_generate_journal(&conn, 65).unwrap().journal;
+        assert!(j.contains("Position size: $9503."), "{j}");
+        assert!(
+            j.contains("sold in 3 parts at an average of $227.17 — +22.5% ($+2142) because the broker stop order sold it."),
+            "{j}"
+        );
+        let stored: String = conn.query_row("SELECT trade_journal FROM paper_trades WHERE id = 65", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, "Position size: $4752. Exited at $239.75.", "the text written at the close is left alone");
+        assert_eq!(get_or_generate_journal(&conn, 7).unwrap().journal, "Kept as written.", "sold in one go");
+    }
 
     #[test]
     fn parse_trade_date_handles_both_shapes() {

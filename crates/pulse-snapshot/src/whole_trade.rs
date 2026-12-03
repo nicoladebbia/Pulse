@@ -36,6 +36,7 @@ struct Row {
     pnl: Option<f64>,
     pnl_pct: Option<f64>,
     short: bool,
+    half_closed: bool,
 }
 
 /// The whole-trade figures of one closed trade. `None` for an open trade, an unknown id, or a
@@ -44,7 +45,8 @@ struct Row {
 pub fn whole_trade(conn: &Connection, trade_id: i64) -> Option<WholeTrade> {
     let row = conn
         .query_row(
-            "SELECT status, entry_price, position_size, exit_price, pnl, pnl_pct, direction
+            "SELECT status, entry_price, position_size, exit_price, pnl, pnl_pct, direction,
+                    half_closed_at IS NOT NULL
              FROM paper_trades WHERE id = ?1",
             [trade_id],
             |r| {
@@ -56,6 +58,7 @@ pub fn whole_trade(conn: &Connection, trade_id: i64) -> Option<WholeTrade> {
                     pnl: r.get(4)?,
                     pnl_pct: r.get(5)?,
                     short: r.get::<_, Option<String>>(6)?.as_deref() == Some("short"),
+                    half_closed: r.get::<_, Option<bool>>(7)?.unwrap_or(false),
                 })
             },
         )
@@ -176,10 +179,20 @@ fn resync_sells(detail: Option<&str>) -> Option<Vec<(f64, f64)>> {
 /// An old trade with no sale on record. When the shares left at the end cannot have made the
 /// booked P&L, earlier sales did; the money put in is then what the booked dollars and the
 /// percentage next to them imply, so the three figures shown together agree.
+///
+/// Before 2026-10-13 a close stored the LAST sale's own percentage next to the whole trade's
+/// dollars. That only stands in for the whole trade when no sale was taken at the profit
+/// target and the two point the same way; otherwise there is no estimate.
 fn estimate(row: &Row) -> Option<WholeTrade> {
+    if row.half_closed {
+        return None;
+    }
     let pnl = row.pnl.filter(|p| p.is_finite())?;
     // A percentage this small would blow a few cents of rounding up into a large amount.
     let pct = row.pnl_pct.filter(|p| p.is_finite() && p.abs() >= 0.5)?;
+    if pnl.signum() != pct.signum() {
+        return None;
+    }
     let exit_price = row.exit_price.filter(|p| p.is_finite() && *p > 0.0)?;
     let implied = (pnl / pct * 100.0).abs();
     // Earlier sales only ever make the money put in larger than what was left.
@@ -202,7 +215,8 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, status TEXT, entry_price REAL,
-                 position_size REAL, exit_price REAL, pnl REAL, pnl_pct REAL, direction TEXT);
+                 position_size REAL, exit_price REAL, pnl REAL, pnl_pct REAL, direction TEXT,
+                 half_closed_at TEXT);
              CREATE TABLE trade_events (id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER,
                  kind TEXT, price REAL, qty REAL, detail TEXT);",
         )
@@ -218,7 +232,7 @@ mod tests {
     /// target, 25 by the broker stop, the last 0.63 share at $239.75.
     fn acn(conn: &Connection) {
         conn.execute_batch(
-            "INSERT INTO paper_trades VALUES (65, 'stopped_out', 185.382179, 116.99053282446981, 239.754,
+            "INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (65, 'stopped_out', 185.382179, 116.99053282446981, 239.754,
                  2142.0843474742424, 22.54092451980171, 'long');
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES
                  (65, 'open', 185.382179, 51.262155116),
@@ -256,7 +270,7 @@ mod tests {
         // TENB: the resync found two sells (28.76 and 57.52 shares), then the broker stop sold
         // 28 and the last 0.76 closed it.
         conn.execute_batch(
-            "INSERT INTO paper_trades VALUES (42, 'closed', 33.628036, 25.493036415127683, 37.35,
+            "INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (42, 'closed', 33.628036, 25.493036415127683, 37.35,
                  595.70691487013528, 15.399659787560523, 'long');
              INSERT INTO trade_events (trade_id, kind, price, qty, detail) VALUES
                  (42, 'half_close', 39.0, 50.0, NULL),
@@ -283,7 +297,7 @@ mod tests {
     fn a_trade_sold_in_one_go_keeps_its_own_figures() {
         let conn = db();
         conn.execute_batch(
-            "INSERT INTO paper_trades VALUES (1, 'closed', 100.0, 1000.0, 110.0, 100.0, 10.0, 'long');
+            "INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (1, 'closed', 100.0, 1000.0, 110.0, 100.0, 10.0, 'long');
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES (1, 'open', 100.0, 10.0), (1, 'close', 110.0, 10.0);",
         )
         .unwrap();
@@ -299,7 +313,7 @@ mod tests {
         let conn = db();
         // 40 shares shorted at $50: 20 bought back at $45 (+$100), the rest at $48 (+$40).
         conn.execute_batch(
-            "INSERT INTO paper_trades VALUES (1, 'closed', 50.0, 1000.0, 48.0, 140.0, 7.0, 'short');
+            "INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (1, 'closed', 50.0, 1000.0, 48.0, 140.0, 7.0, 'short');
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES (1, 'half_close', 45.0, 20.0), (1, 'close', 48.0, 20.0);",
         )
         .unwrap();
@@ -312,7 +326,7 @@ mod tests {
         let conn = db();
         // The close leg says $10 a share more than the booked P&L does.
         conn.execute_batch(
-            "INSERT INTO paper_trades VALUES (1, 'closed', 100.0, 500.0, 110.0, 50.0, 10.0, 'long');
+            "INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (1, 'closed', 100.0, 500.0, 110.0, 50.0, 10.0, 'long');
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES (1, 'half_close', 100.0, 5.0), (1, 'close', 120.0, 5.0);",
         )
         .unwrap();
@@ -324,13 +338,13 @@ mod tests {
         let conn = db();
         acn(&conn);
         conn.execute_batch(
-            "INSERT INTO paper_trades VALUES (2, 'open', 100.0, 500.0, NULL, NULL, NULL, 'long');
+            "INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (2, 'open', 100.0, 500.0, NULL, NULL, NULL, 'long');
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES (2, 'half_close', 120.0, 5.0);
-             INSERT INTO paper_trades VALUES (3, 'closed', 100.0, 500.0, 120.0, 200.0, 20.0, 'long');
+             INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (3, 'closed', 100.0, 500.0, 120.0, 200.0, 20.0, 'long');
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES (3, 'half_close', 120.0, 5.0);
-             INSERT INTO paper_trades VALUES (4, 'closed', 100.0, 500.0, 120.0, 200.0, 20.0, 'long');
+             INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (4, 'closed', 100.0, 500.0, 120.0, 200.0, 20.0, 'long');
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES (4, 'half_close', NULL, 5.0), (4, 'close', 120.0, 5.0);
-             INSERT INTO paper_trades VALUES (5, 'closed', 100.0, 500.0, 120.0, 200.0, 20.0, 'long');
+             INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (5, 'closed', 100.0, 500.0, 120.0, 200.0, 20.0, 'long');
              INSERT INTO trade_events (trade_id, kind, price, qty, detail) VALUES (5, 'resync', NULL, 5.0, 'not json'), (5, 'close', 120.0, 5.0, NULL);",
         )
         .unwrap();
@@ -352,7 +366,7 @@ mod tests {
         let conn = db();
         // BG: $86 left at the end could not lose $361; -$361 at -8.8% is about $4,103.
         conn.execute_batch(
-            "INSERT INTO paper_trades VALUES (89, 'closed', 115.574862, 85.529556957927426, 105.41,
+            "INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (89, 'closed', 115.574862, 85.529556957927426, 105.41,
                  -360.85280267272373, -8.7950457600373344, 'long');",
         )
         .unwrap();
@@ -365,8 +379,8 @@ mod tests {
     fn an_old_trade_whose_stored_size_already_fits_is_not_estimated() {
         let conn = db();
         conn.execute_batch(
-            "INSERT INTO paper_trades VALUES (1, 'closed', 100.0, 1000.0, 110.0, 100.0, 10.0, 'long');
-             INSERT INTO paper_trades VALUES (2, 'closed', 100.0, 10.0, 100.2, 50.0, 0.2, 'long');",
+            "INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (1, 'closed', 100.0, 1000.0, 110.0, 100.0, 10.0, 'long');
+             INSERT INTO paper_trades (id, status, entry_price, position_size, exit_price, pnl, pnl_pct, direction) VALUES (2, 'closed', 100.0, 10.0, 100.2, 50.0, 0.2, 'long');",
         )
         .unwrap();
         assert_eq!(
@@ -379,5 +393,19 @@ mod tests {
             None,
             "0.2% is too small to divide by"
         );
+    }
+
+    #[test]
+    fn no_estimate_when_the_stored_percentage_is_only_the_last_sale() {
+        let conn = db();
+        // $10k in, half sold at +15% (+$750), the rest at +2% (+$100): pnl $850 next to the last
+        // sale's 2% would read as $42,500 put in.
+        conn.execute_batch(
+            "INSERT INTO paper_trades VALUES (1, 'closed', 100.0, 5000.0, 102.0, 850.0, 2.0, 'long', '2026-10-01');
+             INSERT INTO paper_trades VALUES (2, 'closed', 100.0, 50.0, 98.0, 650.0, -2.0, 'long', NULL);",
+        )
+        .unwrap();
+        assert_eq!(whole_trade(&conn, 1), None, "half sold at the profit target");
+        assert_eq!(whole_trade(&conn, 2), None, "a gain next to a loss");
     }
 }
