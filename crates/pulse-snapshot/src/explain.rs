@@ -86,6 +86,10 @@ pub struct TradeFacts {
     pub scale_in_count: i64,
     /// Half of the position has already been sold at the profit target.
     pub half_closed: bool,
+    /// Closed trades: how many sales closed it. Above 1, `position_size` and `exit_price` are
+    /// the whole trade's (money first put in, average sale price; `whole_trade`), not the
+    /// last part's.
+    pub exit_sales: u32,
     /// Open trades: the live return in % (the caller has the price). Closed trades use `pnl_pct`.
     pub current_pct: Option<f64>,
 }
@@ -483,10 +487,16 @@ fn now(f: &TradeFacts) -> Option<String> {
         .map(day)
         .map(|d| format!(" on {d}"))
         .unwrap_or_default();
-    let at = f
-        .exit_price
-        .map(|p| format!(" at {}", price(p)))
-        .unwrap_or_default();
+    let at = match f.exit_price {
+        Some(p) if f.exit_sales > 1 => format!(
+            ", {} in {} parts at an average of {}",
+            if is_short(f) { "bought back" } else { "sold" },
+            f.exit_sales,
+            price(p)
+        ),
+        Some(p) => format!(" at {}", price(p)),
+        None => String::new(),
+    };
     let result = match f.pnl_pct.filter(|p| p.is_finite()) {
         Some(p) if p >= 0.0 => format!("It made {:.1}%.", p),
         Some(p) => format!("It lost {:.1}%.", p.abs()),
@@ -548,6 +558,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<TradeFacts> {
         scale_in_count: r.get(16)?,
         half_closed: r.get(17)?,
         current_pct: None,
+        exit_sales: 0,
     })
 }
 
@@ -568,9 +579,20 @@ pub fn load_closed(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Trad
            AND COALESCE(pt.exit_reason, '') NOT LIKE 'merged_into%'
          ORDER BY pt.exit_date DESC, pt.id DESC LIMIT ?1"
     );
-    conn.prepare(&sql)?
+    let mut trades: Vec<TradeFacts> = conn
+        .prepare(&sql)?
         .query_map([limit as i64], row)?
-        .collect()
+        .collect::<rusqlite::Result<_>>()?;
+    // A trade sold in parts kept only what was left after the earlier sales and the last
+    // sale's price; tell the whole trade instead.
+    for t in &mut trades {
+        if let Some(w) = crate::whole_trade::whole_trade(conn, t.id) {
+            t.position_size = w.invested;
+            t.exit_price = Some(w.exit_price);
+            t.exit_sales = w.sales;
+        }
+    }
+    Ok(trades)
 }
 
 #[cfg(test)]
@@ -708,8 +730,52 @@ mod tests {
     }
 
     #[test]
+    fn a_trade_sold_in_parts_is_told_whole_not_by_its_last_part() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT, direction TEXT,
+                 entry_price REAL, entry_date TEXT, position_size REAL, status TEXT, exit_price REAL, exit_date TEXT,
+                 exit_reason TEXT, pnl REAL, pnl_pct REAL, signal_profile TEXT, entry_context TEXT, entry_trigger TEXT,
+                 broker_stop_price REAL, scale_in_count INTEGER, half_closed_at TEXT);
+             CREATE TABLE trade_events (id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER, kind TEXT,
+                 price REAL, qty REAL, detail TEXT);
+             INSERT INTO paper_trades VALUES (65, NULL, 'ACN', 'long', 185.382179, '2026-10-08', 116.99053282446981,
+                 'stopped_out', 239.754, '2026-11-17 11:00:06', 'broker_stop', 2142.0843474742424, 22.54092451980171,
+                 '{\"news\":0.7}', NULL, 'convergence', NULL, 0, '2026-10-12');
+             INSERT INTO trade_events (trade_id, kind, price, qty) VALUES
+                 (65, 'half_close', 213.349243, 25.631077558), (65, 'stop_sale', 241.02, 25.0),
+                 (65, 'close', 239.754, 0.631077558);",
+        )
+        .unwrap();
+        let t = load_closed(&conn, 10).unwrap().remove(0);
+        assert!(
+            (t.position_size - 9503.1).abs() < 0.1,
+            "{}",
+            t.position_size
+        );
+        assert_eq!(t.exit_sales, 3);
+        let e = explain(&t);
+        let size = e.size.unwrap();
+        assert!(
+            size.starts_with("About $9,503 invested"),
+            "not the $117 left at the end: {size}"
+        );
+        let now = e.now.unwrap();
+        assert!(
+            now.contains(
+                "closed on 2026-11-17, sold in 3 parts at an average of $227.17. It made 22.5%."
+            ),
+            "{now}"
+        );
+    }
+
+    #[test]
     fn names_lose_the_ticker_suffix_and_repeated_headlines_show_once() {
-        assert_eq!(clean_name(Some("Corteva, Inc.  (CTVA)")).as_deref(), Some("Corteva, Inc."));
+        assert_eq!(
+            clean_name(Some("Corteva, Inc.  (CTVA)")).as_deref(),
+            Some("Corteva, Inc.")
+        );
         assert_eq!(clean_name(Some("  ")), None);
         let p = r#"{"news":0.9,"stories":[{"headline":"Same","source":"X"},{"headline":"Same","source":"X"},{"headline":"Other","source":"Y"}]}"#;
         let e = explain(&facts("convergence", p, ""));
