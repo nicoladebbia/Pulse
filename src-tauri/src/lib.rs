@@ -139,6 +139,7 @@ pub fn run() {
             commands::trading::get_trade_detail,
             commands::trading::get_trade_rationale,
             commands::trading::get_trade_explanations,
+            commands::trade_view::get_whole_trades,
             commands::trading::run_backtest,
             commands::trading::get_backtest_range,
             commands::research::get_research_papers,

@@ -516,6 +516,21 @@ export interface PaperTrade {
 	exit_reason?: string | null;
 }
 
+/** A closed trade seen whole (`get_whole_trades`). A trade sold in parts stores only what was
+ * left before its last sale and that sale's price; these are the money first put in and the
+ * average of every sale. */
+export interface WholeTrade {
+	/** Entry price times every share the trade held. */
+	invested: number;
+	/** Average price of all its sales (buy-backs for a short), weighted by shares. */
+	exit_price: number;
+	/** How many sales closed it; 0 when they are not on record (`estimated`). */
+	sales: number;
+	/** An old trade whose sales were never recorded: `invested` is implied by its P&L and %,
+	 * `exit_price` is the last sale's. */
+	estimated: boolean;
+}
+
 // === Benchmark (bot vs holding the S&P 500) ===
 
 export interface TradeVsSpy {
