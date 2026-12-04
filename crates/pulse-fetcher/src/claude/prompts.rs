@@ -70,13 +70,16 @@ Tasks:
 
 3. TRENDS: Identify 1-3 emerging trends. Format: [{"trend": "...", "story_ids": [1, 5], "trajectory": "emerging|growing|peaking|declining"}]
 
-4. CURATION: Select exactly 120 stories:
-   - ai: 30 stories (priority), first story = hero card
+4. CURATION: Select up to 120 stories, each one ONCE:
+   - A story index goes in at most ONE list: the list that matches its [sector] tag (an [ai] story in ai, a [tech] story in tech). Never list an index twice, in two lists or twice in the same list.
+   - One story per event: when several stories report the same event (the same launch, deal, ruling, match, storm), pick the single best one and leave the others out.
+   - If a sector has fewer than 30 good stories, return fewer. Never fill a list with another sector's stories or with repeats.
+   - ai: up to 30 stories (priority), first story = hero card
      PRIORITIZE: company news (OpenAI, Anthropic, Google, Meta, xAI), new model/product releases,
      developer tools, API updates, benchmarks. DEPRIORITIZE: policy, regulation, opinion pieces.
-   - miami: 30 stories — prioritize diverse local coverage: development/construction, real estate market, events/culture/nightlife, crime/safety, weather, tourism, restaurant/food scene. Cover the full picture of Miami Beach life.
-   - italy: 30 stories — ALL Italian news, not just politics. Prioritize: government/politics, economy/business, culture/food/fashion, Serie A football, science/space, society/lifestyle, Vatican/Pope. Give a full picture of what's happening in Italy today. Include at least 2 Serie A stories and at least 2 non-politics stories.
-   - tech: 30 stories — prioritize PHYSICAL products and real-world tech: smart home devices (smart fridges, smart appliances, home automation), consumer gadgets (headphones, wearables, fitness trackers), hardware releases (chips, GPUs, phones, laptops), robotics, EVs, drones, 3D printing, quantum computing, space tech. Also: startup launches, funding rounds, price drops on popular hardware. NOT just software news — focus on things you can touch.
+   - miami: up to 30 stories — prioritize diverse local coverage: development/construction, real estate market, events/culture/nightlife, crime/safety, weather, tourism, restaurant/food scene. Cover the full picture of Miami Beach life.
+   - italy: up to 30 stories — ALL Italian news, not just politics. Prioritize: government/politics, economy/business, culture/food/fashion, Serie A football, science/space, society/lifestyle, Vatican/Pope. Give a full picture of what's happening in Italy today. Include at least 2 Serie A stories and at least 2 non-politics stories.
+   - tech: up to 30 stories — prioritize PHYSICAL products and real-world tech: smart home devices (smart fridges, smart appliances, home automation), consumer gadgets (headphones, wearables, fitness trackers), hardware releases (chips, GPUs, phones, laptops), robotics, EVs, drones, 3D printing, quantum computing, space tech. Also: startup launches, funding rounds, price drops on popular hardware. NOT just software news — focus on things you can touch.
    Format: {"ai": [0, 2, 5...], "miami": [...], "italy": [...], "tech": [...]}
 
 Return a single valid JSON object with keys: connections, relevance_scores, trends, curation."#;
