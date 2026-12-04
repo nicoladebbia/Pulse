@@ -5,7 +5,7 @@
 		getCrossSignals, getConvergenceAlerts, getEntityPrices, getPortfolio,
 		executeTrade, closePosition, getFinancialEvents, getSignalEvidence, getSourceHealth,
 		getFinancialQuotas, refreshPrices, getPortfolioAnalytics, getExitReview, getTradeJournal,
-		startPriceStream, stopPriceStream, getTradeRationale, getTradeExplanations,
+		startPriceStream, stopPriceStream, getTradeRationale, getTradeExplanations, getWholeTrades,
 		getPendingCalibration, applyPendingCalibration, rejectPendingCalibration, getCalibrationGateStatus,
 		getBenchmark, getGoLiveGate, getTradeDecisions, getSignalScorecard, getLearningReport
 	} from '$lib/tauri/commands';
@@ -13,7 +13,8 @@
 		CrossSignal, EntityPrice, Portfolio, FinancialEvent,
 		SignalEvidence, SourceHealth, FinancialApiQuota, PortfolioAnalytics, ExitReview,
 		TradeJournal, PriceUpdate, TradeRationale, TradeExplanation as Explanation,
-		PendingCalibrationRow, CalibrationGateStatus, Benchmark, GoLiveGate, TradeDecision, SignalScorecard as Scorecard, LearningReport as Learning
+		PendingCalibrationRow, CalibrationGateStatus, Benchmark, GoLiveGate, TradeDecision, SignalScorecard as Scorecard, LearningReport as Learning,
+		WholeTrade
 	} from '$lib/tauri/types';
 	import TradeExplanation from '$lib/components/signals/TradeExplanation.svelte';
 	import BenchmarkCard from '$lib/components/signals/BenchmarkCard.svelte';
@@ -24,6 +25,7 @@
 	import FreshnessPill from '$lib/components/shared/FreshnessPill.svelte';
 	import ResearchTab from '$lib/components/research/ResearchTab.svelte';
 	import { parseTradeReason, fmtReasonSignals } from '$lib/trade-reason';
+	import { tradeMoney, exitLabel, moneyNote } from '$lib/whole-trade';
 	import { splitCalibrationBatches } from '$lib/calibration';
 
 	let signals = $state<CrossSignal[]>([]);
@@ -50,6 +52,7 @@
 	let showExitTrades = $state(false);
 	let expandedTradeId = $state<number | null>(null);
 	let explanations = $state<Record<number, Explanation>>({});
+	let wholeTrades = $state<Record<number, WholeTrade>>({});
 	let explanationOpen = $state<Record<number, boolean>>({});
 	let tradeJournals = $state<Record<number, TradeJournal>>({});
 	let aiRationales = $state<Record<number, TradeRationale>>({});
@@ -173,6 +176,10 @@
 		if (key === explainKey) return;
 		explainKey = key;
 		loadExplanations();
+		// A trade sold in parts stores only its last part; fetch what went in and the average sale.
+		getWholeTrades(p.closed_trades.map(t => t.id))
+			.then(w => { if (explainKey === key) wholeTrades = w; })
+			.catch(() => {});
 	});
 	$effect(() => {
 		const timer = setInterval(loadExplanations, 60_000);
@@ -1317,6 +1324,7 @@
 						{@const isGreen = pnl >= 0}
 						{@const isClosed = trade.status !== 'open'}
 						{@const reason = parseTradeReason(trade.signal_profile)}
+						{@const money = tradeMoney(trade, wholeTrades[trade.id])}
 						<div>
 							<button class="w-full text-left px-4 py-3 {isClosed ? 'hover:bg-white/[0.02]' : ''} transition-colors"
 								onclick={() => isClosed && toggleTradeJournal(trade.id)} disabled={!isClosed}>
@@ -1355,11 +1363,11 @@
 									</div>
 								</div>
 								<div class="flex items-center justify-between mt-1.5 text-[11px] text-text-muted">
-									<span>{trade.direction === 'short' ? 'Shorted' : 'Bought'} @ ${trade.entry_price.toFixed(2)} &middot; {fmtPrice(trade.position_size)} {trade.direction === 'short' ? 'sold short' : 'invested'} &middot; {trade.entry_date.slice(0, 10)}</span>
-									{#if trade.exit_price}
+									<span title={money.approx ? moneyNote(money) : undefined}>{trade.direction === 'short' ? 'Shorted' : 'Bought'} @ ${trade.entry_price.toFixed(2)} &middot; {money.approx ? '≈' : ''}{fmtPrice(money.invested)} {trade.direction === 'short' ? 'sold short' : 'invested'} &middot; {trade.entry_date.slice(0, 10)}</span>
+									{#if money.exitPrice}
 										{@const spy = vsSpy.get(trade.id)}
 										<span>
-											{trade.direction === 'short' ? 'Bought back' : 'Sold'} @ ${trade.exit_price.toFixed(2)} &middot; {trade.exit_date?.slice(0, 10)}
+											<span title={money.parts ? moneyNote(money) : undefined}>{exitLabel(trade.direction, money)}</span> &middot; {trade.exit_date?.slice(0, 10)}
 											{#if spy}
 												&middot; <span class="font-mono {spy.excess_pct >= 0 ? 'text-emerald-400/80' : 'text-rose-400/80'}" title="S&P 500 over the same days: {spy.spy_pct >= 0 ? '+' : ''}{spy.spy_pct.toFixed(1)}%">{spy.excess_pct >= 0 ? '+' : ''}{spy.excess_pct.toFixed(1)} pts vs S&amp;P</span>
 											{/if}

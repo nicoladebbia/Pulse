@@ -1,9 +1,10 @@
 <script lang="ts">
 	import { page } from '$app/stores';
 	import { isTauri } from '$lib/tauri/mock';
-	import { getTradeDetail, getTradeRationale } from '$lib/tauri/commands';
-	import type { TradeDetail, TradeSignalSnapshot, TradeRationale } from '$lib/tauri/types';
+	import { getTradeDetail, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
+	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, WholeTrade } from '$lib/tauri/types';
 	import { parseTradeReason } from '$lib/trade-reason';
+	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 
 	let tradeId = $derived(Number($page.params.id));
 	let detail = $state<TradeDetail | null>(null);
@@ -13,6 +14,7 @@
 	let rationale = $state<TradeRationale | null>(null);
 	let rationaleLoading = $state(false);
 	let rationaleError = $state<string | null>(null);
+	let whole = $state<WholeTrade | undefined>(undefined);
 
 	$effect(() => {
 		const id = tradeId;
@@ -27,6 +29,7 @@
 		detail = null;
 		rationale = null;
 		rationaleError = null;
+		whole = undefined;
 		if (!isTauri()) { isLoading = false; return; }
 		if (!Number.isFinite(id)) {
 			error = 'Invalid trade id';
@@ -39,6 +42,12 @@
 			error = String(e?.message ?? e);
 		} finally {
 			isLoading = false;
+		}
+		if (detail && detail.trade.status !== 'open') {
+			// A trade sold in parts stores only its last part; fetch what went in and the average sale.
+			getWholeTrades([id])
+				.then(w => { if (loadedId === id) whole = w[id]; })
+				.catch(() => {});
 		}
 		if (detail && parseTradeReason(detail.trade.signal_profile)?.kind === 'auto') {
 			loadRationale(id, false);
@@ -118,6 +127,7 @@
 	{:else}
 		{@const t = detail.trade}
 		{@const plan = detail.exit_plan}
+		{@const money = tradeMoney(t, whole)}
 		<!-- Header -->
 		<div class="mt-4 flex items-start justify-between">
 			<div>
@@ -169,7 +179,7 @@
 				<span class="text-text-muted">Fill price</span>
 				<span class="text-text font-mono">{fmt$(t.entry_price)}</span>
 				<span class="text-text-muted">Position (dollar notional)</span>
-				<span class="text-text font-mono">{fmt$(t.position_size, 0)}</span>
+				<span class="text-text font-mono" title={money.approx ? moneyNote(money) : undefined}>{money.approx ? '≈' : ''}{fmt$(money.invested, 0)}</span>
 				{#if detail.alpaca_order_id}
 					<span class="text-text-muted">Alpaca order</span>
 					<span class="text-text font-mono truncate" title={detail.alpaca_order_id}>{detail.alpaca_order_id}</span>
@@ -199,6 +209,8 @@
 		<!-- Why this trade -->
 		{#if reason?.kind === 'auto'}
 			{@const sz = detail.sizing}
+			{@const sizedAt = money.invested}
+			{@const sizingBase = sz.implied_sizing_base !== null && sz.tier_pct > 0 ? sizedAt / sz.tier_pct : null}
 			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
 				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this trade</h2>
 
@@ -284,17 +296,18 @@
 			</div>
 
 			<!-- Why this amount -->
+			<!-- Sized by the whole trade: a trade sold in parts keeps only what was left. -->
 			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
 				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this amount</h2>
 				<p class="text-xs text-text-secondary leading-relaxed">
 					Compound score <span class="font-mono">{sz.score.toFixed(2)}</span> lands in the
 					<span class="font-mono">{(sz.tier_pct * 100).toFixed(0)}%</span> tier
 					(&gt;0.60 &rarr; 10%, &gt;0.40 &rarr; 5%, otherwise 2% of the portfolio).
-					{#if sz.implied_sizing_base !== null}
-						{(sz.tier_pct * 100).toFixed(0)}% of the {fmt$(sz.implied_sizing_base, 0)}
-						the account reported at entry = <span class="font-mono text-text">{fmt$(sz.notional, 0)}</span>.
+					{#if sizingBase !== null}
+						{(sz.tier_pct * 100).toFixed(0)}% of the {money.approx ? '≈' : ''}{fmt$(sizingBase, 0)}
+						the account reported at entry = <span class="font-mono text-text">{money.approx ? '≈' : ''}{fmt$(sizedAt, 0)}</span>.
 					{:else}
-						Result: <span class="font-mono text-text">{fmt$(sz.notional, 0)}</span>{sz.clamped ? ' (clamped by the floor/cap bounds)' : ''}.
+						Result: <span class="font-mono text-text">{money.approx ? '≈' : ''}{fmt$(sizedAt, 0)}</span>{sz.clamped ? ' (clamped by the floor/cap bounds)' : ''}.
 					{/if}
 					Bounds: floor {fmt$(sz.entry_floor, 0)}, cap {fmt$(sz.entry_cap, 0)} per entry.
 					{#if sz.scale_in_count > 0}
@@ -444,8 +457,11 @@
 				<div class="grid grid-cols-2 gap-x-6 gap-y-2 text-xs mb-3">
 					<span class="text-text-muted">Closed</span>
 					<span class="text-text font-mono">{fmtDateTime(t.exit_date)}</span>
-					<span class="text-text-muted">Exit price</span>
-					<span class="text-text font-mono">{fmt$(t.exit_price)}</span>
+					<span class="text-text-muted">{money.parts ? 'Average exit price' : 'Exit price'}</span>
+					<span class="text-text font-mono">
+						{fmt$(money.exitPrice)}
+						{#if money.parts}<span class="text-text-muted font-sans"> over {money.parts} sales, the last at {fmt$(money.lastExitPrice)}</span>{/if}
+					</span>
 					{#if t.pnl !== null && t.pnl !== undefined}
 						<span class="text-text-muted">Realized P&amp;L</span>
 						<span class="font-mono {t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">{t.pnl >= 0 ? '+' : ''}{fmt$(t.pnl)}</span>

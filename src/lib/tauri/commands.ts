@@ -1,6 +1,6 @@
 import { invoke, Channel, type InvokeArgs } from '@tauri-apps/api/core';
 import { trackChatMessage } from '$lib/engagement';
-import type { BriefingWithStories, Story, StoryDetail, StoryHeadline, StoryTrendBadge, ChatThread, ChatMessage, ChatStreamEvent, ProjectIdea, IdeaStreamEvent, Prediction, PredictionStats, CalibrationStats, IntelligenceCounts, UsageStats, TavilyQuota, TrendThread, TrendDossier, ChatContext, CrossSignal, FinancialApiQuota, EntityPrice, Portfolio, PaperTrade, FinancialEvent, SignalEvidence, SourceHealth, FetchStatus, PortfolioAnalytics, ExitReview, Benchmark, GoLiveGate, TradeDecision, SignalScorecard, LearningReport, TradeJournal, TradeDetail, TradeRationale, TradeExplanation, BacktestConfig, BacktestResult, StreamStatus, PendingCalibrationRow, CalibrationGateStatus, ResearchPaperRow, ResearchStats, ResearchPaperDetail, ProposalBacktest, BacktestRun, BacktestRange, CalendarData, RiskReport, PredictionMarkets } from './types';
+import type { BriefingWithStories, Story, StoryDetail, StoryHeadline, StoryTrendBadge, ChatThread, ChatMessage, ChatStreamEvent, ProjectIdea, IdeaStreamEvent, Prediction, PredictionStats, CalibrationStats, IntelligenceCounts, UsageStats, TavilyQuota, TrendThread, TrendDossier, ChatContext, CrossSignal, FinancialApiQuota, EntityPrice, Portfolio, PaperTrade, FinancialEvent, SignalEvidence, SourceHealth, FetchStatus, PortfolioAnalytics, ExitReview, Benchmark, GoLiveGate, TradeDecision, SignalScorecard, LearningReport, TradeJournal, TradeDetail, TradeRationale, TradeExplanation, WholeTrade, BacktestConfig, BacktestResult, StreamStatus, PendingCalibrationRow, CalibrationGateStatus, ResearchPaperRow, ResearchStats, ResearchPaperDetail, ProposalBacktest, BacktestRun, BacktestRange, CalendarData, RiskReport, PredictionMarkets } from './types';
 
 export function safeInvoke<T>(cmd: string, args?: InvokeArgs): Promise<T | null>;
 export function safeInvoke<T>(cmd: string, args: InvokeArgs | undefined, fallback: T): Promise<T>;
@@ -249,6 +249,12 @@ export async function getTradeRationale(tradeId: number, regenerate = false): Pr
 /** Plain-language reasons per trade id (open and recently closed). `livePct` is each held ticker's return now, in %. */
 export async function getTradeExplanations(livePct: Record<string, number>): Promise<Record<number, TradeExplanation>> {
 	return invoke('get_trade_explanations', { livePct });
+}
+
+/** Money first put in and the average sale price of closed trades, keyed by id. */
+export async function getWholeTrades(tradeIds: number[]): Promise<Record<number, WholeTrade>> {
+	if (tradeIds.length === 0) return {};
+	return invoke('get_whole_trades', { tradeIds });
 }
 
 // === Weight Calibration Review ===

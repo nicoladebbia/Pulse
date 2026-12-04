@@ -12,6 +12,7 @@ pub mod explain;
 pub mod ledger;
 pub mod live;
 pub mod risk;
+pub mod whole_trade;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use pulse_calendar::view::{CalendarData, SIGNAL_SCORE, build_calendar};

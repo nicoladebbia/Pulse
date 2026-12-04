@@ -1,10 +1,12 @@
 <script lang="ts">
 	import { isTauri } from '$lib/tauri/mock';
-	import { getPaperTrades, getAutoTradeStatus, autoBacktestIfDue, type AutoBacktestStatus, type AutoTradeStatus } from '$lib/tauri/commands';
-	import type { PaperTrade } from '$lib/tauri/types';
+	import { getPaperTrades, getAutoTradeStatus, autoBacktestIfDue, getWholeTrades, type AutoBacktestStatus, type AutoTradeStatus } from '$lib/tauri/commands';
+	import type { PaperTrade, WholeTrade } from '$lib/tauri/types';
+	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 
 	let openTrades = $state<PaperTrade[]>([]);
 	let closedTrades = $state<PaperTrade[]>([]);
+	let wholeTrades = $state<Record<number, WholeTrade>>({});
 	let autoTradeStatus = $state<AutoTradeStatus | null>(null);
 	let backtestStatus = $state<AutoBacktestStatus | null>(null);
 	let loading = $state(true);
@@ -39,6 +41,10 @@
 			);
 			autoTradeStatus = ats;
 			backtestStatus = bs;
+			// A trade sold in parts stores only its last part; fetch what went in and the average sale.
+			getWholeTrades(closedTrades.map(t => t.id))
+				.then(w => { wholeTrades = w; })
+				.catch(() => {});
 		} catch (e: any) {
 			error = String(e?.message ?? e);
 		} finally {
@@ -218,6 +224,7 @@
 						{@const p = parseProfile(t.signal_profile)}
 						{@const top = topSignals(p)}
 						{@const slabel = statusLabel(t.status)}
+						{@const m = tradeMoney(t, wholeTrades[t.id])}
 						<article class="bg-bg-card border border-border rounded-xl p-4 opacity-90">
 							<div class="flex items-start justify-between gap-3 mb-2">
 								<div>
@@ -226,8 +233,8 @@
 										<span class="text-[10px] px-1.5 py-0.5 rounded {slabel.cls}">{slabel.text}</span>
 										<span class="text-[10px] text-text-muted">{t.entry_date.split('T')[0]} → {(t.exit_date ?? '').split('T')[0]}</span>
 									</div>
-									<div class="text-xs text-text-muted mt-0.5">
-										${t.entry_price.toFixed(2)} → ${(t.exit_price ?? 0).toFixed(2)} · size ${t.position_size.toFixed(0)}
+									<div class="text-xs text-text-muted mt-0.5" title={moneyNote(m)}>
+										${t.entry_price.toFixed(2)} → ${(m.exitPrice ?? 0).toFixed(2)}{m.parts ? ` avg of ${m.parts} sales` : ''} · size {m.approx ? '≈' : ''}${m.invested.toFixed(0)}
 									</div>
 								</div>
 								<div class="text-right shrink-0">

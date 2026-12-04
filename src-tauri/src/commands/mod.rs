@@ -15,3 +15,4 @@ pub mod research;
 pub mod calendar;
 pub mod prediction_markets;
 pub mod risk;
+pub mod trade_view;
