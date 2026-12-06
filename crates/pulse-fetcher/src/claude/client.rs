@@ -1621,6 +1621,15 @@ mod tests {
     }
 
     #[test]
+    fn the_storm_story_the_tester_flagged_is_cleaned() {
+        // The last lines of story 100182 (briefing 686), as stored.
+        let summary = "Residents and businesses in Miami Beach should remain vigilant as the system approaches.\n\nKey facts";
+        let why = "mitigate operational disruptions and maintain service continuity during adverse weather.\n\nWhat to watch";
+        assert!(strip_trailing_label(summary).ends_with("as the system approaches."));
+        assert!(strip_trailing_label(why).ends_with("during adverse weather."));
+    }
+
+    #[test]
     fn a_label_inside_the_text_or_a_real_last_line_stays() {
         let mid = "Para one.\n\nWhat to watch\n\nThe Fed meets in March.";
         assert_eq!(strip_trailing_label(mid), mid);
