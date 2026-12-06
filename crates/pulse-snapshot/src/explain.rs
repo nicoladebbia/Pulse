@@ -225,6 +225,69 @@ fn join_and(items: &[String]) -> String {
     }
 }
 
+/// Names of the directors behind a buy. The fetcher stores them as one
+/// comma-joined string from SQLite's `GROUP_CONCAT` ("Crider Kimberly Anne,Caylor Mark A");
+/// a list is read too. A piece that is only a suffix ("Jr.", "III") stays with the
+/// name before it, repeats show once, and more than three are summed up as "N others".
+fn director_names(v: Option<&Value>) -> Vec<String> {
+    let pieces: Vec<String> = match v {
+        Some(Value::String(s)) => s.split(',').map(String::from).collect(),
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(String::from).collect(),
+        _ => Vec::new(),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for piece in pieces {
+        let piece = calm_caps(&piece.split_whitespace().collect::<Vec<_>>().join(" "));
+        if piece.is_empty() {
+            continue;
+        }
+        let bare = piece.trim_end_matches('.').to_ascii_lowercase();
+        if matches!(bare.as_str(), "jr" | "sr" | "ii" | "iii" | "iv") {
+            if let Some(last) = names.last_mut() {
+                last.push_str(&format!(", {piece}"));
+            }
+            continue;
+        }
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&piece)) {
+            names.push(piece);
+        }
+    }
+    if names.len() > 3 {
+        let others = names.len() - 2;
+        names.truncate(2);
+        names.push(format!("{} others", count_word(others)));
+    }
+    names
+}
+
+/// SEC filings often give names in capitals ("HENSON MARY BETH"); write them as
+/// "Henson Mary Beth". Roman numerals keep their capitals; mixed-case names stay as they are.
+fn calm_caps(name: &str) -> String {
+    if name.chars().any(char::is_lowercase) {
+        return name.to_string();
+    }
+    name.split(' ')
+        .map(|w| {
+            if matches!(w.trim_end_matches(['.', ',']), "II" | "III" | "IV") {
+                return w.to_string();
+            }
+            let mut c = w.chars();
+            c.next().map(|f| f.to_string() + &c.as_str().to_lowercase()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn count_word(n: usize) -> String {
+    match n {
+        2 => "two".into(),
+        3 => "three".into(),
+        4 => "four".into(),
+        5 => "five".into(),
+        _ => n.to_string(),
+    }
+}
+
 /// "Corteva, Inc.  (CTVA)" -> "Corteva, Inc.": drop the ticker suffix and extra spaces.
 fn clean_name(name: Option<&str>) -> Option<String> {
     let name = name?;
@@ -272,10 +335,22 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
     let mut text = match f.entry_trigger.as_str() {
         "insider_director_buy" => {
             let dollars = num(event, "dollars").map(money);
-            let names = event.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect::<Vec<_>>()).unwrap_or_default();
-            let who_bought = if names.is_empty() { "An outside director".to_string() } else { format!("{}, a director", join_and(&names)) };
+            let names = director_names(event.get("names"));
+            let directors = num(event, "directors").unwrap_or(0.0).max(names.len() as f64) as usize;
+            let who_bought = match names.len() {
+                0 if directors >= 2 => {
+                    let n = count_word(directors);
+                    let mut c = n.chars();
+                    let n = c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or(n.clone());
+                    format!("{n} outside directors")
+                }
+                0 => "An outside director".to_string(),
+                1 => format!("{}, a director", names[0]),
+                _ => format!("{}, directors", join_and(&names)),
+            };
             format!(
-                "{who_bought} of {who} recently bought {} of its shares on the open market. Directors who are not executives or big owners rarely buy with their own money unless they expect the stock to rise, so Pulse follows them and holds on for a long time.",
+                "{who_bought} of {who}{} recently bought {} of its shares on the open market. Directors who are not executives or big owners rarely buy with their own money unless they expect the stock to rise, so Pulse follows them and holds on for a long time.",
+                if names.is_empty() { "" } else { "," },
                 dollars.map(|d| format!("about {d}")).unwrap_or_else(|| "a meaningful amount".into())
             )
         }
@@ -682,6 +757,40 @@ mod tests {
             "{plan}"
         );
         assert!(!plan.contains("closes half") && !plan.contains("signals behind the buy fade"));
+    }
+
+    #[test]
+    fn director_names_stored_as_comma_joined_text_are_named() {
+        // What the fetcher really stores: one GROUP_CONCAT string, no space after the comma.
+        let ctx = r#"{"event":{"directors":2,"dollars":60000.0,"names":"Crider Kimberly Anne,Caylor Mark A"}}"#;
+        let e = explain(&facts("insider_director_buy", "{}", ctx));
+        assert!(
+            e.why.starts_with("Crider Kimberly Anne and Caylor Mark A, directors of Acme Corp"),
+            "{}",
+            e.why
+        );
+        let one = r#"{"event":{"directors":1,"dollars":25159.0,"names":"Grimmer Kurt"}}"#;
+        let e = explain(&facts("insider_director_buy", "{}", one));
+        assert!(e.why.starts_with("Grimmer Kurt, a director of Acme Corp, recently bought"), "{}", e.why);
+    }
+
+    #[test]
+    fn director_names_keep_suffixes_drop_repeats_and_sum_up_long_lists() {
+        let v = serde_json::json!("Doe John, Jr.,Roe Jane,  roe jane ,");
+        assert_eq!(director_names(Some(&v)), vec!["Doe John, Jr.", "Roe Jane"]);
+        let v = serde_json::json!("A A,B B,C C,D D,E E");
+        assert_eq!(director_names(Some(&v)), vec!["A A", "B B", "three others"]);
+        assert!(director_names(Some(&Value::Null)).is_empty());
+        assert!(director_names(None).is_empty());
+        let v = serde_json::json!("INGRAM ORRIN H II,McDonald Ann");
+        assert_eq!(director_names(Some(&v)), vec!["Ingram Orrin H II", "McDonald Ann"]);
+    }
+
+    #[test]
+    fn director_count_without_names_still_reads_right() {
+        let ctx = r#"{"event":{"directors":2,"dollars":60000.0,"names":null}}"#;
+        let e = explain(&facts("insider_director_buy", "{}", ctx));
+        assert!(e.why.starts_with("Two outside directors of Acme Corp recently bought"), "{}", e.why);
     }
 
     #[test]
