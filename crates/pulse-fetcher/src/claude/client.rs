@@ -391,6 +391,51 @@ struct SummaryResponse {
     event_type: Option<String>,
 }
 
+impl SummaryResponse {
+    /// The story as stored, with each prose field cleaned by `strip_trailing_label`.
+    fn into_story(self, article: &RawArticle) -> SummarizedStory {
+        SummarizedStory {
+            article: article.clone(),
+            headline: self.headline,
+            summary: strip_trailing_label(&self.summary),
+            key_facts: self.key_facts,
+            why_it_matters: strip_trailing_label(&self.why_it_matters),
+            what_to_watch: strip_trailing_label(&self.what_to_watch),
+            importance_score: self.importance_score,
+            sentiment: self.sentiment,
+            novelty: self.novelty,
+            event_type: self.event_type,
+        }
+    }
+}
+
+/// Section names of the summary JSON (and their usual headings) that the model
+/// sometimes writes as the last line of the field before, e.g. a summary ending
+/// "…remain vigilant.\n\nKey facts" (about one story a briefing, 2026-12).
+const SECTION_LABELS: &[&str] = &[
+    "headline", "summary", "key facts", "key_facts", "why it matters", "why_it_matters",
+    "what to watch", "what_to_watch", "what to watch next",
+];
+
+/// Drops trailing lines that are only a section label (any case, with or without
+/// markdown `#`/`*` or a closing colon) and the blank space around them. Only a
+/// label on its own last line is removed; the same words inside a sentence stay.
+fn strip_trailing_label(text: &str) -> String {
+    let mut rest = text.trim_end();
+    while let Some(nl) = rest.rfind('\n') {
+        let line = rest[nl + 1..]
+            .trim()
+            .trim_matches(|c: char| c == '#' || c == '*' || c == '_' || c.is_whitespace())
+            .trim_end_matches(':')
+            .trim();
+        if !SECTION_LABELS.iter().any(|l| line.eq_ignore_ascii_case(l)) {
+            break;
+        }
+        rest = rest[..nl].trim_end();
+    }
+    if rest.len() == text.len() { text.to_string() } else { rest.to_string() }
+}
+
 
 #[derive(Deserialize, Default)]
 struct AnalysisResponse {
@@ -987,18 +1032,7 @@ impl GroqClient {
             let json_str = extract_json(&text);
             match serde_json::from_str::<SummaryResponse>(&json_str) {
                 Ok(parsed) => {
-                    return Ok(SummarizedStory {
-                        article: article.clone(),
-                        headline: parsed.headline,
-                        summary: parsed.summary,
-                        key_facts: parsed.key_facts,
-                        why_it_matters: parsed.why_it_matters,
-                        what_to_watch: parsed.what_to_watch,
-                        importance_score: parsed.importance_score,
-                        sentiment: parsed.sentiment,
-                        novelty: parsed.novelty,
-                        event_type: parsed.event_type,
-                    });
+                    return Ok(parsed.into_story(article));
                 }
                 Err(e) => {
                     // Try lenient parse: fill missing fields with defaults
@@ -1010,18 +1044,7 @@ impl GroqClient {
                             obj.entry("event_type").or_insert(serde_json::json!("development"));
                             obj.entry("what_to_watch").or_insert(serde_json::json!(""));
                             if let Ok(parsed) = serde_json::from_value::<SummaryResponse>(val) {
-                                return Ok(SummarizedStory {
-                                    article: article.clone(),
-                                    headline: parsed.headline,
-                                    summary: parsed.summary,
-                                    key_facts: parsed.key_facts,
-                                    why_it_matters: parsed.why_it_matters,
-                                    what_to_watch: parsed.what_to_watch,
-                                    importance_score: parsed.importance_score,
-                                    sentiment: parsed.sentiment,
-                                    novelty: parsed.novelty,
-                                    event_type: parsed.event_type,
-                                });
+                                return Ok(parsed.into_story(article));
                             }
                         }
                     last_err = Some(e.into());
@@ -1584,6 +1607,55 @@ fn extract_json(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_trailing_section_label_is_stripped() {
+        assert_eq!(
+            strip_trailing_label("Residents should remain vigilant.\n\nKey facts"),
+            "Residents should remain vigilant."
+        );
+        assert_eq!(strip_trailing_label("Service continuity.\n\nWhat to watch\n"), "Service continuity.");
+        assert_eq!(strip_trailing_label("A.\n\n**What to Watch:**"), "A.");
+        assert_eq!(strip_trailing_label("A.\n## Why it matters"), "A.");
+        assert_eq!(strip_trailing_label("A.\n\nKey facts\n\nWhy it matters"), "A.");
+        assert_eq!(strip_trailing_label("Ends with blanks.\n\n"), "Ends with blanks.");
+    }
+
+    #[test]
+    fn the_storm_story_the_tester_flagged_is_cleaned() {
+        // The last lines of story 100182 (briefing 686), as stored.
+        let summary = "Residents and businesses in Miami Beach should remain vigilant as the system approaches.\n\nKey facts";
+        let why = "mitigate operational disruptions and maintain service continuity during adverse weather.\n\nWhat to watch";
+        assert!(strip_trailing_label(summary).ends_with("as the system approaches."));
+        assert!(strip_trailing_label(why).ends_with("during adverse weather."));
+    }
+
+    #[test]
+    fn a_label_inside_the_text_or_a_real_last_line_stays() {
+        let mid = "Para one.\n\nWhat to watch\n\nThe Fed meets in March.";
+        assert_eq!(strip_trailing_label(mid), mid);
+        let sentence = "Para one.\n\nThese are the key facts";
+        assert_eq!(strip_trailing_label(sentence), sentence);
+        assert_eq!(strip_trailing_label("Watch the key facts"), "Watch the key facts");
+        assert_eq!(strip_trailing_label("Key facts"), "Key facts");
+        assert_eq!(strip_trailing_label("Città di Milano.\n\nWhat to watch"), "Città di Milano.");
+    }
+
+    #[test]
+    fn a_parsed_summary_is_stored_without_trailing_labels() {
+        let body = r#"{"headline":"Storm","summary":"Stay alert.\n\nKey facts","key_facts":["a"],
+            "why_it_matters":"Plan ahead.\n\nWhat to watch","what_to_watch":"Landfall Friday.",
+            "importance_score":6,"sentiment":-0.2,"novelty":0.5,"event_type":"other"}"#;
+        let parsed: SummaryResponse = serde_json::from_str(body).expect("parses");
+        let article: RawArticle = serde_json::from_str(
+            r#"{"title":"t","url":"u","source_name":"s","source_url":"s","published_at":null,
+                "content_snippet":"c","sector":"miami","feed_id":"f","language":"en"}"#,
+        ).expect("article");
+        let story = parsed.into_story(&article);
+        assert_eq!(story.summary, "Stay alert.");
+        assert_eq!(story.why_it_matters, "Plan ahead.");
+        assert_eq!(story.what_to_watch, "Landfall Friday.");
+    }
+
     #[test]
     fn lenient_analysis_keeps_good_items_past_a_duplicate_key_and_a_bad_item() {
         let body = r#"{"connections":[{"story_ids":[0,1],"connection":"c","insight":"i"},{"story_ids":"x"}],
