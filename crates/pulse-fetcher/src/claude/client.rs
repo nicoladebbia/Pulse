@@ -1401,6 +1401,38 @@ fn merge_retry_scores(
     recovered
 }
 
+/// The curation's four sector lists, joined in sector order, with every story kept once.
+/// The model sometimes lists the same input index in two lists (an AI-chip story in both
+/// `ai` and `tech`), and the input can hold the same article twice or two articles the
+/// summarizer gave the same headline; keeping every copy showed one story twice in a
+/// briefing (2026-12-01: ten tech stories twice). The first list that names a story keeps
+/// it, so a story in `ai` and `tech` stays where `ai` put it. Indices past the input are
+/// left out here too, so they cannot use up a story's place.
+fn unique_curated_indices(lists: [&Vec<usize>; 4], stories: &[SummarizedStory]) -> Vec<usize> {
+    let mut seen_idx = std::collections::HashSet::new();
+    let mut seen_url = std::collections::HashSet::new();
+    let mut seen_title = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+    for &idx in lists.iter().flat_map(|l| l.iter()) {
+        let Some(story) = stories.get(idx) else { continue };
+        let url = story.article.url.as_str();
+        let title = crate::dedup::title_hash(&story.headline);
+        let repeat = !seen_idx.insert(idx)
+            | (!url.is_empty() && !seen_url.insert(url))
+            | (!story.headline.trim().is_empty() && !seen_title.insert(title));
+        if repeat {
+            dropped += 1;
+            continue;
+        }
+        out.push(idx);
+    }
+    if dropped > 0 {
+        tracing::info!("Curation: {} repeated stories dropped (listed twice or same article)", dropped);
+    }
+    out
+}
+
 /// Turn a parsed analyze response + the analyze INPUT `stories` array into an
 /// `AnalysisResult`, remapping every model index onto the final curated array.
 ///
@@ -1415,11 +1447,15 @@ fn merge_retry_scores(
 ///     curated position 15 — landing inside the sector-grouped block and producing the
 ///     same-sector "cross-sector" connections seen in the DB (ai↔ai, miami↔miami).
 fn build_analysis_result(parsed: AnalysisResponse, stories: &[SummarizedStory]) -> AnalysisResult {
-    let mut curated_input_indices: Vec<usize> = Vec::new();
-    curated_input_indices.extend(&parsed.curation.ai);
-    curated_input_indices.extend(&parsed.curation.miami);
-    curated_input_indices.extend(&parsed.curation.italy);
-    curated_input_indices.extend(&parsed.curation.tech);
+    let curated_input_indices = unique_curated_indices(
+        [
+            &parsed.curation.ai,
+            &parsed.curation.miami,
+            &parsed.curation.italy,
+            &parsed.curation.tech,
+        ],
+        stories,
+    );
 
     let curated_stories: Vec<SummarizedStory> = if curated_input_indices.is_empty() {
         tracing::warn!(
@@ -1650,6 +1686,63 @@ mod tests {
             novelty: None,
             event_type: None,
         }
+    }
+
+    /// The tester's case (2026-12-01): the model put the same index in both `ai` and
+    /// `tech`, and the briefing showed the story twice. Each story is kept once, where the
+    /// first list put it, and a connection to it still resolves.
+    #[test]
+    fn a_story_listed_in_two_sectors_is_kept_once() {
+        let input = vec![
+            story("a", "ai", 9),
+            story("b", "tech", 8),
+            story("c", "italy", 7),
+        ];
+        let body = r#"{
+            "connections": [{"story_ids": [1, 2], "connection": "tech↔italy", "insight": "i"}],
+            "relevance_scores": [{"story_id": 1, "relevance": 8, "reason": "r"}],
+            "trends": [],
+            "curation": {"ai": [0, 1], "miami": [], "italy": [2], "tech": [1, 1]}
+        }"#;
+        let parsed: AnalysisResponse = serde_json::from_str(body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+
+        let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
+        assert_eq!(urls, ["a", "b", "c"], "each story once, in the first list's place");
+        assert_eq!(result.connections.len(), 1);
+        assert_eq!(
+            (result.connections[0].story_idx_a, result.connections[0].story_idx_b),
+            (1, 2)
+        );
+        assert_eq!(result.relevance_scores[0].story_idx, 1);
+    }
+
+    /// Two input rows for the same article (same link) or with the same headline are one
+    /// story: only the first is kept, whichever list names them.
+    #[test]
+    fn the_same_article_under_two_indices_is_kept_once() {
+        let mut same_headline = story("d", "tech", 5);
+        same_headline.headline = "h-a".into();
+        let input = vec![
+            story("a", "ai", 9),
+            story("a", "tech", 8), // same link as [0]
+            story("c", "italy", 7),
+            same_headline,         // same headline as [0]
+        ];
+        let body = r#"{"curation": {"ai": [0], "miami": [], "italy": [2], "tech": [1, 3, 99]}}"#;
+        let parsed: AnalysisResponse = serde_json::from_str(body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+
+        let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
+        assert_eq!(urls, ["a", "c"]);
+    }
+
+    /// The curation prompt asks for each story once and one story per event.
+    #[test]
+    fn curation_prompt_asks_for_one_story_per_event() {
+        let p = super::super::prompts::ANALYSIS_SYSTEM;
+        assert!(p.contains("ONE STORY PER EVENT"));
+        assert!(p.contains("only ONE of the four lists"));
     }
 
     /// A missing `curation` field must now parse (tolerant defaults) instead of erroring,

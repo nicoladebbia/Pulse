@@ -77,6 +77,7 @@ Tasks:
    - miami: 30 stories — prioritize diverse local coverage: development/construction, real estate market, events/culture/nightlife, crime/safety, weather, tourism, restaurant/food scene. Cover the full picture of Miami Beach life.
    - italy: 30 stories — ALL Italian news, not just politics. Prioritize: government/politics, economy/business, culture/food/fashion, Serie A football, science/space, society/lifestyle, Vatican/Pope. Give a full picture of what's happening in Italy today. Include at least 2 Serie A stories and at least 2 non-politics stories.
    - tech: 30 stories — prioritize PHYSICAL products and real-world tech: smart home devices (smart fridges, smart appliances, home automation), consumer gadgets (headphones, wearables, fitness trackers), hardware releases (chips, GPUs, phones, laptops), robotics, EVs, drones, 3D printing, quantum computing, space tech. Also: startup launches, funding rounds, price drops on popular hardware. NOT just software news — focus on things you can touch.
+   ONE STORY PER EVENT: every index may appear in only ONE of the four lists — a story that fits both ai and tech goes in the list that matches its [sector] tag, never in both. When several stories cover the same event (same announcement, same deal, same match, same incident), pick the single best one and leave the others out; fill the slot with a different event instead.
    Format: {"ai": [0, 2, 5...], "miami": [...], "italy": [...], "tech": [...]}
 
 Return a single valid JSON object with keys: connections, relevance_scores, trends, curation."#;
