@@ -1405,17 +1405,33 @@ fn merge_retry_scores(
 /// The model sometimes lists the same input index in two lists (an AI-chip story in both
 /// `ai` and `tech`), and the input can hold the same article twice or two articles the
 /// summarizer gave the same headline; keeping every copy showed one story twice in a
-/// briefing (2026-12-01: ten tech stories twice). The first list that names a story keeps
-/// it, so a story in `ai` and `tech` stays where `ai` put it. Indices past the input are
-/// left out here too, so they cannot use up a story's place.
+/// briefing (2026-12-01: ten tech stories twice). A story named by several lists keeps
+/// its place in the list of its own sector (a tech story in `ai` and `tech` sits with
+/// tech); when none of its lists is its sector, the first list keeps it. Indices past the
+/// input are left out here too, so they cannot use up a story's place.
 fn unique_curated_indices(lists: [&Vec<usize>; 4], stories: &[SummarizedStory]) -> Vec<usize> {
+    const NAMES: [&str; 4] = ["ai", "miami", "italy", "tech"];
+    // Indices that a list of their own sector names: skip them in every other list.
+    let in_own_list: std::collections::HashSet<usize> = NAMES
+        .iter()
+        .zip(lists.iter())
+        .flat_map(|(name, list)| {
+            list.iter()
+                .copied()
+                .filter(move |&i| stories.get(i).is_some_and(|s| s.article.sector == *name))
+        })
+        .collect();
     let mut seen_idx = std::collections::HashSet::new();
     let mut seen_url = std::collections::HashSet::new();
     let mut seen_title = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut dropped = 0usize;
-    for &idx in lists.iter().flat_map(|l| l.iter()) {
+    for (name, &idx) in NAMES.iter().zip(lists.iter()).flat_map(|(n, l)| l.iter().map(move |i| (n, i))) {
         let Some(story) = stories.get(idx) else { continue };
+        if story.article.sector != *name && in_own_list.contains(&idx) {
+            dropped += 1;
+            continue;
+        }
         let url = story.article.url.as_str();
         let title = crate::dedup::title_hash(&story.headline);
         let repeat = !seen_idx.insert(idx)
@@ -1689,8 +1705,8 @@ mod tests {
     }
 
     /// The tester's case (2026-12-01): the model put the same index in both `ai` and
-    /// `tech`, and the briefing showed the story twice. Each story is kept once, where the
-    /// first list put it, and a connection to it still resolves.
+    /// `tech`, and the briefing showed the story twice. Each story is kept once, in the list
+    /// of its own sector, and a connection to it still resolves.
     #[test]
     fn a_story_listed_in_two_sectors_is_kept_once() {
         let input = vec![
@@ -1708,13 +1724,13 @@ mod tests {
         let result = build_analysis_result(parsed, &input);
 
         let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
-        assert_eq!(urls, ["a", "b", "c"], "each story once, in the first list's place");
+        assert_eq!(urls, ["a", "c", "b"], "each story once, with its own sector's list");
         assert_eq!(result.connections.len(), 1);
         assert_eq!(
             (result.connections[0].story_idx_a, result.connections[0].story_idx_b),
-            (1, 2)
+            (2, 1)
         );
-        assert_eq!(result.relevance_scores[0].story_idx, 1);
+        assert_eq!(result.relevance_scores[0].story_idx, 2);
     }
 
     /// Two input rows for the same article (same link) or with the same headline are one
@@ -1735,6 +1751,17 @@ mod tests {
 
         let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
         assert_eq!(urls, ["a", "c"]);
+    }
+
+    /// A story none of whose lists is its own sector stays in the first list that names it.
+    #[test]
+    fn a_repeat_outside_its_sector_keeps_the_first_place() {
+        let input = vec![story("a", "ai", 9), story("m", "miami", 8), story("x", "italy", 7)];
+        let body = r#"{"curation": {"ai": [0], "miami": [1, 2], "italy": [], "tech": [2]}}"#;
+        let parsed: AnalysisResponse = serde_json::from_str(body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+        let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
+        assert_eq!(urls, ["a", "m", "x"]);
     }
 
     /// The curation prompt asks for each story once and one story per event.
