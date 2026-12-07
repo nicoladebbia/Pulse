@@ -181,6 +181,13 @@ fn store_quote(
 /// plain hard stop. A row that is still range-less is priced again, and
 /// `store_quote` keeps whatever range a row has if the new quote brings none.
 ///
+/// Outside the two pinned groups, though, a close-only row waits behind every
+/// ticker with no row at all. Before the open (and all weekend) every row the
+/// morning run writes is close-only, so without that order the evening run
+/// spent its slots re-pricing the same top ~1,000 tickers instead of the next
+/// ones: about 630 lower-ranked tickers a trading day (2026-12-03/04) would have
+/// had no price at all. Leftover slots still go to close-only rows.
+///
 /// `GROUP BY` dedups tickers mapped by several entity rows so they don't burn
 /// two slots. Front position also keeps both groups ahead of any Finnhub 429s
 /// that hit later in the list.
@@ -204,6 +211,7 @@ pub fn select_tickers_to_price(
                         AND ticker IS NOT NULL AND ticker <> ''
                         AND computed_at >= date(?1, '-30 days')
                   )) DESC,
+                  (et.ticker IN (SELECT ticker FROM entity_prices WHERE date = ?1)) ASC,
                   MAX(et.confidence) DESC
          LIMIT ?2",
     )?;
@@ -1147,6 +1155,46 @@ mod slot_priority_tests {
         let got = picked(&conn, 10);
         assert!(got.contains(&"APLD".to_string()), "a row with no range must not count as priced");
         assert!(got.contains(&"HALF".to_string()), "a high without a low is no range either");
+    }
+
+    #[test]
+    fn a_close_only_row_waits_behind_tickers_with_no_row_unless_pinned() {
+        // 2026-12-03/04: ~870 close-only rows from the morning, ~630 other
+        // tickers priced in the evening. Re-pricing the morning's set first
+        // would leave the evening's set with no price at all.
+        let conn = db(0, &[]);
+        for (i, t) in ["MORNING1", "MORNING2", "HELD", "SIGNALLED"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO entity_tickers (entity_id, ticker, confidence) VALUES (?1, ?2, 0.9)",
+                rusqlite::params![i as i64 + 1, t],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entity_prices (ticker, date, close) VALUES (?1, '2026-08-17', 10.0)",
+                [t],
+            )
+            .unwrap();
+        }
+        for (i, t) in ["EVENING1", "EVENING2"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO entity_tickers (entity_id, ticker, confidence) VALUES (?1, ?2, ?3)",
+                rusqlite::params![i as i64 + 100, t, 0.2 - i as f64 * 0.1],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO paper_trades (ticker, status) VALUES ('HELD', 'open')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO cross_signals (ticker, convergence_detected, computed_at)
+             VALUES ('SIGNALLED', 1, '2026-08-10')",
+            [],
+        )
+        .unwrap();
+
+        // Pinned close-only rows first, then the never-priced tickers despite
+        // their lower confidence, then the rest of the morning's set.
+        assert_eq!(picked(&conn, 4), vec!["HELD", "SIGNALLED", "EVENING1", "EVENING2"]);
+        assert_eq!(picked(&conn, 10).len(), 6, "leftover slots still re-price close-only rows");
     }
 }
 
