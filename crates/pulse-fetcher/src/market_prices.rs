@@ -377,20 +377,22 @@ pub async fn fetch_prices(db_path: &std::path::Path) -> anyhow::Result<usize> {
     Ok(stored)
 }
 
-/// Calendar days a held ticker looks back over for weekdays stored without a range.
+/// Calendar days a held ticker looks back over for trading days stored without a range.
 const RANGE_REPAIR_DAYS: i64 = 14;
 
 /// Tickers that get the 35-day candle backfill this run, at most 30.
 ///
 /// Two reasons put a ticker here:
 /// 1. today's row has no 7d/30d change yet (a fresh ticker with no history);
-/// 2. it is held and one of its weekday rows in the last `RANGE_REPAIR_DAYS`
-///    has a close but no high/low. Those rows came from the morning briefing
-///    before `select_tickers_to_price` re-priced range-less rows; the candles
-///    fill the missing range through `upsert_candle` so the position's ATR,
-///    and with it its trailing stop, comes back. Weekend rows are left out:
-///    there is no bar to fill them with, and they would pull the ticker back
-///    in on every run.
+/// 2. it is held and one of its rows in the last `RANGE_REPAIR_DAYS` has a
+///    close but no high/low on a day the market traded. Those rows came from
+///    the morning briefing before `select_tickers_to_price` re-priced range-less
+///    rows; the candles fill the missing range through `upsert_candle` so the
+///    position's ATR, and with it its trailing stop, comes back. A day counts as
+///    traded when any ticker has a range for it: weekends and holidays
+///    (Thanksgiving, 2026-11-26) have none, there is no bar to fill them with,
+///    and they would otherwise pull every held ticker back in on every run and
+///    crowd fresh tickers out of the 30 places.
 ///
 /// Held and recently-signalled tickers first, for the same reason they are
 /// pinned in `select_tickers_to_price`: on a day with many fresh tickers the
@@ -410,7 +412,10 @@ fn select_tickers_to_backfill(conn: &Connection, today: &str) -> rusqlite::Resul
              UNION
              SELECT ep.ticker FROM entity_prices ep
              WHERE ep.date >= date(?1, ?2) AND ep.date < ?1
-               AND strftime('%w', ep.date) NOT IN ('0', '6')
+               AND ep.date IN (
+                   SELECT date FROM entity_prices
+                   WHERE date >= date(?1, ?2) AND date < ?1 AND high IS NOT NULL
+               )
                AND (ep.high IS NULL OR ep.low IS NULL)
                AND ep.ticker IN (SELECT ticker FROM paper_trades WHERE status = 'open')
          ) t
@@ -1272,10 +1277,20 @@ mod backfill_selection_tests {
         select_tickers_to_backfill(conn, TODAY).unwrap()
     }
 
+    /// Another ticker traded on `date`, so the market was open that day.
+    fn session(conn: &Connection, date: &str) {
+        conn.execute(
+            "INSERT INTO entity_prices VALUES ('OTHER', ?1, 5.0, 5.5, 4.5, 1.0, 2.0)",
+            [date],
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn a_held_ticker_with_a_weekday_hole_is_backfilled() {
+    fn a_held_ticker_with_a_trading_day_hole_is_backfilled() {
         let conn = db();
         hold(&conn, "APLD");
+        session(&conn, "2026-12-03");
         with_hole(&conn, "APLD", "2026-12-03");
         assert_eq!(picked(&conn), vec!["APLD".to_string()]);
     }
@@ -1283,22 +1298,27 @@ mod backfill_selection_tests {
     #[test]
     fn a_hole_in_a_ticker_nobody_holds_is_left_alone() {
         let conn = db();
+        session(&conn, "2026-12-03");
         with_hole(&conn, "NOISE", "2026-12-03");
         assert!(picked(&conn).is_empty());
     }
 
     #[test]
-    fn weekend_rows_never_pull_a_ticker_back_in() {
+    fn days_the_market_was_shut_never_pull_a_ticker_back_in() {
+        // Weekends and holidays: the briefing still stores a close, but no
+        // ticker gets a range, and there is no bar to fill the hole with.
         let conn = db();
         hold(&conn, "APLD");
-        with_hole(&conn, "APLD", "2026-12-06");
-        assert!(picked(&conn).is_empty(), "there is no bar for a Sunday to fill it with");
+        with_hole(&conn, "APLD", "2026-12-06"); // Sunday
+        with_hole(&conn, "APLD", "2026-11-26"); // Thanksgiving
+        assert!(picked(&conn).is_empty());
     }
 
     #[test]
     fn an_old_hole_is_outside_the_window() {
         let conn = db();
         hold(&conn, "APLD");
+        session(&conn, "2026-11-20");
         with_hole(&conn, "APLD", "2026-11-20");
         assert!(picked(&conn).is_empty());
     }
