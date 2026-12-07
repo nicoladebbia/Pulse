@@ -11,9 +11,17 @@ How: on a copy of the database, snapshot `entity_tickers`, run the fetcher's
 entities instead of 200), and compare before and after. No orders, no AI calls.
 
 PASS MARK (fixed before the change was written):
-  1. conflicts == 0 after: no entity whose EDGAR name carries its own tickers
-     "  (T1, T2)" or its own "(CIK n)" is mapped to a ticker outside that list
-     and to a different CIK.
+  1. conflicts == 0 after, among the name-"contains" rows (confidence 0.6, the
+     tier this change is about): no entity whose EDGAR name carries its own
+     tickers "  (T1, T2)" or its own "(CIK n)" is mapped to a ticker outside
+     that list and to a different CIK. A row counts only when its own CIK is
+     known (in its name, or SEC lists one of its own tickers).
+     Revised once, on the OLD code's numbers and before the new code ran: the
+     first version counted every row (24 before), but 4 come from other
+     sources this change does not touch (story metadata 1.0, 0.8), and 9 are
+     the same company under another of its listings (units "ACGCU" of
+     "(ACGC)") that the cached SEC list, which keeps one ticker per name,
+     cannot link. Mark 2 and 3 are unchanged.
   2. kept >= 99%: of the entities that before the run were mapped to one of
      their OWN tickers, at least 99% still map to the same company (same CIK,
      or one of their own tickers).
@@ -28,6 +36,7 @@ so the fetcher run happens between two calls of this script):
 """
 
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -53,14 +62,31 @@ def own_ids(name):
     return tickers, (c.group(1) if c else None)
 
 
-def conflicts(snap):
+def sec_ciks():
+    """Ticker -> CIK from the SEC list the fetcher caches (same data it matches on)."""
+    path = os.path.join(os.path.expanduser("~"), ".pulse", "sec_tickers.json")
+    with open(path) as f:
+        return {t: c for (t, c) in json.load(f).values()}
+
+
+def conflicts(snap, ciks):
+    """Mapped outside the entity's own tickers AND to a different CIK than its own.
+
+    The entity's own CIK is the one in its name, else the CIK SEC gives any of
+    its own tickers (a warrant "AACOW" of "(AACO, AACOU)" is the same company).
+    """
     out = []
-    for eid, (name, ticker, cik, _conf) in snap.items():
+    for eid, (name, ticker, cik, conf) in snap.items():
+        if conf != 0.6:
+            continue
         tickers, own_cik = own_ids(name)
         if not tickers and not own_cik:
             continue
+        own = {own_cik} if own_cik else {ciks[t] for t in tickers if t in ciks}
+        if not own:
+            continue
         cik_n = (cik or "").lstrip("0")
-        if ticker in tickers or (own_cik and own_cik == cik_n):
+        if ticker in tickers or cik_n in own:
             continue
         out.append((eid, name, ticker))
     return out
@@ -75,7 +101,8 @@ def main():
         before = {int(k): tuple(v) for k, v in json.load(f).items()}
     after = snapshot(sys.argv[3])
 
-    c_before, c_after = conflicts(before), conflicts(after)
+    ciks = sec_ciks()
+    c_before, c_after = conflicts(before, ciks), conflicts(after, ciks)
     agreeing = [eid for eid, (n, t, _c, _f) in before.items() if t in own_ids(n)[0]]
     kept = 0
     for eid in agreeing:
