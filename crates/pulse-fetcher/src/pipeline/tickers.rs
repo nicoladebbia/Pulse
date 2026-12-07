@@ -335,7 +335,9 @@ pub(crate) struct OwnIds {
 
 pub(crate) fn own_ids(name: &str) -> OwnIds {
     let mut ids = OwnIds::default();
-    if let Some(start) = name.to_lowercase().find("(cik") {
+    // ASCII lowercasing keeps byte offsets, so `start` is valid in `name` (full Unicode
+    // lowercasing changes lengths: "K" (Kelvin) shrinks, "İ" grows).
+    if let Some(start) = name.to_ascii_lowercase().find("(cik") {
         let digits: String = name[start..]
             .chars()
             .skip(4)
@@ -571,7 +573,15 @@ pub(crate) fn recheck_contains_matches(
             .query_row("SELECT canonical_id FROM entities WHERE id = ?1", [entity_id], |r| r.get(0))
             .ok()
             .flatten();
-        let Some(cid) = canonical else { continue };
+        let Some(cid) = canonical else {
+            // No group: its signal rows carry its own ticker (now another, or none).
+            conn.execute(
+                "UPDATE cross_signals SET ticker = (SELECT ticker FROM entity_tickers WHERE entity_id = ?1)
+                 WHERE entity_id = ?1",
+                [entity_id],
+            )?;
+            continue;
+        };
         conn.execute(
             "UPDATE entity_canonical SET ticker = (
                 SELECT et.ticker FROM entity_tickers et
@@ -979,6 +989,9 @@ mod ticker_match_tests {
         let ids = own_ids("APEX CRITICAL METALS CORP.  (APXCF)  (CIK 0002093856)");
         assert_eq!(ids.tickers, vec!["APXCF"]);
         assert_eq!(ids.cik.as_deref(), Some("2093856"));
+        // Characters whose lowercase has another byte length neither panic nor shift the CIK.
+        assert_eq!(own_ids("\u{212A}\u{212A}€€  (CIK 0001234567)").cik.as_deref(), Some("1234567"));
+        assert_eq!(own_ids("İİİİİ Bank  (CIK 1234567)").cik.as_deref(), Some("1234567"));
         // A one-space acronym in a news name is not a listing.
         assert!(own_ids("Amazon Web Services (AWS)").tickers.is_empty());
         assert!(own_ids("FB Bancorp, Inc. /MD/  (FBLA)").tickers == vec!["FBLA"]);
@@ -1035,12 +1048,12 @@ mod ticker_match_tests {
              INSERT INTO entities VALUES
                 (1, '1864 Bancorp, Inc.', 10), (2, '1864 Bancorp, Inc.  (CIK 0002126696)', 10),
                 (3, 'HOME BANCORP, INC.  (HBCP)', 11), (4, 'Nvidia', 12),
-                (5, 'The Bancorp Bank', NULL);
+                (5, 'The Bancorp Bank', NULL), (7, 'Hoyne Bancorp, Inc.', NULL);
              INSERT INTO entity_tickers (entity_id, ticker, cik, confidence) VALUES
                 (1, 'TBBK', '1295401', 0.6), (2, 'TBBK', '1295401', 0.6),
                 (3, 'TBBK', '1295401', 0.6), (4, 'NVDA', '1045810', 0.6),
-                (5, 'TBBK', '1295401', 0.98);
-             INSERT INTO cross_signals (entity_id, ticker) VALUES (1, 'TBBK'), (3, 'TBBK'), (4, 'NVDA');",
+                (5, 'TBBK', '1295401', 0.98), (7, 'TBBK', '1295401', 0.6);
+             INSERT INTO cross_signals (entity_id, ticker) VALUES (1, 'TBBK'), (3, 'TBBK'), (4, 'NVDA'), (7, 'TBBK');",
         )
         .unwrap();
         conn
@@ -1051,7 +1064,7 @@ mod ticker_match_tests {
         let conn = db();
         let map = sec();
         let index = SecIndex::new(&map);
-        assert_eq!(recheck_contains_matches(&conn, &index).unwrap(), (1, 2));
+        assert_eq!(recheck_contains_matches(&conn, &index).unwrap(), (1, 3));
 
         let rows: Vec<(i64, String)> = conn
             .prepare("SELECT entity_id, ticker FROM entity_tickers ORDER BY entity_id")
@@ -1074,6 +1087,8 @@ mod ticker_match_tests {
         };
         assert_eq!(signal(1), None);
         assert_eq!(signal(3).as_deref(), Some("HBCP"));
+        // An entity in no group: its own signal row loses the wrong ticker too.
+        assert_eq!(signal(7), None);
 
         // Every remaining contains row is stamped, so a second pass has nothing to do.
         let unverified: i64 = conn
