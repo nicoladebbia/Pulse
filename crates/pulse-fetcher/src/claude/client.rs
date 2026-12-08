@@ -1464,7 +1464,9 @@ fn unique_curated_indices(lists: [&Vec<usize>; 4], stories: &[SummarizedStory]) 
     for (block, (name, list)) in blocks.iter_mut().zip(NAMES.iter().zip(lists.iter())) {
         for &idx in list.iter() {
             let Some(story) = stories.get(idx) else { continue };
-            if story.article.sector != *name {
+            // A sector outside the four (none reach analyze today) is kept where listed.
+            let sector = story.article.sector.as_str();
+            if sector != *name && NAMES.contains(&sector) {
                 wrong_section += 1;
                 continue;
             }
@@ -1867,6 +1869,17 @@ mod tests {
         let result = build_analysis_result(parsed, &input);
         let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
         assert_eq!(urls, ["a", "m"]);
+    }
+
+    /// A story whose sector is none of the four is kept in the list that names it.
+    #[test]
+    fn a_story_outside_the_four_sectors_is_kept_where_listed() {
+        let input = vec![story("a", "ai", 9), story("w", "world", 8)];
+        let body = r#"{"curation": {"ai": [0, 1], "miami": [], "italy": [], "tech": [1]}}"#;
+        let parsed: AnalysisResponse = serde_json::from_str(body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+        let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
+        assert_eq!(urls, ["a", "w"]);
     }
 
     /// The tester's case (2026-12-05, briefing 696): the `ai` list also named Miami stories
