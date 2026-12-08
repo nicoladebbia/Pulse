@@ -1,4 +1,5 @@
 pub mod client;
+pub mod non_story;
 pub mod prompts;
 
 use crate::sources::RawArticle;
@@ -62,6 +63,25 @@ pub struct SummarizeOutcome {
     pub stories: Vec<SummarizedStory>,
     /// One line naming the observed dominant error. `None` iff nothing failed.
     pub failure: Option<String>,
+    /// Answers left out as non-stories (`non_story`): the source had no article, or
+    /// the headline was only a relevance verdict. Not failures: the model answered.
+    pub dropped: usize,
+}
+
+/// Run one summary through `non_story::classify`. `Err` carries the drop reason.
+fn screen(mut story: SummarizedStory) -> Result<SummarizedStory, &'static str> {
+    match non_story::classify(&story.headline, &story.summary) {
+        non_story::Verdict::Keep => Ok(story),
+        non_story::Verdict::Retitle(headline) => {
+            tracing::info!(
+                "Cut a relevance verdict off a headline ({}): '{}' -> '{}'",
+                story.article.source_name, story.headline, headline
+            );
+            story.headline = headline;
+            Ok(story)
+        }
+        non_story::Verdict::Drop(why) => Err(why),
+    }
 }
 
 /// Classify one upstream error into a short cause, or `None` if unrecognised.
@@ -182,6 +202,8 @@ pub async fn summarize_stories(articles: &[RawArticle], progress: Option<&crate:
 
     let mut summaries = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    let mut dropped = 0usize;
+    let mut retitled = 0usize;
     let chunks: Vec<_> = articles.chunks(10).collect();
     let total_chunks = chunks.len();
 
@@ -210,11 +232,32 @@ pub async fn summarize_stories(articles: &[RawArticle], progress: Option<&crate:
             .collect();
 
         let results = futures::future::join_all(futures).await;
-        for r in results {
-            match r {
-                Ok(story) => summaries.push(story),
-                Err(e) => errors.push(e),
-            }
+        for (article, r) in chunk.iter().zip(results) {
+            // A drop is never pushed to `errors`: `dominant_failure` would report it
+            // as an outage cause. The model answered; the source had nothing.
+            let (why, headline) = match r {
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+                Ok(None) => (non_story::MODEL_NO_CONTENT, String::new()),
+                Ok(Some(story)) => {
+                    let headline = story.headline.clone();
+                    match screen(story) {
+                        Ok(kept) => {
+                            retitled += usize::from(kept.headline != headline);
+                            summaries.push(kept);
+                            continue;
+                        }
+                        Err(why) => (why, headline),
+                    }
+                }
+            };
+            dropped += 1;
+            tracing::info!(
+                "Dropped a non-story from {} ({}): '{}' [summary headline: '{}']",
+                article.source_name, why, article.title, headline
+            );
         }
 
         // Brief pause between batches to avoid burst limits
@@ -224,9 +267,16 @@ pub async fn summarize_stories(articles: &[RawArticle], progress: Option<&crate:
     }
 
     let failure = dominant_failure(&errors, articles.len());
+    if dropped > 0 || retitled > 0 {
+        tracing::info!(
+            "Non-stories: {} dropped, {} headlines cut back to the news ({} answers)",
+            dropped, retitled, articles.len() - errors.len()
+        );
+    }
     Ok(SummarizeOutcome {
         stories: summaries,
         failure,
+        dropped,
     })
 }
 
