@@ -157,7 +157,7 @@ pub fn recompute_signals(conn: &Connection, today: &str) -> Result<usize> {
     let (diversity_map, insider_map, contract_map, lobby_map, reg_count_map, patent_map) =
         if has_source_diversity {
             let diversity = load_metric(
-                "SELECT e.name_normalized, e.sector, CAST(COUNT(DISTINCT s.source_name) AS REAL)
+                "SELECT e.name_normalized, e.sector, CAST(COUNT(DISTINCT COALESCE(em.outlet, s.source_name)) AS REAL)
                  FROM entity_mentions em
                  JOIN entities e ON e.id = em.entity_id
                  JOIN stories s ON s.id = em.story_id
@@ -650,5 +650,33 @@ mod tests {
         assert!(get_signal(&conn, "openai").unwrap().is_some());
         assert!(get_signal(&conn, "OPENAI").unwrap().is_some());
         assert!(get_signal(&conn, "OpenAI").unwrap().is_some());
+    }
+
+    /// A daily-briefing story folded into another (the fetcher's
+    /// `pipeline::collapse`) keeps its own outlet on its mentions, so the
+    /// outlets counted per topic are what they were before folding.
+    #[test]
+    fn test_source_diversity_counts_a_folded_copys_outlet() {
+        let conn = crate::db::connection::initialize_in_memory().unwrap();
+        let today = "2026-03-31";
+        let sids = seed_stories(&conn, "2026-03-30", 1);
+        let spacex = seed_entity(&conn, "SpaceX", "tech", "2026-03-30");
+        let fcc = seed_entity(&conn, "FCC", "tech", "2026-03-30");
+        seed_mention(&conn, spacex, sids[0], "2026-03-30");
+        seed_mention(&conn, fcc, sids[0], "2026-03-30");
+        conn.execute(
+            "INSERT INTO entity_mentions (entity_id, story_id, sentiment, mentioned_at, outlet)
+             VALUES (?1, ?2, 0.0, '2026-03-30', 'CNBC')",
+            params![spacex, sids[0]],
+        )
+        .unwrap();
+
+        recompute_signals(&conn, today).unwrap();
+        let diversity = |topic: &str| -> f64 {
+            conn.query_row("SELECT source_diversity FROM signals WHERE topic = ?1", [topic], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(diversity("SpaceX"), 2.0);
+        assert_eq!(diversity("FCC"), 1.0);
     }
 }

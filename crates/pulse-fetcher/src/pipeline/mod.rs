@@ -1,3 +1,4 @@
+mod collapse;
 mod cost;
 mod form4;
 pub(crate) mod notify;
@@ -390,6 +391,25 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
                 }
             }
 
+    // Phase 4.5: Fold repeated stories into one card (the same article curated
+    // twice, the same AI headline, or a near-same rewrite of one event), as the
+    // Freedoms edition does. Before Phases 5-8 so the summary, prefixes and
+    // embeddings are made for the folded list; the folded copies still go to
+    // entity extraction (Phase 9) so mention counts are what they were.
+    let folded = collapse::collapse_repeats(analysis);
+    if !folded.twins.is_empty() {
+        use collapse::Repeat;
+        tracing::info!(
+            "Folded {} repeated stories ({} same article, {} same headline, {} near-same headline); {} remain",
+            folded.twins.len(),
+            folded.count(Repeat::SameArticle),
+            folded.count(Repeat::SameHeadline),
+            folded.count(Repeat::NearSameHeadline),
+            folded.analysis.curated_stories.len()
+        );
+    }
+    let collapse::Collapsed { analysis, twins, original_order } = folded;
+
     // Log sector distribution in curated stories
     {
         let sectors = ["ai", "miami", "italy", "tech"];
@@ -494,7 +514,7 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
     // Phase 8: Write NEWS stories to database (with embeddings)
     progress.start_stage(8);
     tracing::info!("Phase 8: Writing {} news stories to database...", analysis.curated_stories.len());
-    let briefing_id = write_to_db(db_path, &analysis, embeddings.as_deref(), prefixes.as_deref(), executive_summary.as_deref())?;
+    let briefing_id = write_to_db(db_path, &analysis, &twins, embeddings.as_deref(), prefixes.as_deref(), executive_summary.as_deref())?;
 
     // Phase 8.1: Write financial stories (after main briefing exists so they share the same briefing_id)
     if !financial_stories.is_empty() {
@@ -556,12 +576,13 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
     let mut entities_extracted: i64 = 0;
     progress.start_stage(9);
     tracing::info!("Phase 9: Extracting entities...");
-    match extract_entities_from_stories(db_path, &analysis, &progress).await {
+    let extraction = collapse::extraction_plan(&analysis.curated_stories, &twins, &original_order);
+    match extract_entities_from_stories(db_path, &analysis, &extraction, &progress).await {
         Ok(count) => {
             entities_extracted += count as i64;
             tracing::info!("Extracted {} entity mentions", count);
             // ~2000 tokens in, ~500 out per batch of 30 stories; ~3 batches for 80 stories
-            let batches = analysis.curated_stories.len().div_ceil(30) as i64;
+            let batches = extraction.len().div_ceil(30) as i64;
             log_usage(db_path, "anthropic", "claude-haiku", "entity_extraction", batches * 2000, batches * 500);
         }
         Err(e) => tracing::warn!("Entity extraction failed (non-fatal): {}", e),
@@ -1389,7 +1410,7 @@ async fn backfill_missing_embeddings(db_path: &Path, max_stories: usize) -> anyh
     Ok(filled)
 }
 
-fn write_to_db(db_path: &Path, analysis: &crate::claude::AnalysisResult, embeddings: Option<&[crate::embeddings::StoryEmbedding]>, prefixes: Option<&[Option<String>]>, executive_summary: Option<&str>) -> anyhow::Result<i64> {
+fn write_to_db(db_path: &Path, analysis: &crate::claude::AnalysisResult, twins: &[collapse::Twin], embeddings: Option<&[crate::embeddings::StoryEmbedding]>, prefixes: Option<&[Option<String>]>, executive_summary: Option<&str>) -> anyhow::Result<i64> {
     // Ensure parent directory exists
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1433,6 +1454,9 @@ fn write_to_db(db_path: &Path, analysis: &crate::claude::AnalysisResult, embeddi
     // 2. Insert stories, tracking IDs for connection mapping
     let mut story_db_ids: Vec<i64> = Vec::with_capacity(total);
     let mut first_ai = true;
+
+    // Other outlets' copies of a story that were folded into it (Phase 4.5).
+    let other_sources = collapse::other_sources(&analysis.curated_stories, twins);
 
     for (i, story) in analysis.curated_stories.iter().enumerate() {
         let is_hero = if story.article.sector == "ai" && first_ai {
@@ -1497,6 +1521,13 @@ fn write_to_db(db_path: &Path, analysis: &crate::claude::AnalysisResult, embeddi
                 story.article.url,
             ],
         )?;
+        for other in other_sources.get(i).into_iter().flatten() {
+            tx.execute(
+                "INSERT INTO story_sources (story_id, source_name, source_url, article_url, is_primary, original_title)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                rusqlite::params![story_id, other.source_name, other.source_url, other.url, other.title],
+            )?;
+        }
     }
 
     // 3. Apply relevance scores
@@ -1571,7 +1602,17 @@ fn write_to_db(db_path: &Path, analysis: &crate::claude::AnalysisResult, embeddi
     Ok(briefing_id)
 }
 
-async fn extract_entities_from_stories(db_path: &Path, analysis: &crate::claude::AnalysisResult, progress: &ProgressWriter) -> anyhow::Result<usize> {
+/// Extracts entities from every story analyze curated, `plan` from
+/// `collapse::extraction_plan`: the briefing's stories plus the copies folded
+/// into them, in analyze's order. A folded copy's mentions are booked to the
+/// story it was folded into, so mention counts (news momentum, news tone) do not
+/// depend on the folding.
+async fn extract_entities_from_stories(
+    db_path: &Path,
+    analysis: &crate::claude::AnalysisResult,
+    plan: &[collapse::ExtractionEntry<'_>],
+    progress: &ProgressWriter,
+) -> anyhow::Result<usize> {
     let api_key = pulse_llm::api_key("ANTHROPIC_API_KEY")
         .map_err(|_| anyhow::anyhow!("ANTHROPIC_API_KEY not set"))?;
 
@@ -1602,6 +1643,17 @@ async fn extract_entities_from_stories(db_path: &Path, analysis: &crate::claude:
         result
     };
 
+    // How each plan entry is called in the prompt ([Story N]) and which story
+    // row and sector a tag stands for. Numbers for folded copies start above
+    // every story id, so they can never be mistaken for a real story.
+    let rows: Vec<i64> = story_ids.iter().map(|(id, _)| *id).collect();
+    let first_free: i64 = conn
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM stories", [], |row| row.get(0))
+        .unwrap_or(0)
+        .max(rows.iter().copied().max().unwrap_or(0))
+        + 1;
+    let collapse::ExtractionTags { tags, targets: tag_target } = collapse::extraction_tags(plan, &rows, first_free);
+
     let valid_types = [
         "company", "person", "topic", "product", "regulation",
         "insider_trade", "contract_award", "patent_cluster",
@@ -1610,9 +1662,9 @@ async fn extract_entities_from_stories(db_path: &Path, analysis: &crate::claude:
     ];
     let mut total_stored = 0;
 
-    // Process stories in batches of 15
-    let entity_batches = analysis.curated_stories.len().div_ceil(30);
-    for (batch_start, chunk) in analysis.curated_stories.chunks(30).enumerate().map(|(i, c)| (i * 30, c)) {
+    // Process stories in batches of 30
+    let entity_batches = plan.len().div_ceil(30);
+    for (batch_start, chunk) in plan.chunks(30).enumerate().map(|(i, c)| (i * 30, c)) {
         // Heartbeat: keep the progress file fresh so a long entity pass isn't misread as
         // interrupted, and so the bar visibly advances within stage 9.
         let batch_no = batch_start / 30 + 1;
@@ -1621,9 +1673,9 @@ async fn extract_entities_from_stories(db_path: &Path, analysis: &crate::claude:
             (batch_no as f64 / entity_batches.max(1) as f64) * 100.0,
         );
         let mut stories_text = String::new();
-        for (i, story) in chunk.iter().enumerate() {
-            let global_idx = batch_start + i;
-            let story_id = story_ids.get(global_idx).map(|(id, _)| *id).unwrap_or(0);
+        for (i, entry) in chunk.iter().enumerate() {
+            let story = entry.story;
+            let story_id = tags.get(batch_start + i).copied().unwrap_or(0);
             stories_text.push_str(&format!(
                 "\n[Story {}] [{}] {}\n{}\n{}\n",
                 story_id, story.article.sector, story.headline, story.summary, story.why_it_matters
@@ -1680,11 +1732,15 @@ Focus on MOST important entities (max 5 per story). Prioritize companies, key pe
                 let nn = ent.name.to_lowercase().trim().to_string();
                 if nn.is_empty() { continue; }
 
-                // Find the sector for this story
-                let sector = ent.story_id
-                    .and_then(|sid| story_ids.iter().find(|(id, _)| *id == sid))
-                    .map(|(_, s)| s.as_str())
-                    .unwrap_or("general");
+                // Find the story row, sector and outlet for this tag. A tag the
+                // model made up is kept as a row id, as before.
+                let target = ent.story_id.and_then(|tag| tag_target.get(&tag));
+                let sector = target.map(|t| t.sector.as_str()).unwrap_or("general");
+                let mention_story_id = match (ent.story_id, target) {
+                    (_, Some(t)) => Some(t.row),
+                    (tag, None) => tag,
+                };
+                let outlet = target.and_then(|t| t.outlet.as_deref());
 
                 if let Err(e) = conn.execute(
                     "INSERT INTO entities (name, name_normalized, entity_type, sector, first_seen, last_seen, mention_count, sentiment_avg)
@@ -1700,7 +1756,7 @@ Focus on MOST important entities (max 5 per story). Prioritize companies, key pe
                 }
 
                 // Insert entity_mention linking entity to story
-                if let Some(story_id) = ent.story_id
+                if let Some(story_id) = mention_story_id
                     && story_id > 0 {
                         let entity_id: Option<i64> = conn.query_row(
                             "SELECT id FROM entities WHERE name_normalized = ?1 AND entity_type = ?2",
@@ -1710,9 +1766,9 @@ Focus on MOST important entities (max 5 per story). Prioritize companies, key pe
 
                         if let Some(eid) = entity_id
                             && let Err(e) = conn.execute(
-                                "INSERT INTO entity_mentions (entity_id, story_id, sentiment, context, mentioned_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                                rusqlite::params![eid, story_id, ent.sentiment, ent.context, today],
+                                "INSERT INTO entity_mentions (entity_id, story_id, sentiment, context, mentioned_at, outlet)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                rusqlite::params![eid, story_id, ent.sentiment, ent.context, today, outlet],
                             ) {
                                 tracing::warn!("entity_mention insert failed for '{}': {}", ent.name, e);
                             }
@@ -3025,7 +3081,7 @@ fn extract_entities_from_financial_metadata(db_path: &Path) -> anyhow::Result<us
 
     // Update source_diversity in signals table for entities with financial mentions
     let mut div_stmt = conn.prepare(
-        "SELECT e.name, COUNT(DISTINCT s.source_name) as src_count
+        "SELECT e.name, COUNT(DISTINCT COALESCE(em.outlet, s.source_name)) as src_count
          FROM entity_mentions em
          JOIN entities e ON e.id = em.entity_id
          JOIN stories s ON s.id = em.story_id
@@ -3509,5 +3565,117 @@ mod summary_accounting_tests {
         assert!(no_news_reason(Some("3/5 failed"), 2).contains("The other 2 came back as non-stories"));
         assert!(no_news_reason(None, 4).starts_with("All 4 answers were non-stories"));
         assert!(no_news_reason(None, 0).starts_with("No per-story errors were recorded"));
+    }
+}
+
+/// Folding repeated stories (Phase 4.5) end to end through `write_to_db`.
+#[cfg(test)]
+mod folded_write_tests {
+    use super::*;
+
+    fn story(url: &str, sector: &str, source: &str, headline: &str, importance: i32) -> crate::claude::SummarizedStory {
+        crate::claude::SummarizedStory {
+            article: sources::RawArticle {
+                title: headline.to_string(),
+                url: url.to_string(),
+                source_name: source.to_string(),
+                source_url: format!("https://{source}.example"),
+                published_at: None,
+                content_snippet: "snippet".to_string(),
+                sector: sector.to_string(),
+                feed_id: String::new(),
+                language: "en".to_string(),
+                source_type: "news".to_string(),
+                financial_metadata: None,
+            },
+            headline: headline.to_string(),
+            summary: "summary".to_string(),
+            key_facts: vec!["fact".to_string()],
+            why_it_matters: "matters".to_string(),
+            what_to_watch: "watch".to_string(),
+            importance_score: importance,
+            sentiment: None,
+            novelty: None,
+            event_type: None,
+        }
+    }
+
+    #[test]
+    fn one_card_per_event_with_the_other_outlets_as_its_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let analysis = crate::claude::AnalysisResult {
+            curated_stories: vec![
+                story("https://ars.example/x", "tech", "Ars Technica",
+                    "FCC Authorizes SpaceX's 'Starmind': 1 Million Orbital Data Centers", 9),
+                story("https://cnbc.example/y", "tech", "CNBC",
+                    "SpaceX Secures FCC Approval for 1 Million Orbital Data Center Satellites", 9),
+                story("https://it.example/z", "italy", "ANSA",
+                    "Italy Fines Meta 805M Euros for Android Photo Access", 7),
+                // The same Ars article again, filed by the model under a second sector.
+                story("https://ars.example/x", "ai", "Ars Technica",
+                    "FCC Authorizes SpaceX's 'Starmind': 1 Million Orbital Data Centers", 9),
+            ],
+            connections: vec![crate::claude::Connection {
+                story_idx_a: 1,
+                story_idx_b: 2,
+                connection: "space and privacy".into(),
+                insight: "regulators".into(),
+            }],
+            relevance_scores: vec![crate::claude::RelevanceScore { story_idx: 3, relevance: 8, reason: "space".into() }],
+            trends: Vec::new(),
+        };
+        let folded = collapse::collapse_repeats(analysis);
+        let briefing_id = write_to_db(&path, &folded.analysis, &folded.twins, None, None, None).unwrap();
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let stories: Vec<(String, Option<i32>, i64)> = conn
+            .prepare("SELECT headline, relevance_score, story_count FROM stories s JOIN briefings b ON b.id = s.briefing_id WHERE s.briefing_id = ?1 ORDER BY display_order")
+            .unwrap()
+            .query_map([briefing_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(stories.len(), 2, "{stories:?}");
+        assert!(stories[0].0.starts_with("FCC Authorizes SpaceX"));
+        // The model's score of the Ars article, given to its second copy, is kept.
+        assert_eq!(stories[0].1, Some(8));
+        assert_eq!(stories[0].2, 2, "the briefing counts the stories it shows");
+
+        // CNBC's copy is an extra source of the Ars story; the repeated Ars article is not.
+        let sources: Vec<(String, String, i64)> = conn
+            .prepare("SELECT ss.source_name, ss.article_url, ss.is_primary FROM story_sources ss JOIN stories s ON s.id = ss.story_id WHERE s.briefing_id = ?1 ORDER BY ss.id")
+            .unwrap()
+            .query_map([briefing_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(
+            sources,
+            vec![
+                ("Ars Technica".into(), "https://ars.example/x".into(), 1),
+                ("CNBC".into(), "https://cnbc.example/y".into(), 0),
+                ("ANSA".into(), "https://it.example/z".into(), 1),
+            ]
+        );
+
+        // The connection from CNBC's copy to the Italian story now starts at the Ars story.
+        let link: (String, String) = conn
+            .query_row(
+                "SELECT a.headline, b.headline FROM cross_connections c
+                 JOIN stories a ON a.id = c.story_id_a JOIN stories b ON b.id = c.story_id_b
+                 WHERE c.briefing_id = ?1",
+                [briefing_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(link.0.starts_with("FCC Authorizes SpaceX"));
+        assert!(link.1.starts_with("Italy Fines Meta"));
+
+        // Tomorrow's repeat check knows CNBC's link and title, so the folded
+        // article cannot come back as new, not even under another link.
+        let (hashes, titles) = crate::dedup::load_recent_hashes(&conn, 7);
+        assert!(hashes.contains(&crate::dedup::url_hash("https://cnbc.example/y")));
+        assert!(titles.contains(&"spacex secures fcc approval for 1 million orbital data center satellites".to_string()));
     }
 }
