@@ -109,6 +109,46 @@ fn upsert_candle(
     )
 }
 
+/// Write today's quote for a ticker.
+///
+/// The newer quote always sets the close and the day's changes: a quote taken
+/// after the session holds the day's real close, where a pre-open row holds
+/// yesterday's last trade. The range (open/high/low) moves as one unit and only
+/// when the new quote has a high and a low, so a later range-less quote never
+/// wipes a range already stored. This replaced an `INSERT OR REPLACE`, which was
+/// safe only while a ticker was never quoted twice on the same date.
+fn store_quote(
+    conn: &Connection,
+    entity_id: i64,
+    ticker: &str,
+    date: &str,
+    quote: &Quote,
+    [change_1d, change_7d, change_30d]: [Option<f64>; 3],
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO entity_prices
+         (entity_id, ticker, date, open, close, high, low, volume, change_1d, change_7d, change_30d)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10)
+         ON CONFLICT(ticker, date) DO UPDATE SET
+             entity_id  = excluded.entity_id,
+             close      = excluded.close,
+             open  = CASE WHEN excluded.high IS NOT NULL AND excluded.low IS NOT NULL
+                          THEN excluded.open ELSE open END,
+             high  = CASE WHEN excluded.high IS NOT NULL AND excluded.low IS NOT NULL
+                          THEN excluded.high ELSE high END,
+             low   = CASE WHEN excluded.high IS NOT NULL AND excluded.low IS NOT NULL
+                          THEN excluded.low ELSE low END,
+             change_1d  = excluded.change_1d,
+             change_7d  = excluded.change_7d,
+             change_30d = excluded.change_30d",
+        rusqlite::params![
+            entity_id, ticker, date,
+            quote.o, quote.c, quote.h, quote.l,
+            change_1d, change_7d, change_30d,
+        ],
+    )
+}
+
 /// Choose which tickers get one of the day's limited price slots.
 ///
 /// Two groups are pinned to the front, because for them a missing candle is not
@@ -131,6 +171,23 @@ fn upsert_candle(
 /// slots when this was written, against 65 for all time. Pinning costs no extra
 /// API calls; it only reorders who gets the calls already being made.
 ///
+/// A ticker counts as priced for the day only once its row has a high and a
+/// low. The morning briefing runs before the open (08:00 ET), when the quote's
+/// session bar is still yesterday's, so it stores a close with no range; the
+/// evening run used to skip that ticker because a row existed, and the day never
+/// got its range. Measured 2026-12-03: every held ticker had a close-only row
+/// from 13:30 UTC for four days running while the evening run stored 632 ranged
+/// rows for everything else, so the five newest trades had no ATR and sat on the
+/// plain hard stop. A row that is still range-less is priced again, and
+/// `store_quote` keeps whatever range a row has if the new quote brings none.
+///
+/// Outside the two pinned groups, though, a close-only row waits behind every
+/// ticker with no row at all. Before the open (and all weekend) every row the
+/// morning run writes is close-only, so without that order the evening run
+/// spent its slots re-pricing the same top ~1,000 tickers instead of the next
+/// ones: about 630 lower-ranked tickers a trading day (2026-12-03/04) would have
+/// had no price at all. Leftover slots still go to close-only rows.
+///
 /// `GROUP BY` dedups tickers mapped by several entity rows so they don't burn
 /// two slots. Front position also keeps both groups ahead of any Finnhub 429s
 /// that hit later in the list.
@@ -143,7 +200,8 @@ pub fn select_tickers_to_price(
         "SELECT MIN(et.entity_id), et.ticker FROM entity_tickers et
          WHERE et.is_public = 1
          AND et.ticker NOT IN (
-             SELECT ticker FROM entity_prices WHERE date = ?1
+             SELECT ticker FROM entity_prices
+             WHERE date = ?1 AND high IS NOT NULL AND low IS NOT NULL
          )
          GROUP BY et.ticker
          ORDER BY (et.ticker IN (SELECT ticker FROM paper_trades WHERE status = 'open')) DESC,
@@ -153,6 +211,7 @@ pub fn select_tickers_to_price(
                         AND ticker IS NOT NULL AND ticker <> ''
                         AND computed_at >= date(?1, '-30 days')
                   )) DESC,
+                  (et.ticker IN (SELECT ticker FROM entity_prices WHERE date = ?1)) ASC,
                   MAX(et.confidence) DESC
          LIMIT ?2",
     )?;
@@ -234,15 +293,13 @@ pub async fn fetch_prices(db_path: &std::path::Path) -> anyhow::Result<usize> {
                 let change_7d = compute_change(&conn, ticker, quote.c, 7);
                 let change_30d = compute_change(&conn, ticker, quote.c, 30);
 
-                conn.execute(
-                    "INSERT OR REPLACE INTO entity_prices
-                     (entity_id, ticker, date, open, close, high, low, volume, change_1d, change_7d, change_30d)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10)",
-                    rusqlite::params![
-                        entity_id, ticker, today,
-                        quote.o, quote.c, quote.h, quote.l,
-                        change_1d, change_7d, change_30d,
-                    ],
+                store_quote(
+                    &conn,
+                    *entity_id,
+                    ticker,
+                    &today,
+                    &quote,
+                    [change_1d, change_7d, change_30d],
                 )?;
                 stored += 1;
 
@@ -270,35 +327,9 @@ pub async fn fetch_prices(db_path: &std::path::Path) -> anyhow::Result<usize> {
 
     tracing::info!("{source}: stored {} prices ({} errors)", stored, errors);
 
-    // Backfill 30-day candle history for tickers missing 7d/30d changes.
-    // Held and recently-signalled tickers first, for the same reason they are
-    // pinned in `select_tickers_to_price`: on a day with many fresh tickers the
-    // LIMIT 30 otherwise picks an arbitrary subset and a held ticker can miss
-    // the cut (ARM did on 2026-07-19).
-    //
-    // This list matters more to the exit engine than the quote list does. A
-    // daily quote contributes one bar; `compute_atr` needs over half of a
-    // 14-day period inside its freshness window before it will return an ATR at
-    // all, and this backfill is what supplies those bars in one call. A
-    // newly-signalled ticker that misses it is priced but still un-stoppable.
-    let needs_backfill: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT ep.ticker FROM entity_prices ep
-             WHERE ep.date = ?1 AND (ep.change_7d IS NULL OR ep.change_30d IS NULL)
-             GROUP BY ep.ticker
-             ORDER BY (ep.ticker IN (SELECT ticker FROM paper_trades WHERE status = 'open')) DESC,
-                      (ep.ticker IN (
-                          SELECT ticker FROM cross_signals
-                          WHERE convergence_detected = 1
-                            AND ticker IS NOT NULL AND ticker <> ''
-                            AND computed_at >= date(?1, '-30 days')
-                      )) DESC
-             LIMIT 30"
-        )?;
-        stmt.query_map([&today], |row| row.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect()
-    };
+    // Candle backfill: fresh tickers, and held tickers with range holes (see
+    // `select_tickers_to_backfill`).
+    let needs_backfill = select_tickers_to_backfill(&conn, &today)?;
 
     if !needs_backfill.is_empty() {
         tracing::info!("Finnhub: backfilling 30-day candles for {} tickers", needs_backfill.len());
@@ -352,6 +383,66 @@ pub async fn fetch_prices(db_path: &std::path::Path) -> anyhow::Result<usize> {
     }
 
     Ok(stored)
+}
+
+/// Calendar days a held ticker looks back over for trading days stored without a range.
+const RANGE_REPAIR_DAYS: i64 = 14;
+
+/// Tickers that get the 35-day candle backfill this run, at most 30.
+///
+/// Two reasons put a ticker here:
+/// 1. today's row has no 7d/30d change yet (a fresh ticker with no history);
+/// 2. it is held and one of its rows in the last `RANGE_REPAIR_DAYS` has a
+///    close but no high/low on a day the market traded. Those rows came from
+///    the morning briefing before `select_tickers_to_price` re-priced range-less
+///    rows; the candles fill the missing range through `upsert_candle` so the
+///    position's ATR, and with it its trailing stop, comes back. A day counts as
+///    traded when any ticker has a range for it: weekends and holidays
+///    (Thanksgiving, 2026-11-26) have none, there is no bar to fill them with,
+///    and they would otherwise pull every held ticker back in on every run and
+///    crowd fresh tickers out of the 30 places.
+///
+/// Held and recently-signalled tickers first, for the same reason they are
+/// pinned in `select_tickers_to_price`: on a day with many fresh tickers the
+/// LIMIT otherwise picks an arbitrary subset and a held ticker can miss the cut
+/// (ARM did on 2026-07-19).
+///
+/// This list matters more to the exit engine than the quote list does. A daily
+/// quote contributes one bar; `compute_atr` needs over half of a 14-day period
+/// inside its freshness window before it will return an ATR at all, and this
+/// backfill is what supplies those bars in one call. A newly-signalled ticker
+/// that misses it is priced but still un-stoppable.
+fn select_tickers_to_backfill(conn: &Connection, today: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT ticker FROM (
+             SELECT ep.ticker FROM entity_prices ep
+             WHERE ep.date = ?1 AND (ep.change_7d IS NULL OR ep.change_30d IS NULL)
+             UNION
+             SELECT ep.ticker FROM entity_prices ep
+             WHERE ep.date >= date(?1, ?2) AND ep.date < ?1
+               AND ep.date IN (
+                   SELECT date FROM entity_prices
+                   WHERE date >= date(?1, ?2) AND date < ?1 AND high IS NOT NULL
+               )
+               AND (ep.high IS NULL OR ep.low IS NULL)
+               AND ep.ticker IN (SELECT ticker FROM paper_trades WHERE status = 'open')
+         ) t
+         ORDER BY (t.ticker IN (SELECT ticker FROM paper_trades WHERE status = 'open')) DESC,
+                  (t.ticker IN (
+                      SELECT ticker FROM cross_signals
+                      WHERE convergence_detected = 1
+                        AND ticker IS NOT NULL AND ticker <> ''
+                        AND computed_at >= date(?1, '-30 days')
+                  )) DESC,
+                  t.ticker
+         LIMIT 30",
+    )?;
+    let window = format!("-{RANGE_REPAIR_DAYS} days");
+    let rows = stmt
+        .query_map(rusqlite::params![today, window], |row| row.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
 }
 
 /// Fetch a single quote from Finnhub.
@@ -902,7 +993,8 @@ mod slot_priority_tests {
         conn.execute_batch(
             "CREATE TABLE entity_tickers (entity_id INTEGER PRIMARY KEY, ticker TEXT NOT NULL,
                 is_public INTEGER DEFAULT 1, confidence REAL DEFAULT 1.0);
-             CREATE TABLE entity_prices (ticker TEXT NOT NULL, date TEXT NOT NULL, close REAL);
+             CREATE TABLE entity_prices (ticker TEXT NOT NULL, date TEXT NOT NULL, close REAL,
+                high REAL, low REAL);
              CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, ticker TEXT, status TEXT);
              CREATE TABLE cross_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT,
                 convergence_detected INTEGER DEFAULT 0, computed_at TEXT);",
@@ -1037,11 +1129,263 @@ mod slot_priority_tests {
     fn a_ticker_already_priced_today_is_not_refetched() {
         let conn = db(3, &["DONE"]);
         conn.execute(
-            "INSERT INTO entity_prices (ticker, date, close) VALUES ('DONE', '2026-08-17', 10.0)",
+            "INSERT INTO entity_prices (ticker, date, close, high, low)
+             VALUES ('DONE', '2026-08-17', 10.0, 10.5, 9.5)",
             [],
         )
         .unwrap();
         assert!(!picked(&conn, 10).contains(&"DONE".to_string()));
+    }
+
+    #[test]
+    fn a_close_only_row_from_before_the_open_is_priced_again() {
+        // The live shape, 2026-12-03: the 08:00 briefing stored APLD at 15.68
+        // with no high/low, and the evening run skipped it because a row existed.
+        let conn = db(3, &["APLD", "HALF"]);
+        conn.execute(
+            "INSERT INTO entity_prices (ticker, date, close) VALUES ('APLD', '2026-08-17', 15.68)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entity_prices (ticker, date, close, high) VALUES ('HALF', '2026-08-17', 5.0, 5.2)",
+            [],
+        )
+        .unwrap();
+        let got = picked(&conn, 10);
+        assert!(got.contains(&"APLD".to_string()), "a row with no range must not count as priced");
+        assert!(got.contains(&"HALF".to_string()), "a high without a low is no range either");
+    }
+
+    #[test]
+    fn a_close_only_row_waits_behind_tickers_with_no_row_unless_pinned() {
+        // 2026-12-03/04: ~870 close-only rows from the morning, ~630 other
+        // tickers priced in the evening. Re-pricing the morning's set first
+        // would leave the evening's set with no price at all.
+        let conn = db(0, &[]);
+        for (i, t) in ["MORNING1", "MORNING2", "HELD", "SIGNALLED"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO entity_tickers (entity_id, ticker, confidence) VALUES (?1, ?2, 0.9)",
+                rusqlite::params![i as i64 + 1, t],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entity_prices (ticker, date, close) VALUES (?1, '2026-08-17', 10.0)",
+                [t],
+            )
+            .unwrap();
+        }
+        for (i, t) in ["EVENING1", "EVENING2"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO entity_tickers (entity_id, ticker, confidence) VALUES (?1, ?2, ?3)",
+                rusqlite::params![i as i64 + 100, t, 0.2 - i as f64 * 0.1],
+            )
+            .unwrap();
+        }
+        conn.execute("INSERT INTO paper_trades (ticker, status) VALUES ('HELD', 'open')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO cross_signals (ticker, convergence_detected, computed_at)
+             VALUES ('SIGNALLED', 1, '2026-08-10')",
+            [],
+        )
+        .unwrap();
+
+        // Pinned close-only rows first, then the never-priced tickers despite
+        // their lower confidence, then the rest of the morning's set.
+        assert_eq!(picked(&conn, 4), vec!["HELD", "SIGNALLED", "EVENING1", "EVENING2"]);
+        assert_eq!(picked(&conn, 10).len(), 6, "leftover slots still re-price close-only rows");
+    }
+}
+
+#[cfg(test)]
+mod quote_write_tests {
+    use super::*;
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entity_prices (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity_id INTEGER, ticker TEXT NOT NULL, date TEXT NOT NULL,
+                open REAL, close REAL NOT NULL, high REAL, low REAL, volume INTEGER,
+                change_1d REAL, change_7d REAL, change_30d REAL,
+                UNIQUE(ticker, date));",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn quote(c: f64, range: Option<(f64, f64, f64)>) -> Quote {
+        Quote { c, pc: 0.0, o: range.map(|r| r.0), h: range.map(|r| r.1), l: range.map(|r| r.2) }
+    }
+
+    type Row = (f64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, i64);
+
+    fn row(conn: &Connection) -> Row {
+        conn.query_row(
+            "SELECT close, open, high, low, change_1d, (SELECT COUNT(*) FROM entity_prices)
+             FROM entity_prices WHERE ticker = 'APLD' AND date = '2026-12-03'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_evening_quote_fills_the_range_and_the_real_close() {
+        let conn = db();
+        // 08:00 ET: the session bar is still yesterday's, so no range.
+        store_quote(&conn, 1, "APLD", "2026-12-03", &quote(15.68, None), [Some(0.1), None, None]).unwrap();
+        // 21:00 ET: today's bar.
+        store_quote(
+            &conn, 1, "APLD", "2026-12-03",
+            &quote(16.10, Some((15.70, 16.40, 15.20))),
+            [Some(2.7), Some(1.0), Some(3.0)],
+        )
+        .unwrap();
+        let (close, open, high, low, change_1d, count) = row(&conn);
+        assert_eq!(count, 1, "one row per ticker and date");
+        assert_eq!(close, 16.10, "the evening quote holds the day's real close");
+        assert_eq!((open, high, low), (Some(15.70), Some(16.40), Some(15.20)));
+        assert_eq!(change_1d, Some(2.7));
+    }
+
+    #[test]
+    fn a_later_quote_without_a_range_keeps_the_stored_one() {
+        let conn = db();
+        store_quote(
+            &conn, 1, "APLD", "2026-12-03",
+            &quote(16.10, Some((15.70, 16.40, 15.20))),
+            [None, None, None],
+        )
+        .unwrap();
+        store_quote(&conn, 1, "APLD", "2026-12-03", &quote(16.20, None), [None, None, None]).unwrap();
+        let (close, open, high, low, _, _) = row(&conn);
+        assert_eq!(close, 16.20);
+        assert_eq!((open, high, low), (Some(15.70), Some(16.40), Some(15.20)), "the range must survive");
+    }
+
+    #[test]
+    fn half_a_range_never_mixes_with_the_stored_one() {
+        let conn = db();
+        store_quote(
+            &conn, 1, "APLD", "2026-12-03",
+            &quote(16.10, Some((15.70, 16.40, 15.20))),
+            [None, None, None],
+        )
+        .unwrap();
+        let half = Quote { c: 16.0, pc: 0.0, o: Some(15.0), h: Some(17.0), l: None };
+        store_quote(&conn, 1, "APLD", "2026-12-03", &half, [None, None, None]).unwrap();
+        let (_, open, high, low, _, _) = row(&conn);
+        assert_eq!((open, high, low), (Some(15.70), Some(16.40), Some(15.20)));
+    }
+}
+
+#[cfg(test)]
+mod backfill_selection_tests {
+    use super::*;
+
+    // 2026-12-07 is a Monday; 12-05/12-06 the weekend before it.
+    const TODAY: &str = "2026-12-07";
+
+    fn db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entity_prices (ticker TEXT NOT NULL, date TEXT NOT NULL, close REAL,
+                high REAL, low REAL, change_7d REAL, change_30d REAL);
+             CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, ticker TEXT, status TEXT);
+             CREATE TABLE cross_signals (id INTEGER PRIMARY KEY AUTOINCREMENT, ticker TEXT,
+                convergence_detected INTEGER DEFAULT 0, computed_at TEXT);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn hold(conn: &Connection, ticker: &str) {
+        conn.execute("INSERT INTO paper_trades (ticker, status) VALUES (?1, 'open')", [ticker]).unwrap();
+    }
+
+    /// A complete row for today (has its changes, so reason 1 does not fire)
+    /// plus a close-only row on `hole`.
+    fn with_hole(conn: &Connection, ticker: &str, hole: &str) {
+        conn.execute(
+            "INSERT INTO entity_prices VALUES (?1, ?2, 10.0, 10.5, 9.5, 1.0, 2.0)",
+            rusqlite::params![ticker, TODAY],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entity_prices (ticker, date, close) VALUES (?1, ?2, 10.0)",
+            rusqlite::params![ticker, hole],
+        )
+        .unwrap();
+    }
+
+    fn picked(conn: &Connection) -> Vec<String> {
+        select_tickers_to_backfill(conn, TODAY).unwrap()
+    }
+
+    /// Another ticker traded on `date`, so the market was open that day.
+    fn session(conn: &Connection, date: &str) {
+        conn.execute(
+            "INSERT INTO entity_prices VALUES ('OTHER', ?1, 5.0, 5.5, 4.5, 1.0, 2.0)",
+            [date],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_held_ticker_with_a_trading_day_hole_is_backfilled() {
+        let conn = db();
+        hold(&conn, "APLD");
+        session(&conn, "2026-12-03");
+        with_hole(&conn, "APLD", "2026-12-03");
+        assert_eq!(picked(&conn), vec!["APLD".to_string()]);
+    }
+
+    #[test]
+    fn a_hole_in_a_ticker_nobody_holds_is_left_alone() {
+        let conn = db();
+        session(&conn, "2026-12-03");
+        with_hole(&conn, "NOISE", "2026-12-03");
+        assert!(picked(&conn).is_empty());
+    }
+
+    #[test]
+    fn days_the_market_was_shut_never_pull_a_ticker_back_in() {
+        // Weekends and holidays: the briefing still stores a close, but no
+        // ticker gets a range, and there is no bar to fill the hole with.
+        let conn = db();
+        hold(&conn, "APLD");
+        with_hole(&conn, "APLD", "2026-12-06"); // Sunday
+        with_hole(&conn, "APLD", "2026-11-26"); // Thanksgiving
+        assert!(picked(&conn).is_empty());
+    }
+
+    #[test]
+    fn an_old_hole_is_outside_the_window() {
+        let conn = db();
+        hold(&conn, "APLD");
+        session(&conn, "2026-11-20");
+        with_hole(&conn, "APLD", "2026-11-20");
+        assert!(picked(&conn).is_empty());
+    }
+
+    #[test]
+    fn a_ticker_missing_its_changes_is_still_backfilled_once() {
+        let conn = db();
+        hold(&conn, "NEW");
+        conn.execute(
+            "INSERT INTO entity_prices (ticker, date, close) VALUES ('NEW', ?1, 10.0)",
+            [TODAY],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entity_prices (ticker, date, close) VALUES ('NEW', '2026-12-04', 9.0)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(picked(&conn), vec!["NEW".to_string()], "both reasons, one slot");
     }
 }
 
