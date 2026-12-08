@@ -81,6 +81,48 @@ const LEGAL_SUFFIXES: &[&str] = &[
     "ltd.", "ltd", "llc", "plc", "n.v.", "nv", "s.a.", "sa", "ag",
 ];
 
+/// The company name as a reader should see it in a headline: the SEC entity
+/// name without its trailing bracketed codes (`(CIK 0001047127)`, `(KMT)`,
+/// `(BKKT, BKKT-WT)`), without a trailing state qualifier (`/NY`), and with
+/// runs of spaces collapsed to one. Unlike
+/// [`title_candidates`] it keeps the legal form and the original case, so
+/// `AMKOR TECHNOLOGY, INC.  (CIK 0001047127)` reads `AMKOR TECHNOLOGY, INC.`.
+/// Only brackets at the END are dropped, so a name with a bracket in the
+/// middle keeps it; a name that would end up empty is returned trimmed as is.
+pub(crate) fn display_name(entity_name: &str) -> String {
+    let mut name = entity_name.trim();
+    while name.ends_with(')') {
+        match name.rfind('(') {
+            Some(i) if !name[..i].trim().is_empty() => name = name[..i].trim_end(),
+            _ => break,
+        }
+    }
+    let mut words: Vec<&str> = name.split_whitespace().collect();
+    // A trailing SEC state qualifier: `CORNING INC /NY`, `MATTEL INC /DE/`,
+    // `Core Scientific, Inc./tx`, `INC/RI`. Only 2-3 letters after the slash, so `A/S` stays.
+    if words.len() > 1
+        && let Some(last) = words.last().copied()
+        && let Some((head, state)) = last.strip_suffix('/').unwrap_or(last).rsplit_once('/')
+        && (2..=3).contains(&state.len())
+        && state.chars().all(|c| c.is_ascii_alphabetic())
+    {
+        words.pop();
+        if !head.is_empty() {
+            words.push(head);
+        }
+    }
+    words.join(" ")
+}
+
+/// The headline of one pageview story, with the company's cleaned name.
+fn pageview_headline(entity_name: &str, delta_pct: f64, prior_daily: f64, recent_daily: f64) -> String {
+    let direction = if delta_pct > 0.0 { "spike" } else { "drop" };
+    format!(
+        "{} Wikipedia views {} {:.0}% ({:.0}/day → {:.0}/day)",
+        display_name(entity_name), direction, delta_pct.abs(), prior_daily, recent_daily
+    )
+}
+
 /// Turn one SEC-derived entity name into the ordered, de-duplicated list of
 /// Wikipedia article titles worth trying, URL-path ready.
 ///
@@ -286,10 +328,11 @@ async fn fetch_pageviews(entities: &[(String, String)]) -> anyhow::Result<Vec<Ra
         }
 
         let direction = if views_delta_pct > 0.0 { "spike" } else { "drop" };
-        let title = format!(
-            "{} Wikipedia views {} {:.0}% ({:.0}/day → {:.0}/day)",
-            entity_name, direction, views_delta_pct.abs(), prior_daily_avg, recent_daily_avg
-        );
+        // The reader sees the cleaned name; `metadata.entity_name` below keeps
+        // the raw SEC name, because entity extraction and the search-trend
+        // signal match on it.
+        let shown_name = display_name(entity_name);
+        let title = pageview_headline(entity_name, views_delta_pct, prior_daily_avg, recent_daily_avg);
 
         let metadata = serde_json::json!({
             "entity_name": entity_name,
@@ -309,7 +352,7 @@ async fn fetch_pageviews(entities: &[(String, String)]) -> anyhow::Result<Vec<Ra
             published_at: Some(today_str.clone()),
             content_snippet: format!(
                 "Wikipedia page views for {} changed {:.0}% over the past week compared to 30-day average.",
-                entity_name, views_delta_pct
+                shown_name, views_delta_pct
             ),
             sector: "finance".to_string(),
             feed_id: pageview_feed_id(ticker, &today_str),
@@ -496,5 +539,63 @@ mod feed_id_tests {
             pageview_feed_id("BKKT", "2026-08-22"),
             pageview_feed_id("SNAP", "2026-08-22")
         );
+    }
+}
+
+#[cfg(test)]
+mod display_name_tests {
+    use super::{display_name, pageview_headline};
+
+    #[test]
+    fn the_headline_shows_the_cleaned_name() {
+        assert_eq!(
+            pageview_headline("AMKOR TECHNOLOGY, INC.  (CIK 0001047127)", 99.2, 130.0, 259.0),
+            "AMKOR TECHNOLOGY, INC. Wikipedia views spike 99% (130/day → 259/day)"
+        );
+        assert_eq!(
+            pageview_headline("KENNAMETAL INC  (KMT)", -35.0, 200.0, 130.0),
+            "KENNAMETAL INC Wikipedia views drop 35% (200/day → 130/day)"
+        );
+    }
+
+    #[test]
+    fn the_cik_suffix_and_double_space_are_dropped() {
+        assert_eq!(
+            display_name("AMKOR TECHNOLOGY, INC.  (CIK 0001047127)"),
+            "AMKOR TECHNOLOGY, INC."
+        );
+        assert_eq!(display_name("Cloudflare, Inc. (CIK 0001477333)"), "Cloudflare, Inc.");
+    }
+
+    #[test]
+    fn a_trailing_ticker_bracket_is_dropped_too() {
+        assert_eq!(display_name("KENNAMETAL INC  (KMT)"), "KENNAMETAL INC");
+        assert_eq!(display_name("Bakkt Holdings, Inc. (BKKT, BKKT-WT)"), "Bakkt Holdings, Inc.");
+    }
+
+    #[test]
+    fn a_clean_name_is_unchanged() {
+        assert_eq!(display_name("Tower Semiconductor"), "Tower Semiconductor");
+        assert_eq!(display_name("Novo Nordisk A/S"), "Novo Nordisk A/S");
+    }
+
+    #[test]
+    fn a_trailing_state_qualifier_is_dropped() {
+        assert_eq!(display_name("CITIZENS FINANCIAL GROUP INC/RI"), "CITIZENS FINANCIAL GROUP INC");
+        assert_eq!(display_name("CORNING INC /NY  (GLW)"), "CORNING INC");
+        assert_eq!(display_name("MATTEL INC /DE/  (MAT)"), "MATTEL INC");
+        assert_eq!(display_name("Core Scientific, Inc./tx  (CIK 0001839341)"), "Core Scientific, Inc.");
+    }
+
+    #[test]
+    fn a_bracket_in_the_middle_stays() {
+        assert_eq!(display_name("Foo (Holdings) Corp"), "Foo (Holdings) Corp");
+        assert_eq!(display_name("Foo (Holdings) Corp (CIK 1)"), "Foo (Holdings) Corp");
+    }
+
+    #[test]
+    fn a_name_that_is_only_a_bracket_is_kept_rather_than_emptied() {
+        assert_eq!(display_name("(CIK 0001047127)"), "(CIK 0001047127)");
+        assert_eq!(display_name("  "), "");
     }
 }
