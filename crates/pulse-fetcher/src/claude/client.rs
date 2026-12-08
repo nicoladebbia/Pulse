@@ -1424,52 +1424,86 @@ fn merge_retry_scores(
     recovered
 }
 
-/// The curation's four sector lists, joined in sector order, with every story kept once.
-/// The model sometimes lists the same input index in two lists (an AI-chip story in both
-/// `ai` and `tech`), and the input can hold the same article twice or two articles the
-/// summarizer gave the same headline; keeping every copy showed one story twice in a
-/// briefing (2026-12-01: ten tech stories twice). A story named by several lists keeps
-/// its place in the list of its own sector (a tech story in `ai` and `tech` sits with
-/// tech); when none of its lists is its sector, the first list keeps it. Indices past the
-/// input are left out here too, so they cannot use up a story's place.
+/// Most stories a curation list is topped up to: the prompt asks for 30 per sector.
+const SECTOR_TARGET: usize = 30;
+
+/// The curation's four sector lists, joined in sector order, with every story kept once
+/// and only in its own sector.
+///
+/// Three model mistakes are cleaned here:
+///  - the same input index in two lists, or twice in one (an AI-chip story in both `ai`
+///    and `tech`; 2026-12-01: ten tech stories twice), and two input rows for the same
+///    article (same link or same headline): the first copy is kept;
+///  - an index in the wrong section's list (2026-12-05: eleven Miami stories listed under
+///    `ai`, so Miami showed them twice and AI had 19; 2026-12-07: five Italy stories under
+///    `tech`, Italy 35 and Tech 25): the story is left out, since a briefing shows every
+///    story under its own sector anyway;
+///  - indices past the input: left out.
+///
+/// A list that lost stories this way is then topped up with its own sector's most
+/// important stories that no list picked, up to the length the model gave the list
+/// (at most `SECTOR_TARGET`), so one section is not left short. The model's own picks
+/// come first in each section and keep their order.
 fn unique_curated_indices(lists: [&Vec<usize>; 4], stories: &[SummarizedStory]) -> Vec<usize> {
     const NAMES: [&str; 4] = ["ai", "miami", "italy", "tech"];
-    // Indices that a list of their own sector names: skip them in every other list.
-    let in_own_list: std::collections::HashSet<usize> = NAMES
-        .iter()
-        .zip(lists.iter())
-        .flat_map(|(name, list)| {
-            list.iter()
-                .copied()
-                .filter(move |&i| stories.get(i).is_some_and(|s| s.article.sector == *name))
-        })
-        .collect();
     let mut seen_idx = std::collections::HashSet::new();
     let mut seen_url = std::collections::HashSet::new();
     let mut seen_title = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    let mut dropped = 0usize;
-    for (name, &idx) in NAMES.iter().zip(lists.iter()).flat_map(|(n, l)| l.iter().map(move |i| (n, i))) {
-        let Some(story) = stories.get(idx) else { continue };
-        if story.article.sector != *name && in_own_list.contains(&idx) {
-            dropped += 1;
-            continue;
-        }
+    // Marks `idx` as taken; false when it, its link or its headline was taken before.
+    let mut take = |idx: usize, story: &SummarizedStory| -> bool {
         let url = story.article.url.as_str();
         let title = crate::dedup::title_hash(&story.headline);
         let repeat = !seen_idx.insert(idx)
-            | (!url.is_empty() && !seen_url.insert(url))
+            | (!url.is_empty() && !seen_url.insert(url.to_string()))
             | (!story.headline.trim().is_empty() && !seen_title.insert(title));
-        if repeat {
-            dropped += 1;
-            continue;
+        !repeat
+    };
+
+    let mut blocks: Vec<Vec<usize>> = vec![Vec::new(); NAMES.len()];
+    let (mut repeated, mut wrong_section) = (0usize, 0usize);
+    for (block, (name, list)) in blocks.iter_mut().zip(NAMES.iter().zip(lists.iter())) {
+        for &idx in list.iter() {
+            let Some(story) = stories.get(idx) else { continue };
+            // A sector outside the four (none reach analyze today) is kept where listed.
+            let sector = story.article.sector.as_str();
+            if sector != *name && NAMES.contains(&sector) {
+                wrong_section += 1;
+                continue;
+            }
+            if take(idx, story) {
+                block.push(idx);
+            } else {
+                repeated += 1;
+            }
         }
-        out.push(idx);
     }
-    if dropped > 0 {
-        tracing::info!("Curation: {} repeated stories dropped (listed twice or same article)", dropped);
+
+    let mut by_importance: Vec<usize> = (0..stories.len()).collect();
+    by_importance.sort_by_key(|&i| std::cmp::Reverse(stories[i].importance_score));
+    let mut topped_up = 0usize;
+    for (block, (name, list)) in blocks.iter_mut().zip(NAMES.iter().zip(lists.iter())) {
+        let target = list.len().min(SECTOR_TARGET);
+        for &idx in &by_importance {
+            if block.len() >= target {
+                break;
+            }
+            let story = &stories[idx];
+            if story.article.sector == *name && take(idx, story) {
+                block.push(idx);
+                topped_up += 1;
+            }
+        }
     }
-    out
+
+    if repeated + wrong_section > 0 {
+        tracing::info!(
+            "Curation: {} repeated and {} wrong-section stories dropped, {} added from their own sector",
+            repeated,
+            wrong_section,
+            topped_up
+        );
+    }
+    blocks.concat()
 }
 
 /// Turn a parsed analyze response + the analyze INPUT `stories` array into an
@@ -1825,15 +1859,104 @@ mod tests {
         assert_eq!(urls, ["a", "c"]);
     }
 
-    /// A story none of whose lists is its own sector stays in the first list that names it.
+    /// A story listed only outside its own sector is left out: a briefing shows it under
+    /// its own sector anyway, where it would push that section past its size.
     #[test]
-    fn a_repeat_outside_its_sector_keeps_the_first_place() {
+    fn a_story_listed_only_in_another_section_is_left_out() {
         let input = vec![story("a", "ai", 9), story("m", "miami", 8), story("x", "italy", 7)];
         let body = r#"{"curation": {"ai": [0], "miami": [1, 2], "italy": [], "tech": [2]}}"#;
         let parsed: AnalysisResponse = serde_json::from_str(body).unwrap();
         let result = build_analysis_result(parsed, &input);
         let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
-        assert_eq!(urls, ["a", "m", "x"]);
+        assert_eq!(urls, ["a", "m"]);
+    }
+
+    /// A story whose sector is none of the four is kept in the list that names it.
+    #[test]
+    fn a_story_outside_the_four_sectors_is_kept_where_listed() {
+        let input = vec![story("a", "ai", 9), story("w", "world", 8)];
+        let body = r#"{"curation": {"ai": [0, 1], "miami": [], "italy": [], "tech": [1]}}"#;
+        let parsed: AnalysisResponse = serde_json::from_str(body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+        let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
+        assert_eq!(urls, ["a", "w"]);
+    }
+
+    /// The tester's case (2026-12-05, briefing 696): the `ai` list also named Miami stories
+    /// that the `miami` list already had, so Miami showed them twice and AI was short. Each
+    /// Miami story is kept once, and AI is filled with its own most important stories
+    /// that no list picked, after the model's picks, up to the length of the model's list.
+    #[test]
+    fn wrong_section_picks_are_dropped_and_the_section_is_topped_up() {
+        let input = vec![
+            story("a1", "ai", 5),
+            story("m1", "miami", 9),
+            story("m2", "miami", 8),
+            story("a2", "ai", 3),
+            story("a3", "ai", 7),
+            story("a4", "ai", 1),
+            story("t1", "tech", 6),
+        ];
+        let body = r#"{"curation": {"ai": [0, 1, 2], "miami": [1, 2], "italy": [], "tech": [6]}}"#;
+        let parsed: AnalysisResponse = serde_json::from_str(body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+        let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
+        // ai: its one real pick, then a3 (7) and a2 (3) by importance; a4 is past the
+        // three the model asked for.
+        assert_eq!(urls, ["a1", "a3", "a2", "m1", "m2", "t1"]);
+    }
+
+    /// Topping up never brings back a repeat: a story whose link or headline is already
+    /// in the briefing is passed over.
+    #[test]
+    fn top_up_skips_stories_already_in_the_briefing() {
+        let mut same_headline = story("t3", "tech", 9);
+        same_headline.headline = "h-t1".into();
+        let input = vec![
+            story("t1", "tech", 5),
+            story("t1", "tech", 8), // same link as [0]
+            same_headline,          // same headline as [0]
+            story("t2", "tech", 2),
+            story("i1", "italy", 4),
+        ];
+        let body = r#"{"curation": {"ai": [], "miami": [], "italy": [], "tech": [0, 4]}}"#;
+        let parsed: AnalysisResponse = serde_json::from_str(body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+        let urls: Vec<&str> = result.curated_stories.iter().map(|s| s.article.url.as_str()).collect();
+        assert_eq!(urls, ["t1", "t2"]);
+    }
+
+    /// A list with no mistakes is taken as the model gave it: no story is added, even
+    /// when the sector has more, and a list longer than the target is not cut.
+    #[test]
+    fn a_clean_list_is_not_topped_up() {
+        let mut input: Vec<SummarizedStory> = (0..35).map(|i| story(&format!("i{i}"), "italy", i)).collect();
+        input.push(story("a", "ai", 1));
+        input.push(story("b", "ai", 9));
+        let italy: Vec<usize> = (0..33).collect();
+        let body = format!(
+            r#"{{"curation": {{"ai": [35], "miami": [], "italy": {italy:?}, "tech": []}}}}"#
+        );
+        let parsed: AnalysisResponse = serde_json::from_str(&body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+        let sectors: Vec<&str> = result.curated_stories.iter().map(|s| s.article.sector.as_str()).collect();
+        assert_eq!(sectors.iter().filter(|s| **s == "ai").count(), 1);
+        assert_eq!(sectors.iter().filter(|s| **s == "italy").count(), 33);
+        assert_eq!(result.curated_stories[0].article.url, "a");
+    }
+
+    /// A top-up stops at `SECTOR_TARGET` even when the model's list was longer.
+    #[test]
+    fn top_up_stops_at_the_sector_target() {
+        let mut input: Vec<SummarizedStory> = (0..40).map(|i| story(&format!("t{i}"), "tech", i)).collect();
+        input.push(story("x", "italy", 1));
+        // 35 entries, all of them the Italy story: tech gets SECTOR_TARGET of its own.
+        let tech = vec![40usize; 35];
+        let body = format!(r#"{{"curation": {{"ai": [], "miami": [], "italy": [], "tech": {tech:?}}}}}"#);
+        let parsed: AnalysisResponse = serde_json::from_str(&body).unwrap();
+        let result = build_analysis_result(parsed, &input);
+        assert_eq!(result.curated_stories.len(), SECTOR_TARGET);
+        assert_eq!(result.curated_stories[0].article.url, "t39");
     }
 
     /// The curation prompt asks for each story once and one story per event.
