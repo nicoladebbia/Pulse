@@ -137,6 +137,10 @@ human click, or `cliclick`.
 
 ## Gotchas
 
+- `cdp.mjs` runs Chrome for Testing (installed once in `~/.cache/puppeteer`; `CHROME_PATH`
+  overrides), never the installed Google Chrome app: every killed run of that app leaves a
+  full copy of it in `/private/var/folders/.../X/com.google.Chrome.code_sign_clone`. Ad-hoc
+  scripts must not launch `/Applications/Google Chrome.app` either.
 - Chrome's one-shot `--headless --screenshot=…` often writes the PNG and then never
   exits, hanging the call. `cdp.mjs` manages Chrome's lifecycle instead — prefer it.
 - Kill the dev server by pattern, not name: the process is

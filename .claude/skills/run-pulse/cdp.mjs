@@ -18,18 +18,19 @@
 //
 // Exit code is non-zero if the page logged a console error or threw.
 
-import { spawn } from 'node:child_process';
-import { writeFileSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
+import { writeFileSync, mkdtempSync, rmSync, existsSync, readdirSync } from 'node:fs';
+import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
 
-const CHROME_CANDIDATES = [
-	'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-	'/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-	'/Applications/Chromium.app/Contents/MacOS/Chromium',
-	'/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-];
+// The installed Google Chrome app is deliberately not used: each time it is killed (as this
+// script does when it ends) it leaves a full copy of itself in
+// /private/var/folders/.../X/com.google.Chrome.code_sign_clone, and runs like these left 166 of
+// them on 2026-12-01. Chrome for Testing leaves nothing; it is installed once in
+// ~/.cache/puppeteer when missing. CHROME_PATH overrides the choice.
+const CFT_CACHE = process.env.PUPPETEER_CACHE_DIR || join(homedir(), '.cache', 'puppeteer');
+const CFT_BINARY = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
 
 function parseArgs(argv) {
 	// `steps` preserves the ORDER of --click/--eval as given. Running all clicks first
@@ -65,12 +66,30 @@ const freePort = () =>
 		});
 	});
 
-async function findChrome() {
-	const { access } = await import('node:fs/promises');
-	for (const c of CHROME_CANDIDATES) {
-		try { await access(c); return c; } catch {}
+// The newest Chrome for Testing under CFT_CACHE/chrome, or null.
+function cachedChromeForTesting() {
+	const root = join(CFT_CACHE, 'chrome');
+	if (!existsSync(root)) return null;
+	const found = readdirSync(root)
+		.map((v) => join(root, v, `chrome-mac-${process.arch === 'arm64' ? 'arm64' : 'x64'}`, CFT_BINARY))
+		.filter((p) => existsSync(p))
+		.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+	return found.at(-1) ?? null;
+}
+
+function findChrome() {
+	if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+	let found = cachedChromeForTesting();
+	if (!found) {
+		console.error(`installing Chrome for Testing in ${CFT_CACHE} (once, ~250 MB) ...`);
+		const r = spawnSync('npx', ['--yes', '@puppeteer/browsers', 'install', 'chrome@stable', '--path', CFT_CACHE], {
+			stdio: ['ignore', 'ignore', 'inherit'],
+		});
+		if (r.status !== 0) throw new Error('could not install Chrome for Testing (set CHROME_PATH to a Chromium build)');
+		found = cachedChromeForTesting();
 	}
-	throw new Error('no Chromium-family browser found in /Applications');
+	if (!found) throw new Error(`Chrome for Testing not found under ${CFT_CACHE}`);
+	return found;
 }
 
 async function waitForCdp(port, deadline) {
@@ -91,7 +110,7 @@ async function waitForCdp(port, deadline) {
 const opts = parseArgs(process.argv.slice(2));
 const deadline = Date.now() + opts.timeout;
 const [w, h] = opts.viewport.split('x').map(Number);
-const chrome = await findChrome();
+const chrome = findChrome();
 const port = await freePort();
 const profile = mkdtempSync(join(tmpdir(), 'pulse-cdp-'));
 
