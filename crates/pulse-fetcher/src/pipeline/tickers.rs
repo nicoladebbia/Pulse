@@ -520,9 +520,10 @@ fn plain_words(name: &str) -> Vec<String> {
 /// Re-check every name-contains row (0.6) not yet checked under the current rules: keep it
 /// unless `contains_row_wrong` shows it wrong, then move it to the ticker the rules now give,
 /// or drop it. Each row
-/// is stamped `last_verified` so it is checked once. Canonical groups that held a moved or
-/// dropped entity get their ticker picked again (NULL when no linked entity has one left),
-/// and their cross-signal rows follow, so the old ticker stops collecting their signals.
+/// is stamped `last_verified` so it is checked once. A canonical group that held a moved or
+/// dropped entity gets its ticker picked again only when none of its entities holds that
+/// ticker any more (NULL when none has one left), and its cross-signal rows follow, so the
+/// old ticker stops collecting their signals.
 /// Returns (moved, dropped).
 pub(crate) fn recheck_contains_matches(
     conn: &rusqlite::Connection,
@@ -582,12 +583,32 @@ pub(crate) fn recheck_contains_matches(
             )?;
             continue;
         };
+        // The group keeps its ticker while any of its entities still holds it: one member
+        // moving off a wrong guess says nothing about the others (re-picking the whole group
+        // moved EOSE to its rights EOSER and PTAC to its warrants PTACW).
+        let still_held: bool = conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM entity_canonical c
+                JOIN entities e ON e.canonical_id = c.id
+                JOIN entity_tickers et ON et.entity_id = e.id AND et.ticker = c.ticker
+                WHERE c.id = ?1)",
+            [cid],
+            |r| r.get(0),
+        )?;
+        if still_held {
+            continue;
+        }
+        // Its ticker is gone: pick again. A confidence tie goes to the ticker more of the group
+        // holds, then the shorter one (common stock before its units, warrants and rights),
+        // never to the row this pass just stamped.
         conn.execute(
             "UPDATE entity_canonical SET ticker = (
                 SELECT et.ticker FROM entity_tickers et
                 JOIN entities e ON e.id = et.entity_id
                 WHERE e.canonical_id = ?1
-                ORDER BY et.confidence DESC, et.is_public DESC, et.last_verified DESC
+                GROUP BY et.ticker
+                ORDER BY MAX(et.confidence) DESC, MAX(et.is_public) DESC, COUNT(*) DESC,
+                         length(et.ticker) ASC, et.ticker ASC
                 LIMIT 1
              ) WHERE id = ?1",
             [cid],
@@ -1100,6 +1121,54 @@ mod ticker_match_tests {
             .unwrap();
         assert_eq!(unverified, 0);
         assert_eq!(recheck_contains_matches(&conn, &index).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn recheck_keeps_a_group_on_its_real_stock() {
+        let conn = db();
+        let mut map = sec();
+        map.insert("patriot corp warrants".into(), ("PTACW".into(), "1990001".into()));
+        let index = SecIndex::new(&map);
+        conn.execute_batch(
+            "INSERT INTO entity_canonical VALUES (20, 'EOSE'), (21, 'TBBK');
+             INSERT INTO entities VALUES
+                (30, 'Eos Energy Enterprises', 20), (31, 'Eos Energy Enterprises, Inc.  (CIK 0001805077)', 20),
+                (32, 'Seneca Bancorp, Inc.  (SNNF)', 20),
+                (40, 'Patriot Corp', 21), (41, 'Patriot Corp  (PTACW)', 21);
+             INSERT INTO entity_tickers (entity_id, ticker, cik, confidence, last_verified) VALUES
+                (30, 'EOSE', '1805077', 0.95, NULL),
+                (31, 'EOSER', '1805077', 0.98, '2026-01-01 00:00:00'),
+                (32, 'EOSE', '1805077', 0.6, NULL),
+                (40, 'PTAC', '1990001', 0.95, NULL),
+                (41, 'TBBK', '1295401', 0.6, NULL);
+             INSERT INTO cross_signals (entity_id, ticker) VALUES
+                (30, 'EOSE'), (32, 'EOSE'), (40, 'TBBK'), (41, 'TBBK');",
+        )
+        .unwrap();
+        recheck_contains_matches(&conn, &index).unwrap();
+        let canon = |id: i64| -> Option<String> {
+            conn.query_row("SELECT ticker FROM entity_canonical WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        let signal = |e: i64| -> Option<String> {
+            conn.query_row("SELECT ticker FROM cross_signals WHERE entity_id = ?1", [e], |r| r.get(0)).unwrap()
+        };
+        // A member moving off a wrong guess leaves the group on EOSE, which another member
+        // still holds; an older 0.98 row for the rights (EOSER) does not take over.
+        let moved: String = conn
+            .query_row("SELECT ticker FROM entity_tickers WHERE entity_id = 32", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(moved, "SNNF");
+        assert_eq!(canon(20).as_deref(), Some("EOSE"));
+        assert_eq!(signal(30).as_deref(), Some("EOSE"));
+        // The group's ticker is gone: the common stock beats the warrants this pass just
+        // stamped at the same confidence.
+        let warrant: String = conn
+            .query_row("SELECT ticker FROM entity_tickers WHERE entity_id = 41", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(warrant, "PTACW");
+        assert_eq!(canon(21).as_deref(), Some("PTAC"));
+        assert_eq!(signal(40).as_deref(), Some("PTAC"));
+        assert_eq!(signal(41).as_deref(), Some("PTAC"));
     }
 
     #[test]
