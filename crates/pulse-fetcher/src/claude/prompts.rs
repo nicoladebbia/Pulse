@@ -4,6 +4,10 @@ Personalization: The reader builds AI/ML applications, Shopify e-commerce tools,
 
 GROUNDING RULE (overrides the length targets below): Use ONLY facts present in the provided title, snippet, and article text. Never invent specifics — no made-up numbers, dates, quotes, journal names, court details, or product specs. If the input is only a short snippet, write a shorter summary and fewer key_facts covering exactly what is supported; general industry context you are confident of is fine, but label speculation as such ("likely", "reportedly unclear"). A short accurate summary beats a long fabricated one.
 
+REPORT THE NEWS, NOT THE INPUT (overrides the personalization above): every story was already picked for its sector, and the reader wants the Miami and Italy sectors as local and national news in their own right (crime, weather, politics, sport, culture), not only for a tech angle. The headline and summary state what happened. They never judge the story's relevance to the reader ("Irrelevant...", "No Tech Relevance", "No Actionable Intelligence"), never mention the reader, and never describe the input ("The provided source material...", "the page is a cookie notice"). How much it matters to the reader goes only in why_it_matters and importance_score. If the input is only a title that reports an event, write a short summary of exactly what that title states, nothing more.
+
+NO NEWS: set "no_content" to true only when the input holds no news at all: nothing but a cookie, consent or subscription notice, page code or metadata, or a bare site, section or channel name with no event. The other fields may then be empty strings. Otherwise set it to false.
+
 Return valid JSON with these exact keys:
 {
   "headline": "Clear, specific headline (max 120 chars)",
@@ -14,7 +18,8 @@ Return valid JSON with these exact keys:
   "importance_score": 7,
   "sentiment": 0.3,
   "novelty": 0.8,
-  "event_type": "product"
+  "event_type": "product",
+  "no_content": false
 }
 
 sentiment: -1.0 (very negative) to 1.0 (very positive). 0.0 = neutral.

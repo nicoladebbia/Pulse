@@ -304,17 +304,20 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
         articles_to_summarize.len(), grounded_count);
     let outcome = crate::claude::summarize_stories(&articles_to_summarize, Some(&progress), db_path).await?;
     let summarize_failure = outcome.failure;
+    let non_stories = outcome.dropped as i64;
     let summaries = outcome.stories;
     let summarized_hashes = crate::candidates::url_hashes(summaries.iter().map(|s| s.article.url.as_str()));
     let sum_count = summaries.len() as i64;
-    let sum_failed = articles_to_summarize.len() as i64 - sum_count;
+    // A non-story dropped by `claude::non_story` was answered, not failed: it stays out
+    // of `pipeline_health.summary_failures` and out of the degraded alert below.
+    let sum_failed = articles_to_summarize.len() as i64 - sum_count - non_stories;
     // No hardcoded log_usage here — GroqClient now logs each summarize_story call
     // with REAL token counts from the API response.
 
     if sum_failed > 0 {
-        tracing::warn!("Summarized {}/{} stories ({} failed)", sum_count, articles_to_summarize.len(), sum_failed);
+        tracing::warn!("Summarized {}/{} stories ({} failed, {} dropped as non-stories)", sum_count, articles_to_summarize.len(), sum_failed, non_stories);
     } else {
-        tracing::info!("Summarized all {} stories successfully", sum_count);
+        tracing::info!("Summarized {}/{} stories ({} dropped as non-stories)", sum_count, articles_to_summarize.len(), non_stories);
     }
 
     // Bail if NEWS is empty — not just when both news AND financial are empty.
@@ -336,12 +339,7 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
         anyhow::bail!(
             "No news stories could be summarized. {} Aborting so a later slot retries \
              instead of storing a news-empty briefing.",
-            summarize_failure
-                .as_deref()
-                .map(|f| format!("{f}."))
-                .unwrap_or_else(|| "No per-story errors were recorded, which is itself \
-                     unexpected — check fetch-stdout.log for the upstream error."
-                    .to_string())
+            no_news_reason(summarize_failure.as_deref(), non_stories)
         );
     }
 
@@ -351,13 +349,7 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
     // returns Ok and fails silently — the same class of bug as the June 2026
     // incident, just narrower. Threshold: <50% of attempted summaries succeeded.
     let attempted = articles_to_summarize.len() as i64;
-    if attempted > 0 && sum_count * 2 < attempted {
-        let msg = format!(
-            "Only {}/{} news stories summarized. Briefing is degraded. {}",
-            sum_count,
-            attempted,
-            summarize_failure.as_deref().unwrap_or("No per-story errors were recorded.")
-        );
+    if let Some(msg) = degraded_summary_alert(attempted, sum_count, non_stories, summarize_failure.as_deref()) {
         tracing::error!("{}", msg);
         notify_degraded(&msg);
     }
@@ -983,6 +975,57 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
 
 
 
+
+/// Why no news story came out of summarization, for the abort message: the observed
+/// upstream error, and how many answers were dropped as non-stories
+/// (`claude::non_story`), so an all-dropped run is not reported as a mystery.
+fn no_news_reason(failure: Option<&str>, non_stories: i64) -> String {
+    match (failure, non_stories) {
+        (Some(f), 0) => format!("{f}."),
+        (Some(f), n) => format!("{f}. The other {n} came back as non-stories and were dropped."),
+        (None, n) if n > 0 => format!(
+            "All {n} answers were non-stories (no article in the source, or only a relevance \
+             verdict) and were dropped."
+        ),
+        (None, _) => "No per-story errors were recorded, which is itself unexpected — check \
+                      fetch-stdout.log for the upstream error."
+            .to_string(),
+    }
+}
+
+/// Below this many attempted stories the share of non-stories raises no alert.
+const NON_STORY_ALERT_MIN_ATTEMPTED: i64 = 20;
+
+/// The DEGRADED alert after summarization, if one is due.
+///
+/// Fires when fewer than half the attempted stories were answered at all (the
+/// summarizer is failing), counting a dropped non-story as answered: a day with many
+/// cookie walls is not an outage. Also fires when more than a third of the answers were
+/// dropped as non-stories, which is far above the worst briefing seen before the drop
+/// existed (about 15 of 130) and would mean the summarizer, or the screen, is throwing
+/// away real news.
+fn degraded_summary_alert(attempted: i64, kept: i64, non_stories: i64, failure: Option<&str>) -> Option<String> {
+    if attempted <= 0 {
+        return None;
+    }
+    if (kept + non_stories) * 2 < attempted {
+        return Some(format!(
+            "Only {}/{} news stories summarized. Briefing is degraded. {}",
+            kept,
+            attempted,
+            failure.unwrap_or("No per-story errors were recorded.")
+        ));
+    }
+    // A small run (a retry of a few stories) is not judged on its share: one drop in
+    // two would read as a gutted briefing.
+    if attempted >= NON_STORY_ALERT_MIN_ATTEMPTED && non_stories * 3 > attempted {
+        return Some(format!(
+            "{non_stories} of {attempted} news summaries were dropped as non-stories (no article \
+             in the source, or only a relevance verdict). Briefing is thin; check the summarizer."
+        ));
+    }
+    None
+}
 
 async fn generate_freedoms_summary(curated: &[(&str, &crate::claude::SummarizedStory)], db_path: &Path) -> anyhow::Result<String> {
     let api_key = pulse_llm::api_key("GROQ_API_KEY")
@@ -2025,7 +2068,7 @@ pub async fn run_freedoms(db_path: &Path) -> anyhow::Result<()> {
         tracing::warn!("Freedoms: some summaries failed — {}", why);
     }
     let summaries = outcome.stories;
-    tracing::info!("Freedoms: {} summaries", summaries.len());
+    tracing::info!("Freedoms: {} summaries ({} dropped as non-stories)", summaries.len(), outcome.dropped);
 
     // Phase 4: Curate with freedoms prompt
     tracing::info!("Freedoms: Curating...");
@@ -3431,5 +3474,40 @@ mod freedoms_curation_parse_tests {
     #[test]
     fn truncated_json_is_an_error() {
         assert!(parse_freedoms_curation(r#"{"curation":{"time":[{"id":1,"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod summary_accounting_tests {
+    use super::{degraded_summary_alert, no_news_reason};
+
+    #[test]
+    fn dropped_non_stories_do_not_raise_the_degraded_alert() {
+        // 130 attempted, 112 kept, 18 dropped (a heavy cookie-wall day): fine.
+        assert_eq!(degraded_summary_alert(130, 112, 18, None), None);
+        // A real outage still alerts, with the observed cause.
+        let msg = degraded_summary_alert(130, 40, 5, Some("85/130 failed")).expect("alert");
+        assert!(msg.starts_with("Only 40/130 news stories summarized. Briefing is degraded."), "{msg}");
+        assert!(msg.ends_with("85/130 failed"), "{msg}");
+        assert_eq!(degraded_summary_alert(0, 0, 0, None), None);
+    }
+
+    #[test]
+    fn dropping_too_many_raises_its_own_alert() {
+        let msg = degraded_summary_alert(120, 75, 45, None).expect("alert");
+        assert!(msg.starts_with("45 of 120 news summaries were dropped as non-stories"), "{msg}");
+        // Exactly a third is still fine.
+        assert_eq!(degraded_summary_alert(120, 80, 40, None), None);
+        // A tiny run is not judged on its share.
+        assert_eq!(degraded_summary_alert(2, 1, 1, None), None);
+        assert_eq!(degraded_summary_alert(19, 9, 10, None), None);
+    }
+
+    #[test]
+    fn the_abort_message_names_the_drops() {
+        assert_eq!(no_news_reason(Some("3/3 failed"), 0), "3/3 failed.");
+        assert!(no_news_reason(Some("3/5 failed"), 2).contains("The other 2 came back as non-stories"));
+        assert!(no_news_reason(None, 4).starts_with("All 4 answers were non-stories"));
+        assert!(no_news_reason(None, 0).starts_with("No per-story errors were recorded"));
     }
 }

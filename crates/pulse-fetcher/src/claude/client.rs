@@ -437,6 +437,17 @@ fn strip_trailing_label(text: &str) -> String {
 }
 
 
+/// True when a summary answer is the model's `"no_content": true` (see
+/// `SUMMARY_SYSTEM`). Read from the raw JSON so an answer that leaves the other
+/// fields out is still understood, instead of failing the typed parse and being
+/// retried as an error.
+fn says_no_content(json_str: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json_str)
+        .ok()
+        .and_then(|v| v.get("no_content").and_then(|f| f.as_bool()))
+        .unwrap_or(false)
+}
+
 #[derive(Deserialize, Default)]
 struct AnalysisResponse {
     // Every field tolerant: the 70B model intermittently omits one (observed:
@@ -1005,7 +1016,10 @@ impl GroqClient {
         anyhow::bail!("Anthropic API: max retries exceeded (last error: {})", last_err.unwrap_or_else(|| "unknown".into()))
     }
 
-    pub async fn summarize_story(&self, article: &RawArticle) -> anyhow::Result<SummarizedStory> {
+    /// `Ok(None)` when the model answers `"no_content": true`: the input held no news
+    /// (only a cookie wall, page code or a bare site name). That is a finding about the
+    /// source, not a failure, so it is not an `Err`.
+    pub async fn summarize_story(&self, article: &RawArticle) -> anyhow::Result<Option<SummarizedStory>> {
         let system = super::prompts::SUMMARY_SYSTEM;
         let user_msg = format!(
             "Source: {}\nTitle: {}\nURL: {}\nSnippet: {}\nSector: {}\n\nReturn valid JSON.",
@@ -1030,9 +1044,12 @@ impl GroqClient {
             };
 
             let json_str = extract_json(&text);
+            if says_no_content(&json_str) {
+                return Ok(None);
+            }
             match serde_json::from_str::<SummaryResponse>(&json_str) {
                 Ok(parsed) => {
-                    return Ok(parsed.into_story(article));
+                    return Ok(Some(parsed.into_story(article)));
                 }
                 Err(e) => {
                     // Try lenient parse: fill missing fields with defaults
@@ -1044,7 +1061,7 @@ impl GroqClient {
                             obj.entry("event_type").or_insert(serde_json::json!("development"));
                             obj.entry("what_to_watch").or_insert(serde_json::json!(""));
                             if let Ok(parsed) = serde_json::from_value::<SummaryResponse>(val) {
-                                return Ok(parsed.into_story(article));
+                                return Ok(Some(parsed.into_story(article)));
                             }
                         }
                     last_err = Some(e.into());
@@ -1710,6 +1727,21 @@ mod tests {
     fn lenient_analysis_rejects_non_json_and_empty_bodies() {
         assert!(parse_analysis_lenient("not json").is_none());
         assert!(parse_analysis_lenient("{}").is_none());
+    }
+
+    #[test]
+    fn a_no_content_answer_is_read_even_without_the_other_fields() {
+        // The bare answer, which the typed parse would reject for missing fields.
+        assert!(says_no_content(&extract_json(r#"Here you go: {"no_content": true}"#)));
+        assert!(says_no_content(r#"{"headline": "", "summary": "", "no_content": true}"#));
+        // A normal answer, with the flag false or left out, is a story.
+        assert!(!says_no_content(r#"{"headline": "Fire in Doral", "no_content": false}"#));
+        assert!(!says_no_content(r#"{"headline": "Fire in Doral"}"#));
+        // Only a real boolean counts; anything else is read as a story.
+        assert!(!says_no_content(r#"{"headline": "x", "no_content": "true"}"#));
+        assert!(!says_no_content("not json"));
+        // The prompt must keep asking for the flag this reads.
+        assert!(super::super::prompts::SUMMARY_SYSTEM.contains(r#""no_content": false"#));
     }
 
     use super::*;
