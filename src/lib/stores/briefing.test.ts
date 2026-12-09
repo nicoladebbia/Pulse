@@ -7,7 +7,8 @@ import {
 	getFeaturedFromList,
 	getCompactFromList,
 	resolveExpandedStory,
-	needsStoryFetch
+	needsStoryFetch,
+	groupRepeatedFilings
 } from './briefing';
 
 /**
@@ -212,5 +213,73 @@ describe('needsStoryFetch', () => {
 
 	it('is false when nothing is expanded', () => {
 		expect(needsStoryFetch(null, [], null, null)).toBe(false);
+	});
+});
+
+describe('groupRepeatedFilings', () => {
+	const TVAM = 'Tennessee Valley Asset Management Partners filed 13F-HR/A with SEC';
+
+	it('folds one filer repeating the same filing into one line', () => {
+		// Briefing 706: twelve amendments, one title, a different accession URL each.
+		const repeats = Array.from({ length: 12 }, (_, i) =>
+			filing({ id: 200 + i, headline: TVAM, source_name: 'SEC EDGAR', original_url: `https://sec.gov/a/${i}` })
+		);
+		const groups = groupRepeatedFilings(repeats);
+		expect(groups).toHaveLength(1);
+		expect(groups[0].headline).toBe(TVAM);
+		expect(groups[0].items).toHaveLength(12);
+		// Newest stored copy first: it is what a click opens.
+		expect(groups[0].items[0].id).toBe(211);
+	});
+
+	it('keeps different filers apart and keeps first-seen order', () => {
+		const groups = groupRepeatedFilings([
+			filing({ id: 1, headline: 'B Corp filed 10-K with SEC', source_name: 'SEC EDGAR' }),
+			filing({ id: 2, headline: TVAM, source_name: 'SEC EDGAR' }),
+			filing({ id: 3, headline: 'B Corp filed 10-K with SEC', source_name: 'SEC EDGAR' }),
+			filing({ id: 4, headline: 'C Inc filed 10-K with SEC', source_name: 'SEC EDGAR' })
+		]);
+		expect(groups.map(g => [g.headline, g.items.length])).toEqual([
+			['B Corp filed 10-K with SEC', 2],
+			[TVAM, 1],
+			['C Inc filed 10-K with SEC', 1]
+		]);
+	});
+
+	it('does not fold the same words from two different sources', () => {
+		const groups = groupRepeatedFilings([
+			filing({ id: 1, headline: 'Same words', source_name: 'FEC' }),
+			filing({ id: 2, headline: 'Same words', source_name: 'Senate LDA' })
+		]);
+		expect(groups).toHaveLength(2);
+	});
+
+	it('ignores case and surrounding spaces in the headline', () => {
+		const groups = groupRepeatedFilings([
+			filing({ id: 1, headline: TVAM, source_name: 'SEC EDGAR' }),
+			filing({ id: 2, headline: ` ${TVAM.toUpperCase()} `, source_name: 'SEC EDGAR' })
+		]);
+		expect(groups).toHaveLength(1);
+	});
+
+	it('never folds filings with an empty headline', () => {
+		const groups = groupRepeatedFilings([
+			filing({ id: 1, headline: '', source_name: 'SEC EDGAR' }),
+			filing({ id: 2, headline: '  ', source_name: 'SEC EDGAR' })
+		]);
+		expect(groups).toHaveLength(2);
+	});
+
+	it('loses no filing', () => {
+		const all = Array.from({ length: 51 }, (_, i) =>
+			filing({ id: i, headline: i < 12 ? TVAM : `Filer ${i % 20} filed 4 with SEC`, source_name: 'SEC EDGAR' })
+		);
+		const groups = groupRepeatedFilings(all);
+		expect(groups.reduce((n, g) => n + g.items.length, 0)).toBe(51);
+		expect(new Set(groups.flatMap(g => g.items.map(s => s.id))).size).toBe(51);
+	});
+
+	it('returns nothing for no filings', () => {
+		expect(groupRepeatedFilings([])).toEqual([]);
 	});
 });

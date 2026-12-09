@@ -113,6 +113,9 @@ const mockStories: Story[] = [
 		['Federal Register', 'Notice of proposed rulemaking on data center emissions'],
 		['USASpending', 'Contract award for cloud infrastructure modernization'],
 		['Google Patents', 'Patent granted: distributed inference scheduling'],
+		// One filer repeating one amendment under new accession numbers: the archive
+		// digest folds these four into one line with a ×4 badge.
+		...Array.from({ length: 4 }, () => ['SEC EDGAR', 'Riverside Holdings Partners filed 13F-HR/A with SEC']),
 	].map(([source, headline], i): Story => ({
 		id: 100 + i, briefing_id: 1, sector: 'finance',
 		headline,
