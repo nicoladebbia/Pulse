@@ -290,7 +290,7 @@
 							<button
 								class="w-full flex items-center justify-between gap-3 px-3 py-2 text-left
 									hover:bg-bg-card-hover transition-colors"
-								onclick={() => expandedFilingSource = open ? null : source}
+								onclick={() => { expandedFilingSource = open ? null : source; expandedRepeatId = null; }}
 								aria-expanded={open}
 							>
 								<span class="text-xs text-text-secondary truncate">{source}</span>
@@ -320,6 +320,7 @@
 														onclick={() => expandedRepeatId = copiesOpen ? null : newest.id}
 														aria-expanded={copiesOpen}
 														title="{g.items.length} copies of this filing"
+														aria-label="Show the {g.items.length} copies of this filing"
 													>
 														×{g.items.length}
 													</button>
