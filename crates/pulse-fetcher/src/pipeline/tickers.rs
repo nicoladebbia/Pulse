@@ -487,12 +487,24 @@ fn contains_row_wrong(name: &str, old_ticker: &str, old_cik: Option<&str>, sec: 
         if !placed.is_empty() {
             return !old_cik.is_some_and(|c| placed.iter().any(|own_cik| *own_cik == c));
         }
-        // None of its own tickers is in the list: same filer only if the row's ticker is
-        // SEC's title for this very name.
-        return !sec.by_ticker.get(old_ticker).is_some_and(|(title, _)| {
-            let bare = bare_name(name);
-            *title == bare || strip_suffixes(title) == strip_suffixes(&bare)
-        });
+        // None of its own tickers is in the list. Still the same filer when the row's CIK is
+        // the one SEC gives this very name: the cached list keeps one ticker per title and
+        // which one (ACGC, ACGCU or ACGCW) changes from download to download.
+        let bare = bare_name(name);
+        let title_cik = sec
+            .names
+            .get(&bare)
+            .or_else(|| sec.stripped.get(strip_suffixes(&bare)))
+            .map(|(_, c)| c.as_str());
+        if old_cik.is_some_and(|c| Some(c.trim_start_matches('0')) == title_cik.map(|t| t.trim_start_matches('0'))) {
+            return false;
+        }
+        // Otherwise same filer only if the row's ticker is SEC's title for this very name; a
+        // ticker the list cannot place is left alone, as below.
+        return match sec.by_ticker.get(old_ticker) {
+            Some((title, _)) => *title != bare && strip_suffixes(title) != strip_suffixes(&bare),
+            None => false,
+        };
     }
     match sec.by_ticker.get(old_ticker) {
         // Punctuation is ignored here: rows from the older substring matcher ("10x genomics"
@@ -519,13 +531,29 @@ fn plain_words(name: &str) -> Vec<String> {
 
 /// Re-check every name-contains row (0.6) not yet checked under the current rules: keep it
 /// unless `contains_row_wrong` shows it wrong, then move it to the ticker the rules now give,
-/// or drop it. Each row
-/// is stamped `last_verified` so it is checked once. A canonical group that held a moved or
-/// dropped entity gets its ticker picked again only when none of its entities holds that
-/// ticker any more (NULL when none has one left), and its cross-signal rows follow, so the
-/// old ticker stops collecting their signals.
+/// or drop it. Each row is stamped `last_verified` so it is checked once.
+/// A canonical group that held a moved or dropped entity:
+/// - while another of its entities still holds the group's ticker, the group stays on it and
+///   the moved entity leaves the group when it is not the same filer (its new CIK differs, or
+///   it has no ticker left), so its mentions stop adding up under the group's ticker; the next
+///   `resolve_entities` files it by its new CIK;
+/// - otherwise the group's ticker and CIK are picked again (NULL when none is left) and its
+///   cross-signal rows follow, so the old ticker stops collecting their signals.
+///
+/// All of it is one transaction: a row is never stamped checked while its group still points
+/// at the old ticker.
 /// Returns (moved, dropped).
 pub(crate) fn recheck_contains_matches(
+    conn: &rusqlite::Connection,
+    sec: &SecIndex,
+) -> anyhow::Result<(usize, usize)> {
+    let tx = conn.unchecked_transaction()?;
+    let result = recheck_contains_matches_in(conn, sec)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn recheck_contains_matches_in(
     conn: &rusqlite::Connection,
     sec: &SecIndex,
 ) -> anyhow::Result<(usize, usize)> {
@@ -596,14 +624,34 @@ pub(crate) fn recheck_contains_matches(
             |r| r.get(0),
         )?;
         if still_held {
+            // Its group is another filer's when the entity's own CIK now differs from the CIK
+            // of the rows holding the group's ticker (or it has no ticker left). The group's
+            // own cross-signal rows keep its ticker: they are the group's, not this entity's.
+            let other_filer: bool = conn.query_row(
+                "SELECT NOT EXISTS (
+                    SELECT 1 FROM entity_canonical c
+                    JOIN entities e ON e.canonical_id = c.id AND e.id != ?2
+                    JOIN entity_tickers et ON et.entity_id = e.id AND et.ticker = c.ticker
+                    JOIN entity_tickers mine ON mine.entity_id = ?2
+                    WHERE c.id = ?1
+                      AND ltrim(COALESCE(et.cik, ''), '0') = ltrim(COALESCE(mine.cik, ''), '0')
+                      AND COALESCE(mine.cik, '') != '')",
+                rusqlite::params![cid, entity_id],
+                |r| r.get(0),
+            )?;
+            if other_filer {
+                conn.execute("UPDATE entities SET canonical_id = NULL WHERE id = ?1", [entity_id])?;
+            }
             continue;
         }
         // Its ticker is gone: pick again. A confidence tie goes to the ticker more of the group
         // holds, then the shorter one (common stock before its units, warrants and rights),
         // never to the row this pass just stamped.
+        // The CIK follows the ticker: a stale CIK would let `resolve_entities` file the old
+        // ticker's next entity into this group (it matches groups by CIK first).
         conn.execute(
-            "UPDATE entity_canonical SET ticker = (
-                SELECT et.ticker FROM entity_tickers et
+            "UPDATE entity_canonical SET (ticker, cik) = (
+                SELECT et.ticker, MAX(NULLIF(et.cik, '')) FROM entity_tickers et
                 JOIN entities e ON e.id = et.entity_id
                 WHERE e.canonical_id = ?1
                 GROUP BY et.ticker
@@ -1059,13 +1107,13 @@ mod ticker_match_tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT, canonical_id INTEGER);
-             CREATE TABLE entity_canonical (id INTEGER PRIMARY KEY, ticker TEXT);
+             CREATE TABLE entity_canonical (id INTEGER PRIMARY KEY, ticker TEXT, cik TEXT);
              CREATE TABLE entity_tickers (
                 entity_id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, exchange TEXT, cik TEXT,
                 is_public INTEGER DEFAULT 1, confidence REAL DEFAULT 1.0, last_verified TEXT,
                 created_at TEXT DEFAULT (datetime('now')));
              CREATE TABLE cross_signals (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT);
-             INSERT INTO entity_canonical VALUES (10, 'TBBK'), (11, 'TBBK'), (12, 'NVDA');
+             INSERT INTO entity_canonical VALUES (10, 'TBBK', '1295401'), (11, 'TBBK', '1295401'), (12, 'NVDA', '1045810');
              INSERT INTO entities VALUES
                 (1, '1864 Bancorp, Inc.', 10), (2, '1864 Bancorp, Inc.  (CIK 0002126696)', 10),
                 (3, 'HOME BANCORP, INC.  (HBCP)', 11), (4, 'Nvidia', 12),
@@ -1102,6 +1150,13 @@ mod ticker_match_tests {
         };
         assert_eq!(canon(10), None);
         assert_eq!(canon(11).as_deref(), Some("HBCP"));
+        // The group's CIK follows its ticker, so TBBK's next entity is not filed into it.
+        let canon_cik = |id: i64| -> Option<String> {
+            conn.query_row("SELECT cik FROM entity_canonical WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(canon_cik(10), None);
+        assert_eq!(canon_cik(11).as_deref(), Some("1436425"));
+        assert_eq!(canon_cik(12).as_deref(), Some("1045810"));
         assert_eq!(canon(12).as_deref(), Some("NVDA"));
         let signal = |e: i64| -> Option<String> {
             conn.query_row("SELECT ticker FROM cross_signals WHERE entity_id = ?1", [e], |r| r.get(0)).unwrap()
@@ -1130,7 +1185,7 @@ mod ticker_match_tests {
         map.insert("patriot corp warrants".into(), ("PTACW".into(), "1990001".into()));
         let index = SecIndex::new(&map);
         conn.execute_batch(
-            "INSERT INTO entity_canonical VALUES (20, 'EOSE'), (21, 'TBBK');
+            "INSERT INTO entity_canonical VALUES (20, 'EOSE', '1805077'), (21, 'TBBK', '1295401');
              INSERT INTO entities VALUES
                 (30, 'Eos Energy Enterprises', 20), (31, 'Eos Energy Enterprises, Inc.  (CIK 0001805077)', 20),
                 (32, 'Seneca Bancorp, Inc.  (SNNF)', 20),
@@ -1160,6 +1215,16 @@ mod ticker_match_tests {
         assert_eq!(moved, "SNNF");
         assert_eq!(canon(20).as_deref(), Some("EOSE"));
         assert_eq!(signal(30).as_deref(), Some("EOSE"));
+        // Seneca is another filer: it leaves EOSE's group, so its mentions stop adding up
+        // under EOSE; the next resolve files it by its own CIK. Eos's own members stay.
+        let group_of = |e: i64| -> Option<i64> {
+            conn.query_row("SELECT canonical_id FROM entities WHERE id = ?1", [e], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(group_of(32), None);
+        assert_eq!(group_of(30), Some(20));
+        assert_eq!(group_of(31), Some(20));
+        // Patriot's warrants are the same filer as the stock: they stay in its group.
+        assert_eq!(group_of(41), Some(21));
         // The group's ticker is gone: the common stock beats the warrants this pass just
         // stamped at the same confidence.
         let warrant: String = conn
@@ -1187,11 +1252,34 @@ mod ticker_match_tests {
         assert!(!wrong("ROKU, INC  (ROKU)", "ROKU", "1428439"));
         // Units of the same filer, whose own ticker the list does not have.
         assert!(!wrong("ACP Holdings Acquisition Corp.  (ACGC)", "ACGCU", "2111542"));
+        assert!(!wrong("ACP Holdings Acquisition Corp.  (ACGC)", "ACGCU", "0002111542"));
+        // Own tickers unlisted and the row's ticker unlisted too: left alone, not guessed again.
+        assert!(!wrong("Zeta Widgets Corp  (ZWID)", "ZWIDU", "999"));
         // Shown wrong.
         assert!(wrong("JACK IN THE BOX INC  (JACK)", "BOX", "1372612"));
         assert!(wrong("Hoyne Bancorp, Inc.", "TBBK", "1295401"));
         assert!(wrong("Commencement Bancorp, Inc.  (CIK 0002139373)", "TBBK", "1295401"));
         assert!(!wrong("UL Solutions Inc.  (CIK 0001901440)", "ULS", "0001901440"));
+    }
+
+    #[test]
+    fn recheck_never_moves_units_to_warrants_of_the_same_filer() {
+        // One filer, several listings; the cached list keeps whichever ticker its download
+        // saw last under the title (here the warrants).
+        let mut map = sec();
+        map.insert("acp holdings acquisition corp".into(), ("ACGCW".into(), "2111542".into()));
+        let index = SecIndex::new(&map);
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO entities VALUES (50, 'ACP Holdings Acquisition Corp  (ACGC)', NULL);
+             INSERT INTO entity_tickers (entity_id, ticker, cik, confidence) VALUES (50, 'ACGCU', '2111542', 0.6);",
+        )
+        .unwrap();
+        recheck_contains_matches(&conn, &index).unwrap();
+        let t: String = conn
+            .query_row("SELECT ticker FROM entity_tickers WHERE entity_id = 50", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(t, "ACGCU");
     }
 
     #[test]
