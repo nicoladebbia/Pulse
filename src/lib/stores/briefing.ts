@@ -78,3 +78,41 @@ export function needsStoryFetch(
 	if (wantedId === null || wantedId === knownMissingId) return false;
 	return resolveExpandedStory(wantedId, todayStories, loaded) === null;
 }
+
+/** One line of the filings digest: a filing, or the same filing repeated by one filer. */
+export interface FilingGroup {
+	/** The shared headline (filer and form, e.g. "X filed 13F-HR/A with SEC"). */
+	headline: string;
+	/** Every copy, newest first. Never empty; `items[0]` is what a click opens. */
+	items: Story[];
+}
+
+/**
+ * Fold repeated filings into one line each.
+ *
+ * The fetcher de-duplicates filings by URL only, and every SEC accession has its own
+ * URL, so one adviser filing a dozen amendments put twelve identical lines in the
+ * digest (briefing 706: 12 × "Tennessee Valley Asset Management Partners filed
+ * 13F-HR/A with SEC", 15 of 51 filings from one filer). The rows themselves stay in
+ * the database untouched: each one is a signal input (Form 4 values, 13F holdings,
+ * 8-K severity), so this is a display fold only.
+ *
+ * Keyed on (source, headline): the headline already names the filer and the form, and
+ * the same words from two different sources are two different filings. Groups keep the
+ * order in which their first copy appears.
+ */
+export function groupRepeatedFilings(filings: Story[]): FilingGroup[] {
+	const groups = new Map<string, FilingGroup>();
+	for (const f of filings) {
+		const headline = f.headline.trim();
+		// An empty headline says nothing about which filing it is: never fold those.
+		const key = headline === '' ? `#${f.id}` : `${f.source_name}\u0000${headline.toLowerCase()}`;
+		const group = groups.get(key);
+		if (group) group.items.push(f);
+		else groups.set(key, { headline, items: [f] });
+	}
+	// Newest stored copy first. Not by published_at: financial sources fill it in
+	// several formats, so it does not sort; ids grow with every insert.
+	for (const g of groups.values()) g.items.sort((a, b) => b.id - a.id);
+	return [...groups.values()];
+}

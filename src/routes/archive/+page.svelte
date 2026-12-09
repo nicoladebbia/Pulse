@@ -7,7 +7,7 @@
 	import type { BriefingWithStories, Briefing, Story, FreedomsBriefing } from '$lib/tauri/types';
 	import { isTauri, mockArchiveBriefings, mockBriefingData, mockFreedomsBriefing } from '$lib/tauri/mock';
 	import { safeInvoke } from '$lib/tauri/commands';
-	import { byRankDesc, isFiling } from '$lib/stores/briefing';
+	import { byRankDesc, isFiling, groupRepeatedFilings, type FilingGroup } from '$lib/stores/briefing';
 
 	let briefings = $state<Briefing[]>([]);
 	let selectedBriefing = $state<BriefingWithStories | null>(null);
@@ -180,18 +180,27 @@
 	const dailyFilings = $derived(dailyStories.filter(isFiling));
 
 	// Filings are only meaningful grouped by their issuing body (SEC EDGAR 4, FEC, ...).
-	const filingsBySource = $derived.by(() => {
-		const groups = new Map<string, Story[]>();
+	// Inside a source, one filer repeating the same filing is one line (`groupRepeatedFilings`):
+	// the fetcher keeps every accession, so twelve identical 13F-HR/A amendments were twelve lines.
+	const filingsBySource = $derived.by((): [string, FilingGroup[]][] => {
+		const bySource = new Map<string, Story[]>();
 		for (const f of dailyFilings) {
 			const key = f.source_name || 'Other';
-			const bucket = groups.get(key);
+			const bucket = bySource.get(key);
 			if (bucket) bucket.push(f);
-			else groups.set(key, [f]);
+			else bySource.set(key, [f]);
 		}
-		return [...groups.entries()].sort((a, b) => b[1].length - a[1].length);
+		return [...bySource.entries()]
+			.map(([source, items]): [string, FilingGroup[]] => [source, groupRepeatedFilings(items)])
+			.sort((a, b) => b[1].length - a[1].length);
 	});
+	// What the reader actually sees: distinct filings, repeats counted once.
+	const distinctFilings = $derived(filingsBySource.reduce((n, [, groups]) => n + groups.length, 0));
+	const foldedRepeats = $derived(dailyFilings.length - distinctFilings);
 
 	let expandedFilingSource = $state<string | null>(null);
+	// The repeated filing whose copies are listed, keyed by its newest copy's id.
+	let expandedRepeatId = $state<number | null>(null);
 
 	const freedomDefs = [
 		{ key: 'time_stories' as const, freedom: 'time', label: 'Time Freedom', color: 'var(--color-freedom-time)' },
@@ -245,7 +254,7 @@
 			<!-- Honest count: the raw story_count folds in hundreds of filings, so a day
 			     reading "582 stories" was really 120 stories and 462 filings. -->
 			<p class="text-sm text-text-secondary mt-1">
-				{dailyNews.length} {dailyNews.length === 1 ? 'story' : 'stories'}{#if dailyFilings.length > 0}<span class="text-text-muted"> · {dailyFilings.length} filings</span>{/if}
+				{dailyNews.length} {dailyNews.length === 1 ? 'story' : 'stories'}{#if dailyFilings.length > 0}<span class="text-text-muted"> · {distinctFilings} {distinctFilings === 1 ? 'filing' : 'filings'}</span>{/if}
 			</p>
 		</div>
 
@@ -270,36 +279,68 @@
 			     so the day's actual journalism isn't buried under SEC Form 4s. -->
 			<section class="mt-10 pt-6 border-t border-border/60">
 				<h4 class="text-[10px] uppercase tracking-[0.25em] text-text-muted">
-					Filings · {dailyFilings.length} from {filingsBySource.length}
+					Filings · {distinctFilings} from {filingsBySource.length}
 					{filingsBySource.length === 1 ? 'source' : 'sources'}
+					{#if foldedRepeats > 0}<span class="normal-case tracking-normal"> · {foldedRepeats} {foldedRepeats === 1 ? 'repeat' : 'repeats'} folded</span>{/if}
 				</h4>
 				<div class="mt-3 space-y-1.5">
-					{#each filingsBySource as [source, items] (source)}
+					{#each filingsBySource as [source, groups] (source)}
 						{@const open = expandedFilingSource === source}
 						<div class="rounded-lg border border-border/60 overflow-hidden">
 							<button
 								class="w-full flex items-center justify-between gap-3 px-3 py-2 text-left
 									hover:bg-bg-card-hover transition-colors"
-								onclick={() => expandedFilingSource = open ? null : source}
+								onclick={() => { expandedFilingSource = open ? null : source; expandedRepeatId = null; }}
 								aria-expanded={open}
 							>
 								<span class="text-xs text-text-secondary truncate">{source}</span>
 								<span class="text-[11px] text-text-muted shrink-0 tabular-nums">
-									{items.length}
+									{groups.length}
 									<span class="inline-block ml-1 transition-transform {open ? 'rotate-90' : ''}">›</span>
 								</span>
 							</button>
 							{#if open}
 								<ul class="border-t border-border/60 divide-y divide-border/40 max-h-80 overflow-y-auto">
-									{#each items as f (f.id)}
+									{#each groups as g (g.items[0].id)}
+										{@const newest = g.items[0]}
+										{@const copiesOpen = expandedRepeatId === newest.id}
 										<li>
-											<button
-												class="w-full text-left px-3 py-2 text-[11px] leading-relaxed text-text-muted
-													hover:text-text hover:bg-bg-card-hover transition-colors"
-												onclick={() => expandedStory = f}
-											>
-												{f.headline}
-											</button>
+											<div class="flex items-stretch">
+												<button
+													class="flex-1 min-w-0 text-left px-3 py-2 text-[11px] leading-relaxed text-text-muted
+														hover:text-text hover:bg-bg-card-hover transition-colors"
+													onclick={() => expandedStory = newest}
+												>
+													{newest.headline}
+												</button>
+												{#if g.items.length > 1}
+													<button
+														class="shrink-0 my-1.5 mr-2 px-2 rounded-full border border-border/60 text-[10px]
+															tabular-nums text-text-muted hover:text-text hover:bg-bg-card-hover transition-colors"
+														onclick={() => expandedRepeatId = copiesOpen ? null : newest.id}
+														aria-expanded={copiesOpen}
+														title="{g.items.length} copies of this filing"
+														aria-label="Show the {g.items.length} copies of this filing"
+													>
+														×{g.items.length}
+													</button>
+												{/if}
+											</div>
+											{#if copiesOpen}
+												<ul class="pb-1.5">
+													{#each g.items as copy, i (copy.id)}
+														<li>
+															<button
+																class="w-full text-left pl-6 pr-3 py-1 text-[10px] text-text-muted
+																	hover:text-text hover:bg-bg-card-hover transition-colors"
+																onclick={() => expandedStory = copy}
+															>
+																Copy {g.items.length - i}{#if copy.published_at}<span class="text-text-muted/70"> · {copy.published_at}</span>{/if}
+															</button>
+														</li>
+													{/each}
+												</ul>
+											{/if}
 										</li>
 									{/each}
 								</ul>
