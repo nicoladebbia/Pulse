@@ -297,8 +297,8 @@ pub fn title_numbers(title: &str) -> HashSet<String> {
         while i < chars.len() && chars[i].is_ascii_digit() {
             i += 1;
         }
-        // One decimal or thousands separator between digits belongs to the number.
-        if i + 1 < chars.len() && matches!(chars[i], '.' | ',') && chars[i + 1].is_ascii_digit() {
+        // Decimal or thousands separators between digits belong to the number.
+        while i + 1 < chars.len() && matches!(chars[i], '.' | ',') && chars[i + 1].is_ascii_digit() {
             i += 1;
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
@@ -399,6 +399,7 @@ mod near_same_tests {
         let want: HashSet<String> = ["1.25", "20", "20.45", "3,4"].iter().map(|s| s.to_string()).collect();
         assert_eq!(n, want);
         assert!(title_numbers("No figures here.").is_empty());
+        assert_eq!(title_numbers("10.000.000 euro"), ["10.000.000".to_string()].into_iter().collect());
         assert_eq!(title_numbers("Ends with 7."), ["7".to_string()].into_iter().collect());
         // A year is not a figure that tells two pages of a series apart.
         assert_eq!(title_numbers("50% Off DoorDash Promo Code | December 2026"), ["50".to_string()].into_iter().collect());
