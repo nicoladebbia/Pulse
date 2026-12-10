@@ -400,8 +400,7 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
             }
 
     // Phase 4.5: Fold repeated stories into one card (the same article curated
-    // twice, the same AI headline, or a near-same rewrite of one event, by its AI
-    // headline or its original title), as the
+    // twice, the same AI headline, or a near-same rewrite of one event), as the
     // Freedoms edition does. Before Phases 5-8 so the summary, prefixes and
     // embeddings are made for the folded list; the folded copies still go to
     // entity extraction (Phase 9) so mention counts are what they were.
@@ -409,12 +408,11 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
     if !folded.twins.is_empty() {
         use collapse::Repeat;
         tracing::info!(
-            "Folded {} repeated stories ({} same article, {} same headline, {} near-same headline, {} near-same original title); {} remain",
+            "Folded {} repeated stories ({} same article, {} same headline, {} near-same headline); {} remain",
             folded.twins.len(),
             folded.count(Repeat::SameArticle),
             folded.count(Repeat::SameHeadline),
             folded.count(Repeat::NearSameHeadline),
-            folded.count(Repeat::NearSameOriginalTitle),
             folded.analysis.curated_stories.len()
         );
     }

@@ -203,7 +203,17 @@ pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
             }
         });
         match found {
-            Some((k, why)) => home[i] = (k, Some(why)),
+            Some((k, why)) => {
+                if why == Repeat::NearSameOriginalTitle {
+                    // The phase's summary line counts every fold together; name these.
+                    tracing::info!(
+                        "Folded by original title: {:?} into {:?}",
+                        stories[i].article.title,
+                        stories[k].article.title
+                    );
+                }
+                home[i] = (k, Some(why))
+            }
             None => kept_old.push(i),
         }
     }
