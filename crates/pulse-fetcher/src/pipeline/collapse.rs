@@ -12,6 +12,10 @@
 //! Two stories are one when they are the same article (URL), carry the same AI
 //! headline once case and punctuation are ignored (`dedup::title_hash`), or
 //! share most of their headline's content words (`dedup::near_same_headline`).
+//! The AI writes each copy's headline on its own, so two copies of one event can
+//! come out with headlines that share little ("Cyberattack on ASL Savona..." /
+//! "Rhysida Ransomware Hits Italian Health Authority..."); their original titles,
+//! as the outlet wrote them, are then compared too ([`same_original_title`]).
 //! The best-ranked copy stays (the app's rank: relevance when analyze scored it,
 //! otherwise importance; ties to the earlier one) and the rest become its
 //! *twins*: their outlets are written as the kept story's extra sources, and the
@@ -42,6 +46,61 @@ pub enum Repeat {
     SameHeadline,
     /// A different article whose AI headline tells the same story in other words.
     NearSameHeadline,
+    /// A different article whose AI headline differs but whose original title,
+    /// in the outlet's own language, tells the same story ([`same_original_title`]).
+    NearSameOriginalTitle,
+}
+
+/// The least number of content words two AI headlines must share before their
+/// original titles may join them: the model read both as about the same thing.
+/// Without it a series of one outlet with one template ("LG Promo Code: 20% Off
+/// for December 2026" / "50% Off DoorDash Promo Code | December 2026") folds.
+pub const ORIGINAL_TITLE_MIN_SHARED_HEADLINE_WORDS: usize = 2;
+
+/// What [`same_original_title`] reads of one story.
+#[derive(Debug, Clone)]
+pub struct OriginalTitle {
+    language: String,
+    words: HashSet<String>,
+    numbers: HashSet<String>,
+}
+
+impl OriginalTitle {
+    pub fn of(article: &RawArticle) -> Self {
+        Self {
+            language: article.language.trim().to_ascii_lowercase(),
+            words: crate::dedup::original_title_words(&article.title, &article.language),
+            numbers: crate::dedup::title_numbers(&article.title),
+        }
+    }
+}
+
+/// True when two stories whose AI headlines are not near-same are still one
+/// event by their original titles: both titles are in the same language and
+/// near-same by [`crate::dedup::near_same_headline`] (half the content words
+/// shared, at least 3), the AI headlines share at least
+/// [`ORIGINAL_TITLE_MIN_SHARED_HEADLINE_WORDS`] content words, and the titles do
+/// not give different figures (each has a number and none is common to both).
+///
+/// Calibrated on the daily briefings of 1 Nov - 10 Dec 2026 (news stories of one
+/// briefing whose AI headlines did not already match, replayed by the ignored
+/// `real_briefings` test): about 120 more stories fold, mostly one wire's
+/// rewrites of one event (ANSA's "Anziano ucciso durante una/la truffa del falso
+/// carabiniere", its Crans Montana survivors twice) and outlets' versions of one
+/// event ("OpenAI countersues Apple..."). About one in fifteen are different
+/// articles of one templated series that the guards do not catch (coupon pages
+/// with the same discount, county election results, two gift guides).
+pub fn same_original_title(a: &OriginalTitle, b: &OriginalTitle, headline_a: &HashSet<String>, headline_b: &HashSet<String>) -> bool {
+    if a.language.is_empty() || a.language != b.language {
+        return false;
+    }
+    if !crate::dedup::near_same_headline(&a.words, &b.words) {
+        return false;
+    }
+    if headline_a.intersection(headline_b).count() < ORIGINAL_TITLE_MIN_SHARED_HEADLINE_WORDS {
+        return false;
+    }
+    a.numbers.is_empty() || b.numbers.is_empty() || !a.numbers.is_disjoint(&b.numbers)
 }
 
 /// A story folded into one that stays.
@@ -119,6 +178,7 @@ pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
         .iter()
         .map(|s| crate::dedup::headline_words(&s.headline))
         .collect();
+    let originals: Vec<OriginalTitle> = stories.iter().map(|s| OriginalTitle::of(&s.article)).collect();
 
     // Best-ranked first; a story joins the first kept story it repeats. Comparing
     // only with kept stories (never with other twins) stops a chain of
@@ -136,6 +196,8 @@ pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
                 Some((k, Repeat::SameHeadline))
             } else if crate::dedup::near_same_headline(&words[i], &words[k]) {
                 Some((k, Repeat::NearSameHeadline))
+            } else if same_original_title(&originals[i], &originals[k], &words[i], &words[k]) {
+                Some((k, Repeat::NearSameOriginalTitle))
             } else {
                 None
             }
@@ -576,6 +638,125 @@ mod tests {
         );
     }
 
+    fn story_titled(url: &str, headline: &str, title: &str, language: &str, importance: i32) -> SummarizedStory {
+        let mut s = story(url, "italy", headline, importance);
+        s.article.title = title.to_string();
+        s.article.language = language.to_string();
+        s
+    }
+
+    /// The evening briefing of 9 Dec 2026 (stories 106520 and 106530): two ANSA
+    /// articles on one visit, whose AI headlines share too little to match.
+    #[test]
+    fn copies_whose_ai_headlines_differ_fold_by_their_original_titles() {
+        let first = "Italian President Mattarella Meets Crans Montana Tragedy Survivors One Year Later";
+        let second = "President Mattarella Commends Crans Montana Survivors and Their Families";
+        let words = crate::dedup::headline_words;
+        assert!(!crate::dedup::near_same_headline(&words(first), &words(second)));
+        let c = collapse_repeats(analysis(vec![
+            story_titled(
+                "https://ansa/politica/1",
+                first,
+                "I ragazzi di Crans Montana da Mattarella: 'Vi saremo sempre vicini'",
+                "it",
+                7,
+            ),
+            story_titled(
+                "https://ansa/politica/2",
+                second,
+                "Mattarella ai ragazzi di Crans Montana, 'ci avrete sempre vicini'",
+                "it",
+                6,
+            ),
+        ]));
+        assert_eq!(headlines(&c), vec![first]);
+        assert_eq!(c.count(Repeat::NearSameOriginalTitle), 1);
+        let others = other_sources(&c.analysis.curated_stories, &c.twins);
+        assert_eq!(others[0].iter().map(|a| a.url.as_str()).collect::<Vec<_>>(), vec!["https://ansa/politica/2"]);
+    }
+
+    #[test]
+    fn one_wire_rewriting_its_own_title_folds() {
+        // ANSA, November 2026: one title with one article changed ("una" / "la"),
+        // under two AI headlines that share three words out of fifteen.
+        let c = collapse_repeats(analysis(vec![
+            story_titled(
+                "https://ansa/cronaca/1",
+                "Tragic False Police Scam in Milan Highlights Global Fraud Risks for Tech-Enabled Elderly Care",
+                "Anziano ucciso durante una truffa del falso carabiniere, due fermi",
+                "it",
+                6,
+            ),
+            story_titled(
+                "https://ansa/cronaca/2",
+                "Fatal Impersonation of Carabinieri in Milan Highlights Social Engineering Risks",
+                "Anziano ucciso durante la truffa del falso carabiniere, due fermi",
+                "it",
+                5,
+            ),
+        ]));
+        assert_eq!(c.analysis.curated_stories.len(), 1);
+        assert_eq!(c.count(Repeat::NearSameOriginalTitle), 1);
+    }
+
+    #[test]
+    fn a_templated_series_with_other_figures_stays_apart() {
+        // Two live pages of one outlet: the same words, another match and kickoff.
+        let c = collapse_repeats(analysis(vec![
+            story_titled(
+                "https://ansa/sport/1",
+                "Serie A Live: Frosinone Hosts Parma",
+                "Serie A: Frosinone-Parma in campo alle 15 DIRETTA",
+                "it",
+                5,
+            ),
+            story_titled(
+                "https://ansa/sport/2",
+                "Serie A Live: Torino Faces Lazio",
+                "Serie A: Torino-Lazio in campo alle 18 DIRETTA",
+                "it",
+                5,
+            ),
+        ]));
+        assert!(c.twins.is_empty());
+    }
+
+    #[test]
+    fn coupon_pages_whose_ai_headlines_share_too_little_stay_apart() {
+        // Their original titles are near-same ("promo code", "off", "December
+        // 2026"); the AI headlines name two different shops.
+        let c = collapse_repeats(analysis(vec![
+            story_titled(
+                "https://wired/1",
+                "LG Offers Holiday Discounts on Appliances",
+                "LG Promo Code: 20% Off for December 2026",
+                "en",
+                3,
+            ),
+            story_titled(
+                "https://wired/2",
+                "DoorDash Cuts Delivery Prices With Coupon",
+                "50% Off DoorDash Promo Code | December 2026",
+                "en",
+                3,
+            ),
+        ]));
+        assert!(c.twins.is_empty());
+    }
+
+    #[test]
+    fn original_titles_in_two_languages_are_not_compared() {
+        let a = OriginalTitle::of(&story_titled("https://a/1", "x", "Nvidia apre indagine sul Ceo Huang spia cinese", "it", 5).article);
+        let mut b = a.clone();
+        b.language = "en".to_string();
+        let words = crate::dedup::headline_words("Nvidia Board Probes CEO Huang Over Spy");
+        assert!(same_original_title(&a, &a.clone(), &words, &words));
+        assert!(!same_original_title(&a, &b, &words, &words));
+        let mut blank = a.clone();
+        blank.language = String::new();
+        assert!(!same_original_title(&blank, &blank.clone(), &words, &words));
+    }
+
     #[test]
     fn a_chain_of_lookalikes_does_not_fold_the_two_ends() {
         // CNBC's headline is near-same to Ars's and to the WSJ's, but those two are
@@ -798,20 +979,26 @@ mod real_data {
     fn load(conn: &rusqlite::Connection, briefing: i64) -> AnalysisResult {
         let mut stmt = conn
             .prepare(
-                "SELECT original_url, sector, headline, source_name, importance_score, relevance_score
+                "SELECT original_url, sector, headline, source_name, importance_score, relevance_score,
+                        original_title, COALESCE(original_language, 'en')
                  FROM stories WHERE briefing_id = ?1 AND source_type = 'news' ORDER BY display_order, id",
             )
             .unwrap();
-        let rows: Vec<(String, String, String, String, i32, Option<i32>)> = stmt
-            .query_map([briefing], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        type Row = (String, String, String, String, i32, Option<i32>, String, String);
+        let rows: Vec<Row> = stmt
+            .query_map([briefing], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+            })
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
         let mut stories = Vec::new();
         let mut relevance_scores = Vec::new();
-        for (i, (url, sector, headline, source, importance, relevance)) in rows.into_iter().enumerate() {
+        for (i, (url, sector, headline, source, importance, relevance, title, language)) in rows.into_iter().enumerate() {
             let mut s = tests_story(&url, &sector, &headline, importance);
             s.article.source_name = source;
+            s.article.title = title;
+            s.article.language = language;
             stories.push(s);
             if let Some(r) = relevance {
                 relevance_scores.push(RelevanceScore { story_idx: i, relevance: r, reason: String::new() });
@@ -890,7 +1077,7 @@ mod real_data {
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
-        let (mut before, mut after, mut same_article, mut same_headline, mut near) = (0, 0, 0, 0, 0);
+        let (mut before, mut after, mut same_article, mut same_headline, mut near, mut original) = (0, 0, 0, 0, 0, 0);
         for id in ids {
             let a = load(&conn, id);
             let n = a.curated_stories.len();
@@ -901,6 +1088,7 @@ mod real_data {
             same_article += c.count(Repeat::SameArticle);
             same_headline += c.count(Repeat::SameHeadline);
             near += c.count(Repeat::NearSameHeadline);
+            original += c.count(Repeat::NearSameOriginalTitle);
             assert_eq!(extraction_plan(&c.analysis.curated_stories, &c.twins, &c.original_order).len(), n);
             if shown.contains(&id) {
                 println!("\n== briefing {id}: {n} -> {} stories", c.analysis.curated_stories.len());
@@ -908,11 +1096,17 @@ mod real_data {
                 page_before.iter().for_each(|l| println!("   {l}"));
                 println!("-- front page after");
                 front_page(&c.analysis).iter().for_each(|l| println!("   {l}"));
+                println!("-- folded by original title");
+                for t in c.twins.iter().filter(|t| t.why == Repeat::NearSameOriginalTitle) {
+                    let home = &c.analysis.curated_stories[t.kept];
+                    println!("   {}\n     into {}", t.story.article.title, home.article.title);
+                }
             }
         }
         println!(
             "\nAll daily briefings since {since}: {before} -> {after} news stories \
-             ({same_article} same article, {same_headline} same headline, {near} near-same headline)"
+             ({same_article} same article, {same_headline} same headline, {near} near-same headline, \
+             {original} near-same original title)"
         );
     }
 }
