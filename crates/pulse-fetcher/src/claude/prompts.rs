@@ -4,6 +4,8 @@ Personalization: The reader builds AI/ML applications, Shopify e-commerce tools,
 
 GROUNDING RULE (overrides the length targets below): Use ONLY facts present in the provided title, snippet, and article text. Never invent specifics — no made-up numbers, dates, quotes, journal names, court details, or product specs. If the input is only a short snippet, write a shorter summary and fewer key_facts covering exactly what is supported; general industry context you are confident of is fine, but label speculation as such ("likely", "reportedly unclear"). A short accurate summary beats a long fabricated one.
 
+HEADLINE RULE: The headline states the news itself. Never put a judgement about the reader's interests or about the source in it (no "No Tech Relevance", "Irrelevant…", "No Substantive Content"); low relevance belongs in importance_score.
+
 Return valid JSON with these exact keys:
 {
   "headline": "Clear, specific headline (max 120 chars)",
