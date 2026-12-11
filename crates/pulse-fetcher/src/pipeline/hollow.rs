@@ -8,14 +8,14 @@
 //! cannot generate intelligence briefing", "Irrelevant Weather Report: No Tech or
 //! AI Impact", or a summary opening "The provided source material consists
 //! entirely of technical JavaScript configuration data…". Between 20 Nov and
-//! 10 Dec 2026 that put 43 such cards in the daily and Freedoms briefings
+//! 10 Dec 2026 that put about 45 such cards in the daily and Freedoms briefings
 //! (7 of them in one Miami section). None of them carried an entity mention.
 //!
 //! Three outcomes per story ([`judge`]):
 //! - **Drop** when the headline *leads* with the verdict ("No Viable
 //!   Intelligence…", "Irrelevant Crime Report…", "Local Event: No Tech
-//!   Relevance"), names a missing source anywhere ("no substantive", "cookie
-//!   consent", "minimal content", "cannot generate"), or the summary's first
+//!   Relevance"), names a missing source anywhere ("no substantive content",
+//!   "cookie consent options", "minimal content", "cannot generate"), or the summary's first
 //!   sentence talks about the input ("The provided source…") and says it was
 //!   empty, a cookie wall, script or metadata, or only a title.
 //! - **Trim** when real news is followed by a verdict clause after `;` or a
@@ -39,16 +39,29 @@ pub enum Verdict {
 
 /// Phrases that mean "the source was empty" wherever they sit in a headline.
 const HEADLINE_HOLLOW: &[&str] = &[
-    "no substantive",
+    "no substantive content",
+    "no substantive information",
+    "no substantive details",
+    "no substantive news",
+    "no substantive match",
     "no viable intelligence",
     "no actionable intelligence",
     "minimal content",
-    "cookie consent",
+    "cookie consent options",
+    "cookie consent policies",
     "cannot generate",
 ];
 
 /// How a summary starts when the model writes about its input, not the news.
-const META_OPENINGS: &[&str] = &["the provided", "the source", "this input", "the input"];
+const META_OPENINGS: &[&str] = &[
+    "the provided",
+    "the source material",
+    "the source text",
+    "the source article",
+    "the source input",
+    "this input",
+    "the input",
+];
 
 /// In a [`META_OPENINGS`] first sentence: the input had nothing usable.
 const META_EMPTY: &[&str] = &[
@@ -81,9 +94,17 @@ fn is_verdict(clause: &str) -> bool {
     }
     [
         "relevan",
-        "intelligence",
-        "substantive",
-        "content",
+        "actionable intelligence",
+        "viable intelligence",
+        "relevant intelligence",
+        "tech intelligence",
+        "substantive content",
+        "substantive information",
+        "substantive details",
+        "substantive data",
+        "substantive news",
+        "content available",
+        "details available",
         "significant tech",
         "significant ai",
         "news detected",
@@ -275,6 +296,11 @@ mod tests {
             ("No Deal: EU and US Fail to Agree on Chip Tariffs", NEWS),
             ("Apple Ships iOS 27 - New Features Explained", NEWS),
             ("JavaScript Runtime Bun Hits 2.0", "Bun 2.0 ships a faster JavaScript runtime. More."),
+            ("EU Fines Google €150M Over Cookie Consent Banners", NEWS),
+            ("No Substantive Progress in Ukraine Peace Talks", NEWS),
+            ("No Intelligence Sharing: US Pauses Intel to Kyiv", NEWS),
+            ("No Content Moderation: Meta Ends Fact-Checking", NEWS),
+            ("Deno Opens Its Runtime", "The source code of the new JavaScript runtime is now public. More."),
         ] {
             assert_eq!(judge(h, s), Verdict::Keep, "{h}");
         }
