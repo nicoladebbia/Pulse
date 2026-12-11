@@ -845,7 +845,7 @@ fn build_8k_text(entity: &str, items: &[String]) -> (String, String) {
 
     let lead = known
         .iter()
-        .find(|(i, _)| *i != "7.01" && *i != "8.01")
+        .min_by_key(|(i, _)| headline_rank(i))
         .unwrap_or(&known[0]);
     let title = format!("{} {}", entity, lead.1.0);
 
@@ -862,98 +862,28 @@ fn build_8k_text(entity: &str, items: &[String]) -> (String, String) {
     (title, snippet)
 }
 
+/// Which item leads the headline when a filing has several: the ones a
+/// reader most needs to see first (bankruptcy, unreliable accounts, a hack,
+/// a listing notice) come before routine ones, and the catch-alls 7.01 and
+/// 8.01 come last. Items not listed keep their filing order after these.
+fn headline_rank(item: &str) -> usize {
+    const ORDER: [&str; 16] = [
+        "1.03", "4.02", "1.05", "3.01", "5.01", "2.04", "2.06", "2.05", "2.01", "1.02", "4.01", "2.02",
+        "1.01", "5.02", "2.03", "3.02",
+    ];
+    match item {
+        "7.01" => ORDER.len() + 1,
+        "8.01" => ORDER.len() + 2,
+        _ => ORDER.iter().position(|o| *o == item).unwrap_or(ORDER.len()),
+    }
+}
+
 /// "a", "a and b", "a, b and c".
 fn join_plain(parts: &[&str]) -> String {
     match parts {
         [] => String::new(),
         [one] => one.to_string(),
         [rest @ .., last] => format!("{} and {}", rest.join(", "), last),
-    }
-}
-
-#[cfg(test)]
-mod eight_k_text_tests {
-    use super::*;
-
-    fn items(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
-    fn no_internal_codes(text: &str) {
-        for bad in ["other_event", "severity", "classification", "%", "Material:", "Items:"] {
-            assert!(!text.contains(bad), "{bad:?} leaked into {text:?}");
-        }
-        assert!(
-            !text.split_whitespace().any(|w| w.contains('_')),
-            "snake_case token in {text:?}"
-        );
-    }
-
-    #[test]
-    fn other_events_read_in_plain_words() {
-        let (title, snippet) = build_8k_text("Celldex Therapeutics, Inc. (CLDX)", &items(&["8.01", "9.01"]));
-        assert_eq!(title, "Celldex Therapeutics, Inc. (CLDX) shares other company news");
-        assert!(snippet.starts_with("Celldex Therapeutics, Inc. (CLDX) filed a current report (8-K)"));
-        assert!(snippet.contains("shared other news it considers important."));
-        assert!(snippet.ends_with("Financial statements or other documents are attached."));
-        no_internal_codes(&title);
-        no_internal_codes(&snippet);
-    }
-
-    #[test]
-    fn every_item_is_named_and_the_specific_one_leads() {
-        let (title, snippet) = build_8k_text("Hubbell Inc (HUBB)", &items(&["7.01", "5.02", "8.01", "9.01"]));
-        assert_eq!(title, "Hubbell Inc (HUBB) changes directors or top officers");
-        assert!(snippet.contains(
-            "the company shared a press release or investor presentation, changed its directors or top officers and shared other news it considers important."
-        ));
-        no_internal_codes(&snippet);
-    }
-
-    #[test]
-    fn no_items_gives_a_generic_line() {
-        let (title, snippet) = build_8k_text("Acme Corp", &[]);
-        assert_eq!(title, "Acme Corp files a current report with the SEC (8-K)");
-        assert!(snippet.contains("Pulse did not read what it is about"));
-        no_internal_codes(&title);
-        no_internal_codes(&snippet);
-
-        let (_, exhibits_only) = build_8k_text("Acme Corp", &items(&["9.01"]));
-        assert!(exhibits_only.contains("only attaches financial statements"));
-    }
-
-    #[test]
-    fn unknown_items_are_skipped_and_shared_wording_is_said_once() {
-        let (title, snippet) = build_8k_text("Trust X", &items(&["6.01", "6.02", "9.99"]));
-        assert_eq!(title, "Trust X updates its asset-backed securities");
-        assert_eq!(snippet.matches("asset-backed").count(), 1);
-    }
-
-    #[test]
-    fn the_search_index_items_win_over_the_parsed_ones() {
-        let ek = EightKData {
-            item_numbers: items(&["8.01"]),
-            event_classification: "other_event".to_string(),
-            event_severity: 0.3,
-            content_preview: "ÜNITED STATES — façade ".repeat(10),
-        };
-        let index = items(&["2.02", "9.01"]);
-        assert_eq!(eight_k_items_for_text(Some(&index), Some(&ek)), index.as_slice());
-        assert_eq!(eight_k_items_for_text(Some(&[][..]), Some(&ek)), ek.item_numbers.as_slice());
-        assert_eq!(eight_k_items_for_text(None, Some(&ek)), ek.item_numbers.as_slice());
-        assert!(eight_k_items_for_text(None, None).is_empty());
-        // A non-ASCII preview no longer goes into the text (it used to be cut
-        // at byte 50, which could split a character).
-        let (_, snippet) = build_8k_text("X", eight_k_items_for_text(None, Some(&ek)));
-        assert!(!snippet.contains("NITED"));
-    }
-
-    #[test]
-    fn index_items_deserialize_and_are_optional() {
-        let with: EdgarSource = serde_json::from_str(r#"{"items":["8.01","9.01"]}"#).unwrap();
-        assert_eq!(with.items, Some(items(&["8.01", "9.01"])));
-        let without: EdgarSource = serde_json::from_str("{}").unwrap();
-        assert!(without.items.is_none());
     }
 }
 
@@ -1417,4 +1347,102 @@ fn clean_html(s: &str) -> String {
         }
     }
     result.trim().to_string()
+}
+
+#[cfg(test)]
+mod eight_k_text_tests {
+    use super::*;
+
+    fn items(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn no_internal_codes(text: &str) {
+        for bad in ["other_event", "severity", "classification", "%", "Material:", "Items:"] {
+            assert!(!text.contains(bad), "{bad:?} leaked into {text:?}");
+        }
+        assert!(
+            !text.split_whitespace().any(|w| w.contains('_')),
+            "snake_case token in {text:?}"
+        );
+    }
+
+    #[test]
+    fn other_events_read_in_plain_words() {
+        let (title, snippet) = build_8k_text("Celldex Therapeutics, Inc. (CLDX)", &items(&["8.01", "9.01"]));
+        assert_eq!(title, "Celldex Therapeutics, Inc. (CLDX) shares other company news");
+        assert!(snippet.starts_with("Celldex Therapeutics, Inc. (CLDX) filed a current report (8-K)"));
+        assert!(snippet.contains("shared other news it considers important."));
+        assert!(snippet.ends_with("Financial statements or other documents are attached."));
+        no_internal_codes(&title);
+        no_internal_codes(&snippet);
+    }
+
+    #[test]
+    fn every_item_is_named_and_the_specific_one_leads() {
+        let (title, snippet) = build_8k_text("Hubbell Inc (HUBB)", &items(&["7.01", "5.02", "8.01", "9.01"]));
+        assert_eq!(title, "Hubbell Inc (HUBB) changes directors or top officers");
+        assert!(snippet.contains(
+            "the company shared a press release or investor presentation, changed its directors or top officers and shared other news it considers important."
+        ));
+        no_internal_codes(&snippet);
+    }
+
+    #[test]
+    fn the_most_serious_item_leads_the_headline() {
+        let (title, snippet) =
+            build_8k_text("LiveWire Group, Inc. (LVWR)", &items(&["1.01", "1.03", "2.04", "7.01", "9.01"]));
+        assert_eq!(title, "LiveWire Group, Inc. (LVWR) enters bankruptcy or receivership");
+        assert!(snippet.contains("signed a major agreement, went into bankruptcy or receivership"));
+        let (title, _) = build_8k_text("Aspen (ASPE)", &items(&["2.02", "7.01", "9.01"]));
+        assert_eq!(title, "Aspen (ASPE) reports financial results");
+        let (title, _) = build_8k_text("Casey's (CASY)", &items(&["5.04", "9.01"]));
+        assert_eq!(title, "Casey's (CASY) pauses trading in its retirement plans");
+    }
+
+    #[test]
+    fn no_items_gives_a_generic_line() {
+        let (title, snippet) = build_8k_text("Acme Corp", &[]);
+        assert_eq!(title, "Acme Corp files a current report with the SEC (8-K)");
+        assert!(snippet.contains("Pulse did not read what it is about"));
+        no_internal_codes(&title);
+        no_internal_codes(&snippet);
+
+        let (_, exhibits_only) = build_8k_text("Acme Corp", &items(&["9.01"]));
+        assert!(exhibits_only.contains("only attaches financial statements"));
+    }
+
+    #[test]
+    fn unknown_items_are_skipped_and_shared_wording_is_said_once() {
+        let (title, snippet) = build_8k_text("Trust X", &items(&["6.01", "6.02", "9.99"]));
+        assert_eq!(title, "Trust X updates its asset-backed securities");
+        assert_eq!(snippet.matches("asset-backed").count(), 1);
+    }
+
+    #[test]
+    fn the_search_index_items_win_over_the_parsed_ones() {
+        let ek = EightKData {
+            item_numbers: items(&["8.01"]),
+            event_classification: "other_event".to_string(),
+            event_severity: 0.3,
+            content_preview: "ÜNITED STATES — façade ".repeat(10),
+        };
+        let index = items(&["2.02", "9.01"]);
+        assert_eq!(eight_k_items_for_text(Some(&index), Some(&ek)), index.as_slice());
+        assert_eq!(eight_k_items_for_text(Some(&[][..]), Some(&ek)), ek.item_numbers.as_slice());
+        assert_eq!(eight_k_items_for_text(None, Some(&ek)), ek.item_numbers.as_slice());
+        assert!(eight_k_items_for_text(None, None).is_empty());
+        // A non-ASCII preview no longer goes into the text (it used to be cut
+        // at byte 50, which could split a character).
+        let (_, snippet) = build_8k_text("X", eight_k_items_for_text(None, Some(&ek)));
+        assert!(!snippet.contains("NITED"));
+    }
+
+    #[test]
+    fn index_items_deserialize_and_are_optional() {
+        let with: EdgarSource = serde_json::from_str(r#"{"items":["8.01","9.01"]}"#).unwrap();
+        assert_eq!(with.items, Some(items(&["8.01", "9.01"])));
+        let without: EdgarSource = serde_json::from_str("{}").unwrap();
+        assert!(without.items.is_none());
+    }
 }
