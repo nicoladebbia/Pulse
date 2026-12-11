@@ -242,6 +242,77 @@ pub fn near_same_headline(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     all > 0 && shared as f64 / all as f64 >= NEAR_SAME_SHARE
 }
 
+/// Italian words that say nothing about which story a title is: articles,
+/// prepositions and their joined forms, conjunctions and a few common verbs.
+/// Only used for Italian original titles ([`original_title_words`]); ANSA's
+/// rewrites of one event differ mostly in these ("all'Asl" / "alla Asl2").
+const IT_STOP_WORDS: &[&str] = &[
+    "il", "lo", "la", "gli", "le", "un", "uno", "una", "di", "da", "in", "con",
+    "su", "per", "tra", "fra", "del", "dello", "della", "dei", "degli", "delle",
+    "al", "allo", "alla", "ai", "agli", "alle", "dal", "dallo", "dalla", "dai",
+    "dagli", "dalle", "nel", "nello", "nella", "nei", "negli", "nelle", "sul",
+    "sullo", "sulla", "sui", "sugli", "sulle", "col", "coi", "ed", "ma", "che",
+    "chi", "non", "più", "piu", "era", "sono", "ha", "hanno", "anche", "come",
+    "dopo", "prima", "se", "si", "ci", "vi", "ne", "mi", "ti", "questo",
+    "questa", "quello", "quella", "suo", "sua", "suoi", "sue", "loro",
+    // Elided forms, once the apostrophe splits them off ("all'", "dell'", "quest'").
+    "all", "dall", "dell", "nell", "sull", "quest", "quell",
+];
+
+/// The content words of an article's original title, for the repeat check of
+/// the daily briefing (`pipeline::collapse`). Like [`headline_words`], except
+/// that an apostrophe splits a word (Italian "all'Asl" is "all" + "asl", "Nvidia's"
+/// is "nvidia") and Italian titles (`language` "it") also drop Italian stop words.
+pub fn original_title_words(title: &str, language: &str) -> HashSet<String> {
+    let italian = language.eq_ignore_ascii_case("it");
+    let spaced: String = title
+        .chars()
+        .map(|c| if matches!(c, '\'' | '\u{2019}' | '\u{2018}' | '`') { ' ' } else { c })
+        .collect();
+    normalize_title(&spaced)
+        .split_whitespace()
+        .filter(|w| {
+            w.chars().count() >= 3
+                && !STOP_WORDS.contains(w)
+                && !(italian && IT_STOP_WORDS.contains(w))
+        })
+        .map(stem)
+        .collect()
+}
+
+/// The numbers written in a title ("20", "1.25", "3,4"), for telling apart
+/// titles of one series that differ only in a figure ("Serie A: Frosinone-Parma
+/// alle 15" / "Torino-Lazio alle 18", "20% Off" / "40% Off"). Years (1900-2099)
+/// are left out: every page of a series carries the same one ("December 2026").
+pub fn title_numbers(title: &str) -> HashSet<String> {
+    let chars: Vec<char> = title.chars().collect();
+    let mut out = HashSet::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        // Decimal or thousands separators between digits belong to the number.
+        while i + 1 < chars.len() && matches!(chars[i], '.' | ',') && chars[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        let number: String = chars[start..i].iter().collect();
+        let year = number.len() == 4 && (number.starts_with("19") || number.starts_with("20"));
+        if !year {
+            out.insert(number);
+        }
+    }
+    out
+}
+
 /// Trims one common English ending, only from words long enough to keep a
 /// stem of four letters or more ("sues" stays, "approves" becomes "approv").
 fn stem(word: &str) -> String {
@@ -306,6 +377,33 @@ mod near_same_tests {
             "FCC Approves SpaceX Satellite Plan",
             "SpaceX satellite plan approved by the FCC",
         ));
+    }
+
+    #[test]
+    fn original_titles_split_elisions_and_drop_italian_stop_words() {
+        let w = original_title_words("Attacco informatico all'Asl di Savona, rubati dati dei pazienti", "it");
+        for word in ["attacco", "informatico", "asl", "savona", "rubati", "dati", "pazienti"] {
+            assert!(w.contains(word), "{word} missing from {w:?}");
+        }
+        for word in ["all", "dei", "allasl"] {
+            assert!(!w.contains(word), "{word} kept in {w:?}");
+        }
+        // English titles keep Italian-looking words and lose the possessive.
+        let en = original_title_words("Nvidia\u{2019}s board meets della team", "en");
+        assert!(en.contains("nvidia") && en.contains("della"), "{en:?}");
+    }
+
+    #[test]
+    fn title_numbers_keep_decimals_and_drop_words() {
+        let n = title_numbers("OpenAI raises $1.25 trillion, 20% off, Serie A alle 20.45 and 3,4 more");
+        let want: HashSet<String> = ["1.25", "20", "20.45", "3,4"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(n, want);
+        assert!(title_numbers("No figures here.").is_empty());
+        assert_eq!(title_numbers("10.000.000 euro"), ["10.000.000".to_string()].into_iter().collect());
+        assert_eq!(title_numbers("Ends with 7."), ["7".to_string()].into_iter().collect());
+        // A year is not a figure that tells two pages of a series apart.
+        assert_eq!(title_numbers("50% Off DoorDash Promo Code | December 2026"), ["50".to_string()].into_iter().collect());
+        assert!(title_numbers("Hilton to open in 2027").is_empty());
     }
 
     #[test]
