@@ -37,6 +37,11 @@ struct EdgarSource {
     adsh: Option<String>,
     ciks: Option<Vec<String>>,
     file_description: Option<String>,
+    /// The 8-K item numbers EDGAR's search index lists for the filing
+    /// ("8.01", "9.01"). Only used for the card's wording, never for
+    /// `item_numbers` / `event_classification` (those feed the signals).
+    #[serde(default)]
+    items: Option<Vec<String>>,
 }
 
 /// Fetch all financial filings from SEC EDGAR.
@@ -217,8 +222,8 @@ async fn fetch_filing_type(
 
         let (title, content_snippet) = if let Some(ref f4) = form4_data {
             build_form4_text(&entity, f4)
-        } else if let Some(ref ek) = eight_k_data {
-            build_8k_text(&entity, ek)
+        } else if eight_k_data.is_some() {
+            build_8k_text(&entity, eight_k_items_for_text(src.items.as_deref(), eight_k_data.as_ref()))
         } else {
             build_filing_text(&form, &entity, &src)
         };
@@ -761,50 +766,195 @@ fn extract_8k_item_numbers(html: &str) -> Vec<String> {
     items
 }
 
-/// Build human-readable title/snippet for a parsed 8-K.
-fn build_8k_text(entity: &str, ek: &EightKData) -> (String, String) {
-    let event_desc = match ek.event_classification.as_str() {
-        "acquisition_completion" => "completed acquisition/disposition",
-        "earnings_results" => "released financial results",
-        "material_agreement" => "entered material agreement",
-        "regulation_fd" => "made Regulation FD disclosure",
-        "restructuring" => "announced restructuring/exit activities",
-        "material_impairment" => "reported material impairment",
-        "agreement_termination" => "terminated material agreement",
-        "delisting_notice" => "received delisting notice",
-        "auditor_change" => "changed auditor",
-        "executive_change" => "announced executive departure/appointment",
-        "corporate_governance" => "updated corporate governance",
-        "shareholder_vote" => "reported shareholder vote results",
-        "other_event" => "reported material event",
-        _ => "filed 8-K disclosure",
+/// The item numbers a card's words come from: EDGAR's search index when it
+/// lists them (it does for every 8-K, read or not), else the ones read from the
+/// downloaded document.
+fn eight_k_items_for_text<'a>(index_items: Option<&'a [String]>, ek: Option<&'a EightKData>) -> &'a [String] {
+    match index_items {
+        Some(items) if !items.is_empty() => items,
+        _ => ek.map(|e| e.item_numbers.as_slice()).unwrap_or(&[]),
+    }
+}
+
+/// One SEC 8-K item in plain words: (headline phrase, summary phrase).
+/// Item 9.01 (attached exhibits) and unknown items have none.
+fn eight_k_item_words(item: &str) -> Option<(&'static str, &'static str)> {
+    let words = match item.trim() {
+        "1.01" => ("signs a major agreement", "signed a major agreement"),
+        "1.02" => ("ends a major agreement", "ended a major agreement"),
+        "1.03" => ("enters bankruptcy or receivership", "went into bankruptcy or receivership"),
+        "1.04" => ("gets a mine safety order", "received a mine safety shutdown order"),
+        "1.05" => ("reports a cybersecurity incident", "reported a cybersecurity incident"),
+        "2.01" => ("completes a purchase or sale of assets", "completed a purchase or sale of a business or assets"),
+        "2.02" => ("reports financial results", "reported its financial results"),
+        "2.03" => ("takes on new debt", "took on new debt or a similar obligation"),
+        "2.04" => ("has a debt called in early", "had a debt or obligation called in early"),
+        "2.05" => ("announces job cuts or exit costs", "announced job cuts, closures or other exit costs"),
+        "2.06" => ("writes down the value of assets", "wrote down the value of some of its assets"),
+        "3.01" => ("gets a stock exchange listing notice", "received a notice about its stock exchange listing"),
+        "3.02" => ("sells shares privately", "sold shares outside a public offering"),
+        "3.03" => ("changes shareholder rights", "changed the rights of its shareholders"),
+        "4.01" => ("changes auditor", "changed its auditor"),
+        "4.02" => ("says past financial statements are unreliable", "said earlier financial statements can no longer be relied on"),
+        "5.01" => ("has a change of control", "had a change in who controls the company"),
+        "5.02" => ("changes directors or top officers", "changed its directors or top officers"),
+        "5.03" => ("changes its charter, bylaws or fiscal year", "changed its charter, bylaws or fiscal year"),
+        "5.04" => ("pauses trading in its retirement plans", "paused trading in its employee retirement plans"),
+        "5.05" => ("changes its code of ethics", "changed or waived its code of ethics"),
+        "5.06" => ("is no longer a shell company", "stopped being a shell company"),
+        "5.07" => ("reports shareholder vote results", "reported the results of a shareholder vote"),
+        "5.08" => ("sets a date for director nominations", "set a date for shareholders to nominate directors"),
+        "6.01" | "6.02" | "6.03" | "6.04" | "6.05" => (
+            "updates its asset-backed securities",
+            "gave an update on its asset-backed securities",
+        ),
+        "7.01" => ("shares a press release or investor update", "shared a press release or investor presentation"),
+        "8.01" => ("shares other company news", "shared other news it considers important"),
+        _ => return None,
     };
+    Some(words)
+}
 
-    let items_str = if ek.item_numbers.is_empty() {
-        String::new()
-    } else {
-        format!(" (Items: {})", ek.item_numbers.join(", "))
-    };
+/// What an 8-K is, for a reader who has never seen one.
+const EIGHT_K_INTRO: &str = "a current report (8-K), which US-listed companies send the SEC within four business days of an important event";
 
-    let severity_label = if ek.event_severity >= 0.8 { "Major" }
-        else if ek.event_severity >= 0.5 { "Significant" }
-        else if ek.event_severity <= -0.5 { "Negative" }
-        else if ek.event_severity <= -0.3 { "Concerning" }
-        else { "Material" };
+/// Plain-words title and summary for an 8-K card, from its item numbers.
+/// The headline leads with the most specific item (7.01 and 8.01 are the
+/// catch-alls, so they lead only when nothing else is there); the summary
+/// names every item. No classification codes or severity numbers: those stay
+/// in the story's metadata for the signals.
+fn build_8k_text(entity: &str, items: &[String]) -> (String, String) {
+    let mut seen = std::collections::HashSet::new();
+    let known: Vec<(&str, (&'static str, &'static str))> = items
+        .iter()
+        .filter_map(|i| eight_k_item_words(i).map(|w| (i.trim(), w)))
+        .filter(|(_, (_, summary))| seen.insert(*summary))
+        .collect();
+    let has_exhibits = items.iter().any(|i| i.trim() == "9.01");
 
-    let title = format!("{}: {} {}{}", severity_label, entity, event_desc, items_str);
-    let snippet = format!(
-        "SEC 8-K: {} {}. Event classification: {} (severity: {:.0}%). {}",
-        entity, event_desc, ek.event_classification,
-        ek.event_severity.abs() * 100.0,
-        if ek.content_preview.len() > 50 {
-            format!("Preview: {}...", &ek.content_preview[..50])
+    if known.is_empty() {
+        let title = format!("{} files a current report with the SEC (8-K)", entity);
+        let mut snippet = format!("{} filed {}.", entity, EIGHT_K_INTRO);
+        if has_exhibits {
+            snippet.push_str(" It only attaches financial statements or other documents.");
         } else {
-            String::new()
+            snippet.push_str(" Pulse did not read what it is about; the filing itself has the details.");
         }
-    );
+        return (title, snippet);
+    }
 
+    let lead = known
+        .iter()
+        .find(|(i, _)| *i != "7.01" && *i != "8.01")
+        .unwrap_or(&known[0]);
+    let title = format!("{} {}", entity, lead.1.0);
+
+    let phrases: Vec<&str> = known.iter().map(|(_, (_, s))| *s).collect();
+    let mut snippet = format!(
+        "{} filed {}. In it, the company {}.",
+        entity,
+        EIGHT_K_INTRO,
+        join_plain(&phrases)
+    );
+    if has_exhibits {
+        snippet.push_str(" Financial statements or other documents are attached.");
+    }
     (title, snippet)
+}
+
+/// "a", "a and b", "a, b and c".
+fn join_plain(parts: &[&str]) -> String {
+    match parts {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {}", rest.join(", "), last),
+    }
+}
+
+#[cfg(test)]
+mod eight_k_text_tests {
+    use super::*;
+
+    fn items(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn no_internal_codes(text: &str) {
+        for bad in ["other_event", "severity", "classification", "%", "Material:", "Items:"] {
+            assert!(!text.contains(bad), "{bad:?} leaked into {text:?}");
+        }
+        assert!(
+            !text.split_whitespace().any(|w| w.contains('_')),
+            "snake_case token in {text:?}"
+        );
+    }
+
+    #[test]
+    fn other_events_read_in_plain_words() {
+        let (title, snippet) = build_8k_text("Celldex Therapeutics, Inc. (CLDX)", &items(&["8.01", "9.01"]));
+        assert_eq!(title, "Celldex Therapeutics, Inc. (CLDX) shares other company news");
+        assert!(snippet.starts_with("Celldex Therapeutics, Inc. (CLDX) filed a current report (8-K)"));
+        assert!(snippet.contains("shared other news it considers important."));
+        assert!(snippet.ends_with("Financial statements or other documents are attached."));
+        no_internal_codes(&title);
+        no_internal_codes(&snippet);
+    }
+
+    #[test]
+    fn every_item_is_named_and_the_specific_one_leads() {
+        let (title, snippet) = build_8k_text("Hubbell Inc (HUBB)", &items(&["7.01", "5.02", "8.01", "9.01"]));
+        assert_eq!(title, "Hubbell Inc (HUBB) changes directors or top officers");
+        assert!(snippet.contains(
+            "the company shared a press release or investor presentation, changed its directors or top officers and shared other news it considers important."
+        ));
+        no_internal_codes(&snippet);
+    }
+
+    #[test]
+    fn no_items_gives_a_generic_line() {
+        let (title, snippet) = build_8k_text("Acme Corp", &[]);
+        assert_eq!(title, "Acme Corp files a current report with the SEC (8-K)");
+        assert!(snippet.contains("Pulse did not read what it is about"));
+        no_internal_codes(&title);
+        no_internal_codes(&snippet);
+
+        let (_, exhibits_only) = build_8k_text("Acme Corp", &items(&["9.01"]));
+        assert!(exhibits_only.contains("only attaches financial statements"));
+    }
+
+    #[test]
+    fn unknown_items_are_skipped_and_shared_wording_is_said_once() {
+        let (title, snippet) = build_8k_text("Trust X", &items(&["6.01", "6.02", "9.99"]));
+        assert_eq!(title, "Trust X updates its asset-backed securities");
+        assert_eq!(snippet.matches("asset-backed").count(), 1);
+    }
+
+    #[test]
+    fn the_search_index_items_win_over_the_parsed_ones() {
+        let ek = EightKData {
+            item_numbers: items(&["8.01"]),
+            event_classification: "other_event".to_string(),
+            event_severity: 0.3,
+            content_preview: "ÜNITED STATES — façade ".repeat(10),
+        };
+        let index = items(&["2.02", "9.01"]);
+        assert_eq!(eight_k_items_for_text(Some(&index), Some(&ek)), index.as_slice());
+        assert_eq!(eight_k_items_for_text(Some(&[][..]), Some(&ek)), ek.item_numbers.as_slice());
+        assert_eq!(eight_k_items_for_text(None, Some(&ek)), ek.item_numbers.as_slice());
+        assert!(eight_k_items_for_text(None, None).is_empty());
+        // A non-ASCII preview no longer goes into the text (it used to be cut
+        // at byte 50, which could split a character).
+        let (_, snippet) = build_8k_text("X", eight_k_items_for_text(None, Some(&ek)));
+        assert!(!snippet.contains("NITED"));
+    }
+
+    #[test]
+    fn index_items_deserialize_and_are_optional() {
+        let with: EdgarSource = serde_json::from_str(r#"{"items":["8.01","9.01"]}"#).unwrap();
+        assert_eq!(with.items, Some(items(&["8.01", "9.01"])));
+        let without: EdgarSource = serde_json::from_str("{}").unwrap();
+        assert!(without.items.is_none());
+    }
 }
 
 // --- 13F-HR: Institutional Holdings ---
@@ -1197,10 +1347,10 @@ fn build_filing_text(form_type: &str, entity: &str, src: &EdgarSource) -> (Strin
             (title, snippet)
         }
         "8-K" => {
-            let title = format!("{} reports material event (8-K)", entity);
+            let title = format!("{} files a current report with the SEC (8-K)", entity);
             let snippet = format!(
-                "Material event: {} filed an 8-K on {} reporting a material event. {}",
-                entity, date, desc
+                "{} filed {} on {}. {}",
+                entity, EIGHT_K_INTRO, date, desc
             );
             (title, snippet)
         }
