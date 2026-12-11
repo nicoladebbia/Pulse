@@ -1,6 +1,7 @@
 mod collapse;
 mod cost;
 mod form4;
+mod hollow;
 pub(crate) mod notify;
 pub(crate) mod signals;
 mod tickers;
@@ -361,6 +362,18 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
         );
         tracing::error!("{}", msg);
         notify_degraded(&msg);
+    }
+
+    // Phase 3.5: Leave out summaries in which the AI only says the source was empty
+    // or off-topic ("No substantive content found in source…"), and cut a trailing
+    // "; No Tech Relevance" off real news. After the degraded check (an empty source
+    // is not a failed call) and before analyze (its indices point into this list).
+    let (summaries, hollow_dropped) = hollow::drop_hollow(summaries, "Briefing");
+    if summaries.is_empty() {
+        anyhow::bail!(
+            "All {hollow_dropped} summarized news stories said their source had nothing usable. \
+             Aborting so a later slot retries instead of storing a news-empty briefing."
+        );
     }
 
     // Phase 4: Cross-sector analysis (news only) — BEST-EFFORT, must not abort the run.
@@ -2080,7 +2093,7 @@ pub async fn run_freedoms(db_path: &Path) -> anyhow::Result<()> {
     if let Some(ref why) = outcome.failure {
         tracing::warn!("Freedoms: some summaries failed — {}", why);
     }
-    let summaries = outcome.stories;
+    let (summaries, _) = hollow::drop_hollow(outcome.stories, "Freedoms");
     tracing::info!("Freedoms: {} summaries", summaries.len());
 
     // Phase 4: Curate with freedoms prompt
