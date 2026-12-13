@@ -1,0 +1,48 @@
+entities 49098, SEC names 7951
+old rule: 28491 groups, 4802 containment merges
+new rule: 29342 groups
+M1 tester cases (name, wrong ticker, shown old, shown new, split):
+    ('National Aeronautics and Space Administration', 'YSS', 'YSS', None, True)
+    ('United States', 'USLM', 'UNG', None, True)
+    ('Engineering', 'OMTK', 'OMTK', None, True)
+M2 same-CIK containment merges kept: 419/420 = 99.8%
+    lost: ('F5, INC.  (CIK 0001048695)', 'F5, INC.  (FFIV)  (CIK 0001048695)')
+M3 different-CIK containment merges dropped: 122/122 = 100.0%
+M4 groups with 2+ CIKs: old 219, new 4 (98.2% fewer)
+fuzzy 0.6 tickers kept by the new step 3: 1371/1513
+Signals list (last 7 days, 751 names): 30 change ticker (score, convergence, name, old, new):
+    (0.158, 0, 'National Aeronautics and Space Administration', 'YSS', None)
+    (0.134, 0, 'DLH, LLC', None, 'DLHC')
+    (0.116, 0, 'UC Davis College of Engineering', 'OMTK', None)
+    (0.105, 0, 'STRONGHOLD ENGINEERING INC', 'OMTK', None)
+    (0.102, 0, 'Apple', 'APLE', 'AAPL')
+    (0.071, 0, 'JACOBS ENGINEERING GROUP INC.', 'OMTK', 'J')
+    (0.027, 0, 'SIERRA PACIFIC POWER CO  (CIK 0000090144)', 'BSRR', None)
+    (0.027, 0, 'SIERRA PACIFIC POWER CO', 'BSRR', None)
+    (0.027, 0, 'PAR TECHNOLOGY CORP  (PAR)  (CIK 0000708821)', None, 'PAR')
+    (0.027, 0, 'PAR TECHNOLOGY CORP  (PAR)', None, 'PAR')
+    (0.027, 0, 'TruBridge, Inc.  (TBRG)', 'TBRG', None)
+    (0.027, 0, 'Morgan Stanley Direct Lending Fund  (MSDL)  (CIK 0001782524)', 'MS-PL', 'MSDL')
+    (0.027, 0, 'PUZZLE BOX GOVERNMENT RELATIONS ON BEHALF OF CAULDRON MOLECULES', 'BOX', None)
+    (0.027, 0, 'Monroe Capital Enhanced Corporate Lending Fund  (CIK 0002061670)', 'ENHA', None)
+    (0.027, 0, 'Restaurant Brands International Limited Partnership  (QSP, RSTRF)  (CIK 0001618755)', 'QSR', None)
+    (0.027, 0, 'Jasper Therapeutics, Inc.  (JSPR)', None, 'JSPR')
+    (0.027, 0, 'MINERALS TECHNOLOGIES INC  (MTX)', None, 'MTX')
+    (0.027, 0, 'Monroe Capital Enhanced Corporate Lending Fund', 'ENHA', None)
+    (0.027, 0, 'United States', 'UNG', None)
+    (0.027, 0, 'Carvana Receivables Depositor LLC', 'CVNA', None)
+    (0.027, 0, 'Walt Disney Co  (DIS)  (CIK 0001744489)', 'DIS', None)
+    (0.027, 0, 'Walt Disney Co  (DIS)', 'DIS', None)
+    (0.027, 0, 'KKR Private Equity Conglomerate LLC', 'KREF', None)
+    (0.027, 0, 'BlackRock Monticello Debt Real Estate Investment Trust  (CIK 0002049595)', 'BTZ', None)
+    (0.027, 0, 'BlackRock Monticello Debt Real Estate Investment Trust', 'BTZ', None)
+    (0.027, 0, 'Momentus Inc.  (MNTS)  (CIK 0001781162)', None, 'MNTS')
+    (0.027, 0, 'Carnival Corp Ltd.  (CCL)  (CIK 0000815097)', 'SCVL', 'CCL')
+    (0.027, 0, 'Carnival Corp Ltd.  (CCL)', 'SCVL', 'CCL')
+    (0.027, 0, 'IMPACT MANAGEMENT GROUP', 'AGIG', None)
+    (0.026, 0, 'China', 'YUMC', 'CYD')
+PASS  M1 tester cases split
+PASS  M2 same-CIK merges kept >= 90%
+PASS  M3 different-CIK merges dropped >= 80%
+PASS  M4 multi-CIK groups down >= 50%
+RESULT: PASS
