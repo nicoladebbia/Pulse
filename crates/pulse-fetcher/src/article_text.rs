@@ -49,6 +49,7 @@ pub(crate) fn clip(s: &str, max_bytes: usize) -> &str {
 /// Strip all tags and decode common entities — the fallback when HTML has no
 /// usable <p> structure (e.g. content:encoded that is plain text or <div>-soup).
 pub fn strip_tags(html: &str) -> String {
+    let html = drop_code_blocks(html);
     let mut text = String::with_capacity(html.len());
     let mut in_tag = false;
     for ch in html.chars() {
@@ -60,6 +61,56 @@ pub fn strip_tags(html: &str) -> String {
         }
     }
     decode_entities(&text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Elements whose content is code or markup for the browser, never the story.
+const CODE_ELEMENTS: &[&str] = &["script", "style", "noscript", "template"];
+
+/// Cut `<script>`, `<style>`, `<noscript>` and `<template>` elements out with
+/// everything inside them. The tag-stripping fallback used to keep their
+/// content as text: a Google News link page is one big script
+/// (`window.WIZ_global_data = …`), and that "article" made the summarizer
+/// invent details or call the story unconfirmed. An element left open runs to
+/// the end of the page, as a browser reads it.
+fn drop_code_blocks(html: &str) -> std::borrow::Cow<'_, str> {
+    // ASCII lowercase keeps every byte offset of `lower` valid in `html`.
+    let lower = html.to_ascii_lowercase();
+    let opens = |at: usize| {
+        CODE_ELEMENTS.iter().find(|name| {
+            lower[at + 1..].starts_with(*name)
+                && matches!(
+                    lower.as_bytes().get(at + 1 + name.len()),
+                    None | Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')
+                )
+        })
+    };
+    let mut out = String::new();
+    let mut kept_to = 0usize;
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find('<') {
+        let at = pos + rel;
+        let Some(name) = opens(at) else {
+            pos = at + 1;
+            continue;
+        };
+        out.push_str(&html[kept_to..at]);
+        let close = format!("</{name}");
+        let end = match lower[at..].find(&close) {
+            Some(c) => {
+                let close_at = at + c;
+                lower[close_at..].find('>').map_or(lower.len(), |g| close_at + g + 1)
+            }
+            None => lower.len(),
+        };
+        out.push(' ');
+        kept_to = end;
+        pos = end;
+    }
+    if kept_to == 0 && out.is_empty() {
+        return std::borrow::Cow::Borrowed(html);
+    }
+    out.push_str(&html[kept_to..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// Decode the HTML entities publishers actually send. Italian pages (ANSA)
@@ -174,6 +225,8 @@ fn tag_name(tag: &str) -> &str {
 /// <div>-only content), unless that text holds a wall. Pure function —
 /// unit-tested below.
 pub fn extract_paragraphs(html: &str) -> String {
+    // A `<p` inside a script's strings is not a paragraph of the page.
+    let html = &*drop_code_blocks(html);
     let mut out = String::new();
     // ASCII lowercase only: the offsets found in `lower` slice `html`, so the
     // two must stay byte for byte the same length. `to_lowercase()` does not
@@ -277,6 +330,19 @@ pub(crate) fn is_reddit_page(url: &str) -> bool {
         .is_some_and(|host| host == "reddit.com" || host.ends_with(".reddit.com"))
 }
 
+/// A Google News link (`news.google.com/rss/articles/…`, every Google News
+/// story's address). Fetched by a script it is not the article but a page of
+/// script settings that sends a browser on with JavaScript; read as the
+/// article, it made 1,424 of 1,427 such stories in a month summarize from
+/// `window.WIZ_global_data`, inventing details or calling a widely reported
+/// story unconfirmed. These stories keep their feed snippet.
+pub(crate) fn is_google_news_page(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| host == "news.google.com")
+}
+
 /// Whether `enrich` should fetch this article's page for its body text.
 fn wants_body(a: &RawArticle) -> bool {
     a.source_type == "news"
@@ -284,11 +350,16 @@ fn wants_body(a: &RawArticle) -> bool {
         // Already grounded at parse time (RSS content:encoded).
         && !a.content_snippet.contains("\n\nArticle text: ")
         && !is_reddit_page(&a.url)
+        && !is_google_news_page(&a.url)
 }
 
 async fn fetch_body(client: &reqwest::Client, url: &str) -> Option<String> {
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
+        return None;
+    }
+    // A link that redirected onto Google News lands on the same script page.
+    if is_google_news_page(resp.url().as_str()) {
         return None;
     }
     // Skip non-HTML (PDFs, images) early.
@@ -459,6 +530,61 @@ mod tests {
         // A site that only has "reddit.com" somewhere in its address is not Reddit.
         assert!(wants_body(&article("https://notreddit.com/a-story", "A snippet.")));
         assert!(wants_body(&article("https://example.org/why-reddit.com-blocks-bots", "A snippet.")));
+    }
+
+    /// Every Google News story's address is a Google News link. Fetched, it
+    /// is a page of script settings, not the article.
+    #[test]
+    fn a_google_news_link_is_never_fetched_for_its_body() {
+        for url in [
+            "https://news.google.com/rss/articles/CBMiakFVX3lxTE1abc?oc=5",
+            "https://NEWS.GOOGLE.COM/rss/articles/CBMiakFVX3lxTE1abc",
+            "https://news.google.com/articles/CBMiakFVX3lxTE1abc?hl=en-US&gl=US&ceid=US:en",
+        ] {
+            assert!(!wants_body(&article(url, "<a href=\"x\">A headline</a>&nbsp;Publisher")), "{url}");
+        }
+        // The publisher's own page is still read, and so is an address that only
+        // looks like Google News.
+        assert!(wants_body(&article("https://www.theverge.com/2026/12/11/a-launch", "A snippet.")));
+        assert!(wants_body(&article("https://news.google.com.example.org/a-story", "A snippet.")));
+        assert!(wants_body(&article("https://example.org/news.google.com/a-story", "A snippet.")));
+    }
+
+    /// The shape of a Google News link page (trimmed): no paragraph, a big
+    /// script of settings. The whole-page fallback kept the script as the
+    /// article text.
+    const GOOGLE_NEWS_PAGE: &str = r#"<!doctype html><html lang="en-US"><head><meta charset="utf-8"><title>Google News</title>
+        <script data-id="_gd" nonce="abc">window.WIZ_global_data = {"DpimGf":false,"EP1ykd":["/_/*"],"FdrFJe":"-1234567890","Im6cmf":"/_/DotsSplashUi","LVIXXb":1,"MT7f9b":[],"QrtxK":"0","S06Grb":"","Yllh3e":"%.@.1733900000000000,123456789,987654321]","cfb2h":"boq_dotssplashserver_20261208.01_p0","eptZe":"/_/DotsSplashUi/","fPDxwd":[1763,1772],"gGcLoe":false,"nQyAE":{},"qwAQke":"DotsSplashUi","rtQCxc":-60,"w2btAe":"%.@.null,null,\"\",false,null,null,true,false]"};</script>
+        <style>body{margin:0;font-family:Roboto,Arial,sans-serif}.a-very-long-class-name{display:none}</style>
+        </head><body><c-wiz jsrenderer="abc" jsdata="deferred-i1" data-p="%.@.]"><div jsname="tRSr1"></div></c-wiz>
+        <script nonce="abc">AF_initDataCallback({key: 'ds:0', hash: '1', data:["garturlres","https://example.org/the-real-article",1], sideChannel: {}});</script>
+        </body></html>"#;
+
+    #[test]
+    fn a_page_that_is_only_scripts_gives_no_body() {
+        assert_eq!(extract_paragraphs(GOOGLE_NEWS_PAGE), "");
+        assert_eq!(strip_tags(GOOGLE_NEWS_PAGE), "Google News");
+    }
+
+    #[test]
+    fn scripts_and_styles_are_never_read_as_text() {
+        let story = "The commission voted to approve the measure after months of debate in the chamber.";
+        let html = format!(
+            "<SCRIPT type=\"text/javascript\">var t = '<p>{story} from a script string</p>';</SCRIPT>\
+             <noscript><p>Please enable JavaScript in your browser to read this whole page properly.</p></noscript>\
+             <p>{story}</p><style>p{{color:red}}</style><template><p>A template paragraph that a script would fill in later on.</p></template>"
+        );
+        assert_eq!(extract_paragraphs(&html), story);
+
+        // Div-only content keeps its text and loses the code around it.
+        let div = format!("<div>{}</div><script>window.WIZ_global_data = {{}};", story.repeat(2));
+        let text = extract_paragraphs(&div);
+        assert!(text.starts_with("The commission voted"));
+        assert!(!text.contains("WIZ_global_data"), "{text}");
+
+        // Tags that only start like one of those are kept as they were.
+        let lookalike = format!("<p><scripted-quote>{story}</scripted-quote></p><p><styles>{story}</styles></p>");
+        assert_eq!(extract_paragraphs(&lookalike), format!("{story} {story}"));
     }
 
     #[test]
