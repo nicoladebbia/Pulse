@@ -1318,5 +1318,7 @@ mod thirteen_f_tests {
         assert_eq!(format_usd(2_450_000_000.0), "$2.5B");
         assert_eq!(format_usd(999_999_999.0), "$1.0B");
         assert_eq!(format_usd(999_600.0), "$1.0M");
+        // A real filing's stored total (briefing 722), once headlined "$157.1B".
+        assert_eq!(format_usd(157_077_250.0), "$157.1M");
     }
 }
