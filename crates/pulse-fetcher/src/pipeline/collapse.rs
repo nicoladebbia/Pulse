@@ -135,9 +135,10 @@ pub const LONGER_TITLE_MIN_RATIO: f64 = 1.5;
 /// ignored `real_briefings` test): about 125 more stories fold, nearly all one
 /// event told at two lengths (the FCC's SpaceX satellites, Jensen Huang's
 /// return, Maria Elvira Salazar's recount, Amazon's Ergo model). About one in
-/// fifteen are different stories of one recurring event whose name alone gives
-/// four words ("Art Basel Miami Beach" features, South Florida weather on
-/// Election Day).
+/// ten are different stories of one recurring event whose name alone gives
+/// four words: on art-week days several Art Basel Miami Beach pieces (the
+/// protesters, a sculpture, the water taxis) become one card, and South Florida
+/// rain folded into Election Day's polls opening.
 pub fn short_title_in_longer(a: &OriginalTitle, b: &OriginalTitle, headline_a: &HashSet<String>, headline_b: &HashSet<String>) -> bool {
     if a.language.is_empty() || a.language != b.language {
         return false;
