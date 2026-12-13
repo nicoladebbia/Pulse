@@ -814,7 +814,10 @@ struct Holding {
     issuer_name: String,
     title_of_class: String,
     cusip: String,
-    value_thousands: f64,   // Market value in thousands of dollars
+    /// Market value in whole dollars. Since January 2023 the SEC's 13F
+    /// information table reports `<value>` rounded to the nearest dollar (it
+    /// used to be thousands), and only the last week's filings are read.
+    value_usd: f64,
     shares: f64,
 }
 
@@ -979,14 +982,14 @@ async fn fetch_filing_type_13f(
                     "issuer": h.issuer_name,
                     "class": h.title_of_class,
                     "cusip": h.cusip,
-                    "value_thousands": h.value_thousands,
+                    "value_usd": h.value_usd,
                     "shares": h.shares,
                 })
             }).collect();
             metadata["holdings"] = serde_json::json!(holdings_json);
             metadata["total_holdings_count"] = serde_json::json!(holdings.len());
-            let total_value: f64 = holdings.iter().map(|h| h.value_thousands).sum();
-            metadata["total_portfolio_value_thousands"] = serde_json::json!(total_value);
+            let total_value: f64 = holdings.iter().map(|h| h.value_usd).sum();
+            metadata["total_portfolio_value_usd"] = serde_json::json!(total_value);
         }
 
         articles.push(RawArticle {
@@ -1074,14 +1077,14 @@ fn parse_13f_xml(xml: &str) -> anyhow::Result<Vec<Holding>> {
                 issuer_name: issuer,
                 title_of_class: class,
                 cusip,
-                value_thousands: value,
+                value_usd: value,
                 shares,
             });
         }
     }
 
     // Sort by value descending, keep top 50
-    holdings.sort_by(|a, b| b.value_thousands.partial_cmp(&a.value_thousands).unwrap_or(std::cmp::Ordering::Equal));
+    holdings.sort_by(|a, b| b.value_usd.partial_cmp(&a.value_usd).unwrap_or(std::cmp::Ordering::Equal));
     holdings.truncate(50);
 
     if holdings.is_empty() {
@@ -1100,16 +1103,24 @@ fn extract_13f_field(entry: &str, field: &str) -> Option<String> {
         .or_else(|| extract_xml_field(entry, field))
 }
 
+/// Words a dollar amount the way a headline does: `$157.1M`, `$25.6B`, `$840K`.
+fn format_usd(dollars: f64) -> String {
+    // Thresholds sit where rounding would print "1000.0M" or "1000K".
+    if dollars >= 999_950_000.0 {
+        format!("${:.1}B", dollars / 1_000_000_000.0)
+    } else if dollars >= 999_500.0 {
+        format!("${:.1}M", dollars / 1_000_000.0)
+    } else if dollars >= 999.5 {
+        format!("${:.0}K", dollars / 1_000.0)
+    } else {
+        format!("${:.0}", dollars)
+    }
+}
+
 /// Build human-readable title/snippet for a 13F filing with holdings.
 fn build_13f_text(entity: &str, holdings: &[Holding]) -> (String, String) {
-    let total_value: f64 = holdings.iter().map(|h| h.value_thousands).sum();
-    let total_value_display = if total_value >= 1_000_000.0 {
-        format!("${:.1}B", total_value / 1_000_000.0)
-    } else if total_value >= 1_000.0 {
-        format!("${:.0}M", total_value / 1_000.0)
-    } else {
-        format!("${:.0}K", total_value)
-    };
+    let total_value: f64 = holdings.iter().map(|h| h.value_usd).sum();
+    let total_value_display = format_usd(total_value);
 
     let top_names: Vec<&str> = holdings.iter()
         .take(5)
@@ -1126,16 +1137,9 @@ fn build_13f_text(entity: &str, holdings: &[Holding]) -> (String, String) {
         "13F institutional holdings: {} reported {} total portfolio value across {} positions. \
          Top holdings: {}.",
         entity, total_value_display, holdings.len(),
-        holdings.iter().take(10).map(|h| {
-            let val = if h.value_thousands >= 1_000_000.0 {
-                format!("${:.1}B", h.value_thousands / 1_000_000.0)
-            } else if h.value_thousands >= 1_000.0 {
-                format!("${:.0}M", h.value_thousands / 1_000.0)
-            } else {
-                format!("${:.0}K", h.value_thousands)
-            };
-            format!("{} ({})", h.issuer_name, val)
-        }).collect::<Vec<_>>().join(", ")
+        holdings.iter().take(10)
+            .map(|h| format!("{} ({})", h.issuer_name, format_usd(h.value_usd)))
+            .collect::<Vec<_>>().join(", ")
     );
 
     (title, snippet)
@@ -1267,4 +1271,52 @@ fn clean_html(s: &str) -> String {
         }
     }
     result.trim().to_string()
+}
+
+#[cfg(test)]
+mod thirteen_f_tests {
+    use super::*;
+
+    /// One holding as a filer writes it: `<value>` in whole dollars.
+    fn info_table(entries: &[(&str, &str, &str)]) -> String {
+        let rows: String = entries.iter().map(|(issuer, value, shares)| format!(
+            "<infoTable><nameOfIssuer>{issuer}</nameOfIssuer><titleOfClass>COM</titleOfClass>\
+             <cusip>000000000</cusip><value>{value}</value>\
+             <shrsOrPrnAmt><sshPrnamt>{shares}</sshPrnamt><sshPrnamtType>SH</sshPrnamtType></shrsOrPrnAmt>\
+             </infoTable>"
+        )).collect();
+        format!("<?xml version=\"1.0\"?><informationTable>{rows}</informationTable>")
+    }
+
+    #[test]
+    fn values_are_read_as_whole_dollars() {
+        // The filing the tester saw: 60,734 Microsoft shares worth $25,552,008
+        // ($420.72 a share). It was worded as $25.6B.
+        let xml = info_table(&[
+            ("MICROSOFT CORP", "25552008", "60734"),
+            ("APPLE INC", "131547992", "500000"),
+        ]);
+        let holdings = parse_13f_xml(&xml).expect("parses");
+        assert_eq!(holdings[0].issuer_name, "APPLE INC");
+        assert_eq!(holdings[1].value_usd, 25_552_008.0);
+
+        let (title, snippet) = build_13f_text("Small Adviser LLC", &holdings);
+        assert_eq!(
+            title,
+            "Small Adviser LLC reports $157.1M portfolio (2 holdings) — top: APPLE INC, MICROSOFT CORP"
+        );
+        assert!(snippet.contains("MICROSOFT CORP ($25.6M)"), "{snippet}");
+        assert!(snippet.contains("APPLE INC ($131.5M)"), "{snippet}");
+    }
+
+    #[test]
+    fn amounts_are_worded_in_their_own_unit() {
+        assert_eq!(format_usd(420.0), "$420");
+        assert_eq!(format_usd(840_000.0), "$840K");
+        assert_eq!(format_usd(25_552_008.0), "$25.6M");
+        assert_eq!(format_usd(157_100_000.0), "$157.1M");
+        assert_eq!(format_usd(2_450_000_000.0), "$2.5B");
+        assert_eq!(format_usd(999_999_999.0), "$1.0B");
+        assert_eq!(format_usd(999_600.0), "$1.0M");
+    }
 }
