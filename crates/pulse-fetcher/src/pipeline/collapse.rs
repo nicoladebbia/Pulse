@@ -15,7 +15,8 @@
 //! The AI writes each copy's headline on its own, so two copies of one event can
 //! come out with headlines that share little ("Cyberattack on ASL Savona..." /
 //! "Rhysida Ransomware Hits Italian Health Authority..."); their original titles,
-//! as the outlet wrote them, are then compared too ([`same_original_title`]).
+//! as the outlet wrote them, are then compared too ([`same_original_title`],
+//! and [`short_title_in_longer`] for a short title and a much longer one).
 //! The best-ranked copy stays (the app's rank: relevance when analyze scored it,
 //! otherwise importance; ties to the earlier one) and the rest become its
 //! *twins*: their outlets are written as the kept story's extra sources, and the
@@ -49,6 +50,8 @@ pub enum Repeat {
     /// A different article whose AI headline differs but whose original title,
     /// in the outlet's own language, tells the same story ([`same_original_title`]).
     NearSameOriginalTitle,
+    /// A different article whose original title is a short version of the
+    /// other's much longer one, in the same language ([`short_title_in_longer`]).
     LongerOriginalTitle,
 }
 
@@ -104,10 +107,37 @@ pub fn same_original_title(a: &OriginalTitle, b: &OriginalTitle, headline_a: &Ha
     a.numbers.is_empty() || b.numbers.is_empty() || !a.numbers.is_disjoint(&b.numbers)
 }
 
+/// The least number of content words a short original title must share with a
+/// much longer one for [`short_title_in_longer`]: enough for the place, the
+/// organiser and the cause of one event ("corteo", "Usb", "Roma", "carovita").
 pub const LONGER_TITLE_MIN_SHARED: usize = 4;
+/// The share of the short title's content words that must be in the long one.
 pub const LONGER_TITLE_SHORT_SHARE: f64 = 0.5;
-pub const LONGER_TITLE_MIN_RATIO: f64 = 1.0;
+/// How much longer (in content words) the long title must be than the short one.
+pub const LONGER_TITLE_MIN_RATIO: f64 = 1.5;
 
+/// True when one original title is a short version of a much longer one in the
+/// same language: the long title has at least [`LONGER_TITLE_MIN_RATIO`] times
+/// the short one's content words, the two share at least
+/// [`LONGER_TITLE_MIN_SHARED`] of them and at least [`LONGER_TITLE_SHORT_SHARE`]
+/// of the short one's, the AI headlines share at least
+/// [`ORIGINAL_TITLE_MIN_SHARED_HEADLINE_WORDS`] content words, and the titles do
+/// not give different figures.
+///
+/// [`same_original_title`] needs half of the *longer* title's words, so a full
+/// wire title with the arrests and the injured ("Corteo di studenti e Usb a Roma
+/// contro carovita e guerra: scontri con le forze dell'ordine. Due fermati, 8
+/// poliziotti feriti") never matched the short one of the same march ("Corteo a
+/// Roma: tensione tra manifestanti e agenti. Otto feriti tra le forze
+/// dell'ordine"), and the 12 Dec 2026 evening briefing showed the march twice.
+///
+/// Calibrated on the daily briefings of 1 Nov - 12 Dec 2026 (replayed by the
+/// ignored `real_briefings` test): about 125 more stories fold, nearly all one
+/// event told at two lengths (the FCC's SpaceX satellites, Jensen Huang's
+/// return, Maria Elvira Salazar's recount, Amazon's Ergo model). About one in
+/// fifteen are different stories of one recurring event whose name alone gives
+/// four words ("Art Basel Miami Beach" features, South Florida weather on
+/// Election Day).
 pub fn short_title_in_longer(a: &OriginalTitle, b: &OriginalTitle, headline_a: &HashSet<String>, headline_b: &HashSet<String>) -> bool {
     if a.language.is_empty() || a.language != b.language {
         return false;
@@ -232,7 +262,7 @@ pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
         });
         match found {
             Some((k, why)) => {
-                if why == Repeat::NearSameOriginalTitle {
+                if matches!(why, Repeat::NearSameOriginalTitle | Repeat::LongerOriginalTitle) {
                     // The phase's summary line counts every fold together; name these.
                     tracing::info!(
                         "Folded by original title: {:?} into {:?}",
@@ -783,6 +813,100 @@ mod tests {
     }
 
     #[test]
+    fn a_short_title_folds_into_a_much_longer_one_of_the_same_event() {
+        // The 12 Dec 2026 evening briefing: one Rome march under two cards. The
+        // long title shares five of the short one's nine words, far from half
+        // of its own fourteen, so `same_original_title` did not match it.
+        let short = story_titled(
+            "https://ilsole24ore/roma",
+            "Rome Protest Escalates: Eight Police Officers Injured as Demonstrators Clash",
+            "Corteo a Roma: tensione tra manifestanti e agenti. Otto feriti tra le forze dell\u{2019}ordine",
+            "it",
+            7,
+        );
+        let long = story_titled(
+            "https://ilfattoquotidiano/roma",
+            "Rome Student Protests Turn Violent: Clashes with Police Over Cost of Living and Military Spending",
+            "Corteo di studenti e Usb a Roma contro carovita e guerra: scontri con le forze dell\u{2019}ordine. Due fermati, 8 poliziotti feriti",
+            "it",
+            3,
+        );
+        let (a, b) = (OriginalTitle::of(&short.article), OriginalTitle::of(&long.article));
+        let (ha, hb) = (crate::dedup::headline_words(&short.headline), crate::dedup::headline_words(&long.headline));
+        assert!(!same_original_title(&a, &b, &ha, &hb));
+        assert!(short_title_in_longer(&a, &b, &ha, &hb));
+        assert!(short_title_in_longer(&b, &a, &hb, &ha));
+
+        let c = collapse_repeats(analysis(vec![long, short]));
+        assert_eq!(c.analysis.curated_stories.len(), 1);
+        assert_eq!(c.analysis.curated_stories[0].article.url, "https://ilsole24ore/roma");
+        assert_eq!(c.count(Repeat::LongerOriginalTitle), 1);
+    }
+
+    #[test]
+    fn titles_of_like_length_sharing_four_words_stay_apart() {
+        // Two Black Friday guides of one outlet: four words in common, but
+        // neither title is a short version of the other.
+        let c = collapse_repeats(analysis(vec![
+            story_titled(
+                "https://wired/chairs",
+                "Herman Miller Black Friday Sale Offers Deals on Chairs",
+                "The Best Herman Miller Black Friday Deals on Office Chairs, Desks, and More",
+                "en",
+                4,
+            ),
+            story_titled(
+                "https://wired/apple",
+                "Apple Black Friday Deals on AirPods and MacBooks",
+                "Apple Black Friday Deals (2026): AirPods, iPads, MacBooks, and More",
+                "en",
+                4,
+            ),
+        ]));
+        assert!(c.twins.is_empty());
+    }
+
+    #[test]
+    fn a_short_title_in_a_longer_one_needs_its_language_figures_and_headlines() {
+        let short = story_titled(
+            "https://a/1",
+            "SpaceX Wins FCC Approval for Satellites",
+            "The FCC has authorized SpaceX to deploy 1 million satellites",
+            "en",
+            5,
+        );
+        let long = story_titled(
+            "https://b/1",
+            "FCC Approves SpaceX Satellite Data Centers",
+            "SpaceX gets FCC approval for 1 million satellites to build data centers in space, Brendan Carr says",
+            "en",
+            5,
+        );
+        let (a, b) = (OriginalTitle::of(&short.article), OriginalTitle::of(&long.article));
+        let (ha, hb) = (crate::dedup::headline_words(&short.headline), crate::dedup::headline_words(&long.headline));
+        assert!(short_title_in_longer(&a, &b, &ha, &hb));
+
+        let mut other_language = b.clone();
+        other_language.language = "it".to_string();
+        assert!(!short_title_in_longer(&a, &other_language, &ha, &hb));
+
+        let other_figure = OriginalTitle::of(
+            &story_titled(
+                "https://b/2",
+                "x",
+                "SpaceX gets FCC approval for 2 million satellites to build data centers in space, Brendan Carr says",
+                "en",
+                5,
+            )
+            .article,
+        );
+        assert!(!short_title_in_longer(&a, &other_figure, &ha, &hb));
+
+        let unrelated = crate::dedup::headline_words("Brendan Carr Testifies Before Congress");
+        assert!(!short_title_in_longer(&a, &b, &ha, &unrelated));
+    }
+
+    #[test]
     fn original_titles_in_two_languages_are_not_compared() {
         let a = OriginalTitle::of(&story_titled("https://a/1", "x", "Nvidia apre indagine sul Ceo Huang spia cinese", "it", 5).article);
         let mut b = a.clone();
@@ -1115,7 +1239,8 @@ mod real_data {
             .unwrap()
             .filter_map(|r| r.ok())
             .collect();
-        let (mut before, mut after, mut same_article, mut same_headline, mut near, mut original) = (0, 0, 0, 0, 0, 0);
+        let (mut before, mut after, mut same_article, mut same_headline, mut near, mut original, mut longer) =
+            (0, 0, 0, 0, 0, 0, 0);
         for id in ids {
             let a = load(&conn, id);
             let n = a.curated_stories.len();
@@ -1127,6 +1252,7 @@ mod real_data {
             same_headline += c.count(Repeat::SameHeadline);
             near += c.count(Repeat::NearSameHeadline);
             original += c.count(Repeat::NearSameOriginalTitle);
+            longer += c.count(Repeat::LongerOriginalTitle);
             assert_eq!(extraction_plan(&c.analysis.curated_stories, &c.twins, &c.original_order).len(), n);
             if shown.contains(&id) {
                 println!("\n== briefing {id}: {n} -> {} stories", c.analysis.curated_stories.len());
@@ -1135,21 +1261,11 @@ mod real_data {
                 println!("-- front page after");
                 front_page(&c.analysis).iter().for_each(|l| println!("   {l}"));
                 println!("-- folded by original title");
-                for t in c.twins.iter().filter(|t| t.why == Repeat::NearSameOriginalTitle) {
-                    let home = &c.analysis.curated_stories[t.kept];
-                    println!("   {}\n     into {}", t.story.article.title, home.article.title);
-                }
-            }
-            for t in c.twins.iter().filter(|t| t.why == Repeat::LongerOriginalTitle) {
-                let home = &c.analysis.curated_stories[t.kept];
-                let (x, y) = (OriginalTitle::of(&t.story.article), OriginalTitle::of(&home.article));
-                let sh = x.words.intersection(&y.words).count();
-                let wa = crate::dedup::headline_words(&t.story.headline);
-                let wb = crate::dedup::headline_words(&home.headline);
-                println!("NEW b{id} sh={sh} {}/{} hl={} [{}] {}\n      into {}\n      AI {} | {}", x.words.len(), y.words.len(), wa.intersection(&wb).count(), t.story.article.language, t.story.article.title, home.article.title, t.story.headline, home.headline);
-            }
-            if false {
-                for t in c.twins.iter() {
+                for t in c
+                    .twins
+                    .iter()
+                    .filter(|t| matches!(t.why, Repeat::NearSameOriginalTitle | Repeat::LongerOriginalTitle))
+                {
                     let home = &c.analysis.curated_stories[t.kept];
                     println!("   {}\n     into {}", t.story.article.title, home.article.title);
                 }
@@ -1158,7 +1274,7 @@ mod real_data {
         println!(
             "\nAll daily briefings since {since}: {before} -> {after} news stories \
              ({same_article} same article, {same_headline} same headline, {near} near-same headline, \
-             {original} near-same original title)"
+             {original} near-same original title, {longer} short title in a longer one)"
         );
     }
 }
