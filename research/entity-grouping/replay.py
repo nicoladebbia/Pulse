@@ -34,7 +34,9 @@ mark was kept and the rule tightened to the one above before this file was commi
 A dry run of the Rust port on a database copy then showed two misses of the ticker guess
 (MSDL taken for ambiguous with Morgan Stanley; TruBridge's guess dropped though its company
 is no longer in the list); the longest-name and cannot-judge parts above were added and
-this replay re-run, still before any trading code was committed.
+this replay re-run, still before any trading code was committed. A second dry run showed
+names losing their right ticker over a leading "The" ("THE BOEING COMPANY", "The PNC
+Financial Services Group"); words() now drops a leading "the", re-run likewise.
 
 Label (fixed before the new rule was run, so it cannot be fitted): a name-containment merge
 whose two sides both carry a CIK (from `entity_tickers` at confidence >= 0.95 or written in
@@ -110,12 +112,16 @@ def normalize(name):
 
 
 def words(s):
-    """Whole words, lowercased, punctuation trimmed from each end, "(cik ...)" cut."""
+    """Whole words, lowercased, punctuation trimmed from each end, "(cik ...)" cut, a
+    leading "the" dropped."""
     out = []
     for t in cut_cik(s.lower()).split():
         t = t.strip("".join(c for c in set(t) if not c.isalnum()))
         if t:
             out.append(t)
+    # A leading "the" is not part of the name: "The Boeing Company" is Boeing Co.
+    if len(out) > 1 and out[0] == "the":
+        out = out[1:]
     return out
 
 
