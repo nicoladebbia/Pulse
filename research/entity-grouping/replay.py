@@ -22,13 +22,19 @@ New rule (what the Rust change will do):
     CIK) cannot join the "Apple" group.
   * A group that learns its company (a name with a CIK joins it) keeps that company. A
     name's CIK is the one written in it, else the CIK of its ticker mapping.
-  * The fuzzy SEC ticker guess (step 3, confidence 0.6) needs the name to be the start of
-    the listed name (or the listed name the start of it) and exactly one listed company
-    (one CIK) to fit; two or more is a guess, not a match.
+  * The fuzzy SEC ticker guess (step 3, confidence 0.6) needs leading words: when the name
+    starts with listed names, the longest of them must be one company; else the listed
+    names that start with the name must be one company. Two or more is a guess, not a
+    match. An existing guess is dropped only when its company is still listed and the
+    rule does not give it (a company gone from the list cannot be judged).
 
 History: a first version (leading words + not generic + no differing CIKs between the
 two names only) cleared M1-M3 but missed M4 (37% fewer multi-CIK groups, mark 50%). The
 mark was kept and the rule tightened to the one above before this file was committed.
+A dry run of the Rust port on a database copy then showed two misses of the ticker guess
+(MSDL taken for ambiguous with Morgan Stanley; TruBridge's guess dropped though its company
+is no longer in the list); the longest-name and cannot-judge parts above were added and
+this replay re-run, still before any trading code was committed.
 
 Label (fixed before the new rule was run, so it cannot be fitted): a name-containment merge
 whose two sides both carry a CIK (from `entity_tickers` at confidence >= 0.95 or written in
@@ -166,21 +172,32 @@ class Sec:
         return {c or ("?" + " ".join(tw)) for tw, c in self.by_first[w[0]] if starts_with(tw, w)}
 
     def fuzzy_new(self, name):
-        """New step 3 of resolve_ticker_sec: one listed company, leading words."""
+        """New step 3 of resolve_ticker_sec. When the name starts with listed names, the
+        longest of them must be one company ("morgan stanley direct lending fund (msdl)" is
+        MSDL, not Morgan Stanley); else the listed names starting with it must be one."""
         nl = cut_cik(name.strip().lower())
         if len(nl) < 5:
             return None
         nw = words(nl)
         if not nw:
             return None
-        hits = {}
+        inside, longer = {}, {}
         for k, kw, t, c in self.raw_by_first[nw[0]]:
-            if starts_with(kw, nw) or (len(" ".join(kw)) >= 5 and starts_with(nw, kw)):
-                hits.setdefault(c or t, []).append(t)
+            if len(" ".join(kw)) >= 5 and starts_with(nw, kw):
+                inside.setdefault(len(kw), {}).setdefault(c or t, []).append(t)
+            elif starts_with(kw, nw):
+                longer.setdefault(c or t, []).append(t)
+        hits = inside[max(inside)] if inside else longer
         if len(hits) != 1:
             return None
         ((c, ts),) = hits.items()
         return (sorted(ts)[0], c)
+
+    def lists(self, cik, ticker):
+        """Is this company in the current list at all (else a guess cannot be judged)?"""
+        if not hasattr(self, "_known"):
+            self._known = {c for _, _, c in self.entries if c} | {t for _, t, _ in self.entries}
+        return (cik_of(cik) or ticker) in self._known
 
 
 def contains_ok_new(c_norm, e_norm, c_cik, e_cik, sec):
@@ -307,7 +324,12 @@ def main():
                 and rule == "new"
             ):
                 hit = sec.fuzzy_new(name)
-                if hit is None or hit[1] != cik_of(cik):
+                agrees = hit is not None and (
+                    hit[1] == cik_of(cik) if hit[1] and cik_of(cik) else hit[0] == tk
+                )
+                # Dropped only when refuted: the company is listed and the rule does not
+                # give it for this name. A company gone from the list cannot be judged.
+                if not agrees and sec.lists(cik, tk):
                     tk, cik, conf = None, None, None
             # The company a name is known to be: a CIK written in the name, else the CIK
             # of its ticker mapping (the 0.6 guesses the new rule rejects are gone above).

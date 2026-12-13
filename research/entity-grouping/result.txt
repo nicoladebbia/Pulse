@@ -1,6 +1,6 @@
 entities 49098, SEC names 7951
 old rule: 28491 groups, 4802 containment merges
-new rule: 29342 groups
+new rule: 29332 groups
 M1 tester cases (name, wrong ticker, shown old, shown new, split):
     ('National Aeronautics and Space Administration', 'YSS', 'YSS', None, True)
     ('United States', 'USLM', 'UNG', None, True)
@@ -9,7 +9,7 @@ M2 same-CIK containment merges kept: 419/420 = 99.8%
     lost: ('F5, INC.  (CIK 0001048695)', 'F5, INC.  (FFIV)  (CIK 0001048695)')
 M3 different-CIK containment merges dropped: 122/122 = 100.0%
 M4 groups with 2+ CIKs: old 219, new 4 (98.2% fewer)
-fuzzy 0.6 tickers kept by the new step 3: 1371/1513
+fuzzy 0.6 tickers kept by the new step 3: 1411/1513
 Signals list (last 7 days, 751 names): 30 change ticker (score, convergence, name, old, new):
     (0.158, 0, 'National Aeronautics and Space Administration', 'YSS', None)
     (0.134, 0, 'DLH, LLC', None, 'DLHC')
@@ -21,8 +21,8 @@ Signals list (last 7 days, 751 names): 30 change ticker (score, convergence, nam
     (0.027, 0, 'SIERRA PACIFIC POWER CO', 'BSRR', None)
     (0.027, 0, 'PAR TECHNOLOGY CORP  (PAR)  (CIK 0000708821)', None, 'PAR')
     (0.027, 0, 'PAR TECHNOLOGY CORP  (PAR)', None, 'PAR')
-    (0.027, 0, 'TruBridge, Inc.  (TBRG)', 'TBRG', None)
     (0.027, 0, 'Morgan Stanley Direct Lending Fund  (MSDL)  (CIK 0001782524)', 'MS-PL', 'MSDL')
+    (0.027, 0, 'Morgan Stanley Direct Lending Fund  (MSDL)', 'MS-PL', 'MSDL')
     (0.027, 0, 'PUZZLE BOX GOVERNMENT RELATIONS ON BEHALF OF CAULDRON MOLECULES', 'BOX', None)
     (0.027, 0, 'Monroe Capital Enhanced Corporate Lending Fund  (CIK 0002061670)', 'ENHA', None)
     (0.027, 0, 'Restaurant Brands International Limited Partnership  (QSP, RSTRF)  (CIK 0001618755)', 'QSR', None)
