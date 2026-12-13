@@ -49,6 +49,7 @@ pub enum Repeat {
     /// A different article whose AI headline differs but whose original title,
     /// in the outlet's own language, tells the same story ([`same_original_title`]).
     NearSameOriginalTitle,
+    LongerOriginalTitle,
 }
 
 /// The least number of content words two AI headlines must share before their
@@ -95,6 +96,31 @@ pub fn same_original_title(a: &OriginalTitle, b: &OriginalTitle, headline_a: &Ha
         return false;
     }
     if !crate::dedup::near_same_headline(&a.words, &b.words) {
+        return false;
+    }
+    if headline_a.intersection(headline_b).count() < ORIGINAL_TITLE_MIN_SHARED_HEADLINE_WORDS {
+        return false;
+    }
+    a.numbers.is_empty() || b.numbers.is_empty() || !a.numbers.is_disjoint(&b.numbers)
+}
+
+pub const LONGER_TITLE_MIN_SHARED: usize = 4;
+pub const LONGER_TITLE_SHORT_SHARE: f64 = 0.5;
+pub const LONGER_TITLE_MIN_RATIO: f64 = 1.0;
+
+pub fn short_title_in_longer(a: &OriginalTitle, b: &OriginalTitle, headline_a: &HashSet<String>, headline_b: &HashSet<String>) -> bool {
+    if a.language.is_empty() || a.language != b.language {
+        return false;
+    }
+    let shared = a.words.intersection(&b.words).count();
+    if shared < LONGER_TITLE_MIN_SHARED {
+        return false;
+    }
+    let (short, long) = if a.words.len() <= b.words.len() { (a, b) } else { (b, a) };
+    if (long.words.len() as f64) < LONGER_TITLE_MIN_RATIO * short.words.len() as f64 {
+        return false;
+    }
+    if (shared as f64) < LONGER_TITLE_SHORT_SHARE * short.words.len() as f64 {
         return false;
     }
     if headline_a.intersection(headline_b).count() < ORIGINAL_TITLE_MIN_SHARED_HEADLINE_WORDS {
@@ -198,6 +224,8 @@ pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
                 Some((k, Repeat::NearSameHeadline))
             } else if same_original_title(&originals[i], &originals[k], &words[i], &words[k]) {
                 Some((k, Repeat::NearSameOriginalTitle))
+            } else if short_title_in_longer(&originals[i], &originals[k], &words[i], &words[k]) {
+                Some((k, Repeat::LongerOriginalTitle))
             } else {
                 None
             }
@@ -1108,6 +1136,20 @@ mod real_data {
                 front_page(&c.analysis).iter().for_each(|l| println!("   {l}"));
                 println!("-- folded by original title");
                 for t in c.twins.iter().filter(|t| t.why == Repeat::NearSameOriginalTitle) {
+                    let home = &c.analysis.curated_stories[t.kept];
+                    println!("   {}\n     into {}", t.story.article.title, home.article.title);
+                }
+            }
+            for t in c.twins.iter().filter(|t| t.why == Repeat::LongerOriginalTitle) {
+                let home = &c.analysis.curated_stories[t.kept];
+                let (x, y) = (OriginalTitle::of(&t.story.article), OriginalTitle::of(&home.article));
+                let sh = x.words.intersection(&y.words).count();
+                let wa = crate::dedup::headline_words(&t.story.headline);
+                let wb = crate::dedup::headline_words(&home.headline);
+                println!("NEW b{id} sh={sh} {}/{} hl={} [{}] {}\n      into {}\n      AI {} | {}", x.words.len(), y.words.len(), wa.intersection(&wb).count(), t.story.article.language, t.story.article.title, home.article.title, t.story.headline, home.headline);
+            }
+            if false {
+                for t in c.twins.iter() {
                     let home = &c.analysis.curated_stories[t.kept];
                     println!("   {}\n     into {}", t.story.article.title, home.article.title);
                 }
