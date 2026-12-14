@@ -1986,6 +1986,15 @@ mod tests {
         assert!(!p.contains("how this impacts their work, their projects"));
     }
 
+    /// The executive summary and the deep briefing carry the same tragedy rule.
+    #[test]
+    fn exec_and_deep_prompts_never_frame_tragedies_around_the_reader() {
+        use super::super::prompts::{DEEP_SUMMARY_SYSTEM, EXEC_SUMMARY_SYSTEM};
+        assert!(EXEC_SUMMARY_SYSTEM.contains("Never frame crime, accidents, deaths or disasters"));
+        assert!(DEEP_SUMMARY_SYSTEM.contains("never turn crime, accidents, deaths or disasters"));
+        assert!(DEEP_SUMMARY_SYSTEM.contains("only where a real, direct link exists"));
+    }
+
     /// A missing `curation` field must now parse (tolerant defaults) instead of erroring,
     /// and the connections the model DID return must survive — this is the exact
     /// non-compliance mode that degraded briefing 314.

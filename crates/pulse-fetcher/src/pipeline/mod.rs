@@ -1171,7 +1171,7 @@ async fn generate_executive_summary(analysis: &crate::claude::AnalysisResult, db
         }
     }
 
-    let system = "You write executive summaries for a daily intelligence briefing. The reader is a tech founder in Miami who builds AI apps, Shopify tools, and iOS apps. Italian heritage, follows Serie A.\n\nWrite exactly 3-5 sentences synthesizing today's most important developments. Name specific companies, numbers, and developments. Be direct and insightful — no preamble, no bullet points, no greeting. Just flowing prose that answers 'what happened today?'";
+    let system = crate::claude::prompts::EXEC_SUMMARY_SYSTEM;
 
     client.call_text(crate::claude::client::fast_model(), "executive_summary", system, &input, 300).await
 }
@@ -1221,7 +1221,7 @@ async fn generate_deep_summaries(db_path: &std::path::Path) -> anyhow::Result<us
     let mut count = 0;
 
     for (story_id, headline, summary, key_facts, why_it_matters, what_to_watch, sector) in &candidates {
-        let system = "You are an intelligence analyst writing a deep briefing for a tech founder. Write a thorough analysis (400-600 words) structured as:\n\n**Background**: Context and history behind this story\n**Key Players**: Who's involved and their motivations\n**Multiple Angles**: Different perspectives on this development\n**Implications**: What this means for tech, business, and the reader's world\n**What Happens Next**: Prediction of likely outcomes\n\nBe specific — name companies, cite numbers, draw connections. No preamble.";
+        let system = crate::claude::prompts::DEEP_SUMMARY_SYSTEM;
 
         let user_msg = format!(
             "Sector: {}\nHeadline: {}\nSummary: {}\nKey Facts: {}\nWhy It Matters: {}\nWhat to Watch: {}",
