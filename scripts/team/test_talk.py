@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chat  # noqa: E402
 import rules  # noqa: E402
-from test_chat import ChatCase  # noqa: E402
+from test_chat import DAY, ChatCase  # noqa: E402
 
 OK = [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
 
@@ -241,8 +241,11 @@ class Talker(ChatCase):
         self.answer = {"reply": "Sure.", "actions": []}
         self.prompts = []
 
-        def fake_session(text, context, history, run):
+        self.replied = []
+
+        def fake_session(text, context, history, run, replied=None):
             self.prompts.append((text, context, history))
+            self.replied.append(replied)
             return {"ok": True, "data": self.answer}
 
         team.talk_session = fake_session
@@ -503,6 +506,53 @@ class Talker(ChatCase):
         self.assertIn("could not answer", self.fake.said()[-1])
         self.assertEqual(self.gh, [])
         self.assertEqual(list(chat.ASKS.glob("*.json")), [])
+
+    def test_the_message_he_replied_to_reaches_the_session(self):
+        chat.ASKS.mkdir(parents=True, exist_ok=True)
+        quoted = {"from_bot": True, "text": "Got it: I'll release v0.8.11."}
+        (chat.ASKS / "000000000001.json").write_text(json.dumps({"text": "do it", "replied_to": quoted}))
+        self.team.cmd_talk(None)
+        self.assertEqual(self.replied, [quoted])
+        block = self.team.replied_block(quoted)
+        self.assertIn("replies to: your own earlier message", block)
+        self.assertIn("v0.8.11", block)
+        self.assertEqual(self.team.replied_block(None), "")
+        self.assertEqual(self.team.replied_block({"text": "  "}), "")
+
+    def test_the_session_sees_what_still_waits_for_his_tap(self):
+        chat.ask_now(self.line, "Merge 1 pull request into main", "#7", [{"kind": "merge", "pr": 7, "sha": "a"}], DAY)
+        chat.propose("question", "PR #8: needs a look", "Why", key="q8")
+        self.ask_text("do it")
+        self.team.cmd_talk(None)
+        context = self.prompts[0][1]
+        self.assertIn("plan (waits for his tap on Do it)", context)
+        self.assertIn("Merge 1 pull request into main", context)
+        self.assertNotIn("PR #8: needs a look", context)  # queued, never sent: he has not seen it
+
+    def test_an_answer_telegram_drops_waits_in_the_outbox_and_is_remembered(self):
+        self.fake.down = 502
+        self.ask_text("what is open?")
+        self.team.cmd_talk(None)
+        kept = [json.loads(f.read_text()) for f in sorted(chat.OUTBOX.glob("*.json"))]
+        self.assertEqual([k["text"] for k in kept], ["Sure."])
+        self.assertTrue(kept[0]["serious"])  # he is waiting: it goes at any hour
+        turns = json.loads(self.team.TALK_LOG.read_text())
+        self.assertEqual((turns[-1]["he"], turns[-1]["you"]), ("what is open?", "Sure."))
+
+    def test_a_plan_that_never_arrived_is_remembered_as_such(self):
+        self.answer = {"reply": "I will merge #7.", "actions": [{"kind": "merge", "pr": 7}]}
+        self.fake.texts_left = 1  # the reply goes, the plan does not
+        self.ask_text("merge 7")
+        self.team.cmd_talk(None)
+        turns = json.loads(self.team.TALK_LOG.read_text())
+        self.assertIn("did not reach him", turns[-1]["you"])
+
+    def test_a_long_reply_is_remembered_whole(self):
+        self.answer = {"reply": "x" * 1800, "actions": []}
+        self.ask_text("tell me everything")
+        self.team.cmd_talk(None)
+        turns = json.loads(self.team.TALK_LOG.read_text())
+        self.assertEqual(len(turns[-1]["you"]), 1800)
 
     def test_the_next_text_sees_the_one_before(self):
         self.ask_text("what is open?")

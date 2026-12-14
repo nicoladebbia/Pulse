@@ -59,6 +59,10 @@ def set_home(home: Path) -> None:
 set_home(Path(os.environ.get("PULSE_TEAM_HOME") or Path.home() / ".pulse-team"))
 API = "https://api.telegram.org"
 POLL_S = 50  # Telegram holds a getUpdates call open this long
+# Seconds between the tries of one call. The line to Telegram drops often
+# ("Connection reset by peer", hundreds of times since November): one drop
+# used to lose a reply or a plan for good. A rare double text beats a lost one.
+RETRY_WAITS = (1, 3)
 TEXT_MAX = 3900  # Telegram's limit is 4096
 PAIR_MIN = 10
 
@@ -67,6 +71,7 @@ class ChatError(Exception):
     def __init__(self, message: str, code: int = 0):
         super().__init__(message)
         self.code = code
+        self.retry_after = 0  # seconds Telegram asked to wait (429)
 
 
 def log(msg: str) -> None:
@@ -104,7 +109,21 @@ class Bot:
     def _clean(self, text: str) -> str:
         return text.replace(self._token, "<token>") if self._token else text
 
-    def call(self, method: str, params: dict | None = None, wait: int = 20):
+    def call(self, method: str, params: dict | None = None, wait: int = 20, tries: int = 0):
+        """One Bot API call. A dropped connection, a Telegram hiccup (5xx) or
+        "too many requests" (429) is tried again; getUpdates is not (the
+        listener asks again by itself)."""
+        tries = tries or (1 if method == "getUpdates" else 1 + len(RETRY_WAITS))
+        for attempt in range(tries):
+            try:
+                return self._call_once(method, params, wait)
+            except ChatError as e:
+                if attempt + 1 >= tries or not (e.code in (0, 429) or e.code >= 500):
+                    raise
+                time.sleep(e.retry_after or RETRY_WAITS[min(attempt, len(RETRY_WAITS) - 1)])
+        return None  # not reached: the last try returns or raises
+
+    def _call_once(self, method: str, params: dict | None, wait: int):
         req = urllib.request.Request(
             f"{self._base}/bot{self._token}/{method}",
             data=json.dumps(params or {}).encode(),
@@ -114,15 +133,18 @@ class Bot:
             with urllib.request.urlopen(req, timeout=wait) as reply:  # noqa: S310
                 body = json.load(reply)
         except urllib.error.HTTPError as e:
+            detail, after = "", 0
             try:
-                detail = json.load(e).get("description", "")
-            except (OSError, ValueError, AttributeError):
-                detail = ""
+                body = json.load(e)
+                detail = body.get("description", "")
+                after = int((body.get("parameters") or {}).get("retry_after") or 0)
+            except (OSError, ValueError, AttributeError, TypeError):
+                pass
             finally:
                 e.close()
-            raise ChatError(
-                self._clean(f"{method}: HTTP {e.code} {detail}".strip()), e.code
-            ) from None
+            err = ChatError(self._clean(f"{method}: HTTP {e.code} {detail}".strip()), e.code)
+            err.retry_after = min(max(after, 0), 30)
+            raise err from None
         except http.client.HTTPException as e:
             # Its text can quote the address, and the token is part of that.
             raise ChatError(f"{method}: {type(e).__name__}") from None
@@ -415,6 +437,7 @@ def status_text() -> str:
 
 
 def on_press(line: Bot, query: dict, now: dt.datetime) -> None:
+    log("in: button")
     parsed = rules.parse_button(query.get("data") or "")
     reply, shown, act = "I do not know that button.", None, False
     if parsed:
@@ -456,8 +479,23 @@ def on_press(line: Bot, query: dict, now: dt.datetime) -> None:
             line.call("editMessageText", edit)
 
 
+NOT_TEXT = ("voice", "audio", "video_note", "video", "photo", "document", "sticker", "animation")
+
+
 def on_text(line: Bot, message: dict, now: dt.datetime) -> None:
-    command, arg = rules.parse_chat(message.get("text") or "")
+    words = message.get("text") or message.get("caption") or ""
+    kind = next((k for k in NOT_TEXT if k in message), "text")
+    log(f"in: {kind}" + (" (a reply)" if message.get("reply_to_message") else ""))
+    if not words.strip() and kind != "text":
+        # A voice note or a picture alone used to get the help text back,
+        # which reads as if the bot did not understand him.
+        with contextlib.suppress(ChatError):
+            line.say(
+                "I can only read typed text, not voice notes, pictures or files. "
+                "Type it (or dictate it into the keyboard) and I will answer."
+            )
+        return
+    command, arg = rules.parse_chat(words)
     if command == "idea":
         INBOX.mkdir(parents=True, exist_ok=True)
         _save(
@@ -501,10 +539,16 @@ def on_text(line: Bot, message: dict, now: dt.datetime) -> None:
             # Plain words: kept for the talker, which answers them.
             ASKS.mkdir(parents=True, exist_ok=True)
             # Named by the message: one Telegram hands over twice is kept once.
-            _save(
-                ASKS / f"{int(message.get('message_id') or 0):012d}.json",
-                {"text": arg[: rules.TALK_TEXT_MAX], "at": _stamp(now)},
-            )
+            ask = {"text": arg[: rules.TALK_TEXT_MAX], "at": _stamp(now)}
+            quoted = message.get("reply_to_message") or {}
+            if quoted.get("text") or quoted.get("caption"):
+                # He swiped to reply: without the message he answered, "do it"
+                # or "yes, that one" means nothing to the talker.
+                ask["replied_to"] = {
+                    "from_bot": bool((quoted.get("from") or {}).get("is_bot")),
+                    "text": (quoted.get("text") or quoted.get("caption") or "")[: rules.TALK_TEXT_MAX],
+                }
+            _save(ASKS / f"{int(message.get('message_id') or 0):012d}.json", ask)
             with contextlib.suppress(ChatError):  # "typing…" while it thinks
                 line.call("sendChatAction", {"chat_id": line.chat_id, "action": "typing"})
             wake_talker()
@@ -595,17 +639,25 @@ def run() -> int:
     state = state if isinstance(state, dict) else {}
     log("listening")
     wake_talker()  # what was texted or approved while nobody listened
+    drops = 0
     while True:
         try:
             tick(line, state, dt.datetime.now())
+            drops = 0
         except ChatError as e:
-            log(str(e))
             if e.code in (401, 409):
+                log(str(e))
                 # 401: the token was withdrawn. 409: another program is
                 # listening with it. Neither gets better by hammering.
                 time.sleep(120)
                 return 3
-            time.sleep(15)
+            drops += 1
+            # A single drop is the line's usual hiccup: ask again at once, so
+            # a text never waits 15 seconds for it. Only a line that stays
+            # down is written to the log and asked less often.
+            if drops > 1:
+                log(str(e))
+            time.sleep(2 if drops <= 2 else 15)
 
 
 def pair(base: str = "") -> int:
