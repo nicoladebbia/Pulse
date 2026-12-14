@@ -1080,7 +1080,8 @@ PLAN_OPEN_MIN = 120  # a plan shown longer ago than this is too old to say yes t
 SWITCH_DEFAULT_ON = frozenset(
     {"SHORTS_ENABLED", "EVENT_TRADES_ENABLED", "LEARNING_AUTO_APPLY", "EXIT_DRY_RUN"}
 )
-TALK_HISTORY = 8  # earlier turns a session is shown
+TALK_HISTORY = 12  # earlier turns a session is shown
+TALK_TURN_MAX = 2000  # of one earlier reply kept for the next session (500 cut plans in half)
 TALK_TEXT_MAX = 1500  # of one text from Nicola
 # The switches a plan may flip in the installed app's settings, and what each
 # one does when it is on. All of them are about the paper account.

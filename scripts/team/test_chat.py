@@ -141,6 +141,10 @@ class ChatCase(unittest.TestCase):
         chat.wake_talker = lambda: self.woken.append(1)
         chat.save_secrets({"token": TOKEN, "chat_id": OWNER, "user_id": OWNER})
         self.line = chat.bot()
+        # One try per call unless a test is about the retries.
+        waits = chat.RETRY_WAITS
+        self.addCleanup(setattr, chat, "RETRY_WAITS", waits)
+        chat.RETRY_WAITS = ()
 
     @staticmethod
     def _restore(old):
@@ -565,6 +569,94 @@ class Incoming(ChatCase):
         self.assertEqual(len(self.fake.said()), said)  # plain words: for the talker
         self.assertEqual(len(list(chat.ASKS.glob("*.json"))), 1)
         self.assertNotIn("nothing", self.asked()[0]["note"])
+
+    def test_a_dropped_line_is_tried_again_so_a_reply_is_not_lost(self):
+        chat.RETRY_WAITS = (0, 0)
+        failures = iter([True, True])  # the first two sends fail, the third goes
+        answer = self.fake.answer
+
+        def flaky(method, params):
+            if method == "sendMessage" and next(failures, False):
+                self.fake.calls.append((method, params))
+                return 502, {"ok": False, "description": "Bad Gateway"}
+            return answer(method, params)
+
+        self.fake.answer = flaky
+        self.assertTrue(self.line.say("the answer"))
+        self.assertEqual(self.fake.said(), ["the answer"] * 3)
+
+    def test_too_many_requests_waits_as_telegram_asks_at_most_30s(self):
+        chat.RETRY_WAITS = (0, 0)
+        waited = []
+        sleep = chat.time.sleep
+        self.addCleanup(setattr, chat.time, "sleep", sleep)
+        chat.time.sleep = waited.append
+        answer, n = self.fake.answer, iter([5, 999])
+
+        def busy(method, params):
+            after = next(n, None)
+            if method == "sendMessage" and after:
+                self.fake.calls.append((method, params))
+                return 429, {"ok": False, "description": "Too Many Requests", "parameters": {"retry_after": after}}
+            return answer(method, params)
+
+        self.fake.answer = busy
+        self.line.say("hi")
+        self.assertEqual(waited, [5, 30])
+
+    def test_typing_never_holds_up_the_talker(self):
+        order = []
+        chat.wake_talker = lambda: order.append("wake")
+        self.fake.down = 502
+        chat.handle(self.line, text(1, "what is open?"), DAY)
+        self.assertEqual(order, ["wake"])
+        self.assertEqual(len(self.fake.of("sendChatAction")), 1)  # one try only
+
+    def test_a_refused_text_is_not_tried_again(self):
+        chat.RETRY_WAITS = (0, 0)
+        self.fake.down = 400
+        with self.assertRaises(chat.ChatError):
+            self.line.say("bad request")
+        self.assertEqual(len(self.fake.said()), 1)  # a 400 does not get better
+
+    def test_getupdates_is_asked_once_per_call(self):
+        chat.RETRY_WAITS = (0, 0)
+        self.fake.down = 502
+        with self.assertRaises(chat.ChatError):
+            self.line.call("getUpdates", {"offset": 0, "timeout": 0})
+        self.assertEqual(len(self.fake.of("getUpdates")), 1)
+
+    def test_a_voice_note_gets_a_clear_answer_not_the_help(self):
+        update = text(1, "")
+        del update["message"]["text"]
+        update["message"]["voice"] = {"file_id": "x", "duration": 3}
+        chat.handle(self.line, update, DAY)
+        self.assertIn("only read typed text", self.fake.said()[-1])
+        self.assertNotIn(rules.CHAT_HELP[:30], self.fake.said()[-1])
+        self.assertFalse(chat.ASKS.exists())
+
+    def test_a_picture_with_words_is_read_by_its_caption(self):
+        update = text(1, "")
+        del update["message"]["text"]
+        update["message"].update({"photo": [{"file_id": "x"}], "caption": "what is this chart?"})
+        chat.handle(self.line, update, DAY)
+        ask = json.loads(min(chat.ASKS.glob("*.json")).read_text())
+        self.assertEqual(ask["text"], "what is this chart?")
+
+    def test_a_reply_carries_the_message_it_answers_to_the_talker(self):
+        update = text(1, "do it", reply_to=321)
+        update["message"]["reply_to_message"].update(
+            {"text": "Got it: I'll release v0.8.11.", "from": {"id": 1, "is_bot": True}}
+        )
+        chat.handle(self.line, update, DAY)
+        ask = json.loads(min(chat.ASKS.glob("*.json")).read_text())
+        self.assertEqual(ask["text"], "do it")
+        self.assertEqual(ask["replied_to"], {"from_bot": True, "text": "Got it: I'll release v0.8.11."})
+        self.assertIn("in: text (a reply)", self.logged)
+
+    def test_incoming_is_logged_by_kind_never_by_content(self):
+        chat.handle(self.line, text(1, "my secret plan"), DAY)
+        self.assertEqual(self.logged, ["in: text"])
 
     def test_a_reply_to_a_plan_is_plain_words_not_a_note(self):
         chat.ask_now(self.line, "Merge", "#7", [{"kind": "merge", "pr": 7, "sha": "a"}], DAY)
