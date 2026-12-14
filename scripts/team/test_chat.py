@@ -585,6 +585,33 @@ class Incoming(ChatCase):
         self.assertTrue(self.line.say("the answer"))
         self.assertEqual(self.fake.said(), ["the answer"] * 3)
 
+    def test_too_many_requests_waits_as_telegram_asks_at_most_30s(self):
+        chat.RETRY_WAITS = (0, 0)
+        waited = []
+        sleep = chat.time.sleep
+        self.addCleanup(setattr, chat.time, "sleep", sleep)
+        chat.time.sleep = waited.append
+        answer, n = self.fake.answer, iter([5, 999])
+
+        def busy(method, params):
+            after = next(n, None)
+            if method == "sendMessage" and after:
+                self.fake.calls.append((method, params))
+                return 429, {"ok": False, "description": "Too Many Requests", "parameters": {"retry_after": after}}
+            return answer(method, params)
+
+        self.fake.answer = busy
+        self.line.say("hi")
+        self.assertEqual(waited, [5, 30])
+
+    def test_typing_never_holds_up_the_talker(self):
+        order = []
+        chat.wake_talker = lambda: order.append("wake")
+        self.fake.down = 502
+        chat.handle(self.line, text(1, "what is open?"), DAY)
+        self.assertEqual(order, ["wake"])
+        self.assertEqual(len(self.fake.of("sendChatAction")), 1)  # one try only
+
     def test_a_refused_text_is_not_tried_again(self):
         chat.RETRY_WAITS = (0, 0)
         self.fake.down = 400

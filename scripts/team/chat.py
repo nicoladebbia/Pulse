@@ -549,9 +549,9 @@ def on_text(line: Bot, message: dict, now: dt.datetime) -> None:
                     "text": (quoted.get("text") or quoted.get("caption") or "")[: rules.TALK_TEXT_MAX],
                 }
             _save(ASKS / f"{int(message.get('message_id') or 0):012d}.json", ask)
+            wake_talker()  # first: "typing…" on a slow line must not hold up the answer
             with contextlib.suppress(ChatError):  # "typing…" while it thinks
-                line.call("sendChatAction", {"chat_id": line.chat_id, "action": "typing"})
-            wake_talker()
+                line.call("sendChatAction", {"chat_id": line.chat_id, "action": "typing"}, tries=1)
             return  # the talker answers; an "on it" would only be noise
     else:
         reply = rules.CHAT_HELP
