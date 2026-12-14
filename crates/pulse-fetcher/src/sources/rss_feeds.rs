@@ -127,6 +127,33 @@ const FEEDS: &[(&str, &str, &str, &str)] = &[
     ("freedom_health", "Peter Attia", "https://peterattiamd.com/feed/", "en"),
 ];
 
+/// Local10 (WPLG) has one feed for the whole site, so its national, world,
+/// politics and business wire copy lands in the Miami sector. Those sections
+/// are dropped here; local, weather, sports and the rest stay.
+const LOCAL10_WIRE_SECTIONS: &[&str] = &["/news/world/", "/news/national/", "/news/politics/", "/business/"];
+
+/// What to do with one feed entry by its link: `None` drops it, otherwise the
+/// language it is written in. Only local10.com links have a rule: its wire
+/// sections are dropped and its `/espanol/` pages are Spanish copies of its own
+/// stories, carried in the same English-labelled feed.
+fn entry_language<'a>(link: &str, feed_lang: &'a str) -> Option<&'a str> {
+    let Ok(parsed) = url::Url::parse(link) else {
+        return Some(feed_lang);
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host != "local10.com" && host != "www.local10.com" {
+        return Some(feed_lang);
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    if LOCAL10_WIRE_SECTIONS.iter().any(|s| path.starts_with(s)) {
+        return None;
+    }
+    if path.starts_with("/espanol/") {
+        return Some("es");
+    }
+    Some(feed_lang)
+}
+
 /// The id a feed's articles carry, and its row in `feed_runs`.
 fn feed_id(name: &str) -> String {
     format!("rss_{}", name.to_lowercase().replace(' ', "_"))
@@ -196,7 +223,13 @@ async fn fetch_single(
     // 48h covers timezone gaps and feeds with stale pub dates)
     let cutoff = chrono::Utc::now() - chrono::Duration::hours(48);
 
-    for entry in feed.entries.iter().take(20) {
+    // Out-of-section entries are dropped before the cap, so a feed still hands
+    // over up to 20 of the entries it is in the briefing for.
+    let wanted = feed.entries.iter().filter_map(|entry| {
+        let link = entry.links.first().map(|l| l.href.as_str()).unwrap_or_default();
+        entry_language(link, lang).map(|language| (entry, language))
+    });
+    for (entry, language) in wanted.take(20) {
         let pub_date = entry.published.or(entry.updated);
 
         // Skip old articles if we have a date
@@ -249,7 +282,7 @@ async fn fetch_single(
                 content_snippet,
                 sector: sector.to_string(),
                 feed_id: feed_id(name),
-                language: lang.to_string(),
+                language: language.to_string(),
                 source_type: "news".to_string(),
                 financial_metadata: None,
             });
@@ -275,5 +308,52 @@ mod tests {
             .filter(|id| !seen.insert(id.clone()))
             .collect();
         assert!(repeated.is_empty(), "feed ids used twice: {repeated:?}");
+    }
+
+    #[test]
+    fn local10_wire_sections_are_dropped() {
+        for link in [
+            "https://www.local10.com/news/world/2026/12/13/israel-coalition-vote/",
+            "https://www.local10.com/news/national/2026/12/12/ohio-school-shooting/",
+            "https://www.local10.com/news/politics/2026/12/12/senate-vote/",
+            "https://www.local10.com/business/2026/12/14/bank-of-japan-tankan-report/",
+            "https://LOCAL10.com/Business/2026/12/14/x/",
+        ] {
+            assert_eq!(entry_language(link, "en"), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn local10_local_sections_are_kept_in_english() {
+        for link in [
+            "https://www.local10.com/news/local/2026/12/13/g20-traffic-closures-miami-beach/",
+            "https://www.local10.com/weather/2026/12/13/cold-front/",
+            "https://www.local10.com/sports/2026/12/13/dolphins/",
+            "https://www.local10.com/news/florida/2026/12/13/tallahassee/",
+            // Only a path that starts with a section counts, not one that mentions it.
+            "https://www.local10.com/news/local/2026/12/13/business-owners-react/",
+        ] {
+            assert_eq!(entry_language(link, "en"), Some("en"), "{link}");
+        }
+    }
+
+    #[test]
+    fn local10_espanol_pages_are_spanish() {
+        let link = "https://www.local10.com/espanol/2026/12/13/cierres-de-trafico-por-el-g20/";
+        assert_eq!(entry_language(link, "en"), Some("es"));
+    }
+
+    #[test]
+    fn other_sites_keep_their_feed_language() {
+        for link in [
+            "https://www.nbcmiami.com/news/world/2026/12/13/story/",
+            "https://wsvn.com/business/story/",
+            "https://example.com/espanol/nota/",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(entry_language(link, "en"), Some("en"), "{link}");
+        }
+        assert_eq!(entry_language("https://www.ansa.it/sito/notizie/mondo/x.html", "it"), Some("it"));
     }
 }
