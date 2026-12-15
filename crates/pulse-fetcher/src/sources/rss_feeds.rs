@@ -132,23 +132,35 @@ const FEEDS: &[(&str, &str, &str, &str)] = &[
 /// are dropped here; local, weather, sports and the rest stay.
 const LOCAL10_WIRE_SECTIONS: &[&str] = &["/news/world/", "/news/national/", "/news/politics/", "/business/"];
 
+/// WSVN's feed is site-wide too: its `/news/us-world/` section is national and
+/// world wire copy (a Brooklyn subway case, a Japanese zoo, Ukraine). Its
+/// `/news/politics/` stays: it is mixed, and carries Miami's own politics (the
+/// G20 at Doral, local protests) next to national stories.
+const WSVN_WIRE_SECTIONS: &[&str] = &["/news/us-world/"];
+
+/// The wire sections dropped from a site-wide local feed, by host.
+fn wire_sections(host: &str) -> &'static [&'static str] {
+    match host.strip_prefix("www.").unwrap_or(host) {
+        "local10.com" => LOCAL10_WIRE_SECTIONS,
+        "wsvn.com" => WSVN_WIRE_SECTIONS,
+        _ => &[],
+    }
+}
+
 /// What to do with one feed entry by its link: `None` drops it, otherwise the
-/// language it is written in. Only local10.com links have a rule: its wire
-/// sections are dropped and its `/espanol/` pages are Spanish copies of its own
-/// stories, carried in the same English-labelled feed.
+/// language it is written in. Only local10.com and wsvn.com links have rules:
+/// their wire sections are dropped, and Local10's `/espanol/` pages are Spanish
+/// copies of its own stories, carried in the same English-labelled feed.
 fn entry_language<'a>(link: &str, feed_lang: &'a str) -> Option<&'a str> {
     let Ok(parsed) = url::Url::parse(link) else {
         return Some(feed_lang);
     };
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    if host != "local10.com" && host != "www.local10.com" {
-        return Some(feed_lang);
-    }
     let path = parsed.path().to_ascii_lowercase();
-    if LOCAL10_WIRE_SECTIONS.iter().any(|s| path.starts_with(s)) {
+    if wire_sections(&host).iter().any(|s| path.starts_with(s)) {
         return None;
     }
-    if path.starts_with("/espanol/") {
+    if (host == "local10.com" || host == "www.local10.com") && path.starts_with("/espanol/") {
         return Some("es");
     }
     Some(feed_lang)
@@ -344,11 +356,38 @@ mod tests {
     }
 
     #[test]
+    fn wsvn_us_world_is_dropped() {
+        for link in [
+            "https://wsvn.com/news/us-world/a-17-year-old-charged-in-brooklyn-subway-killing-should-be-tried-as-an-adult-judge-says/",
+            "https://wsvn.com/news/us-world/michelle-khare-tiny-house-flight/",
+            "https://www.wsvn.com/News/US-World/zelenxyy-invites-trump-to-ukraine/",
+        ] {
+            assert_eq!(entry_language(link, "en"), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn wsvn_local_sections_are_kept() {
+        for link in [
+            "https://wsvn.com/news/local/miami-dade/g20-road-closures/",
+            "https://wsvn.com/news/politics/world-leaders-begin-arriving-in-south-florida-ahead-of-g20-summit/",
+            "https://wsvn.com/sports/miami-heat/heat-win/",
+            "https://wsvn.com/weather-blog/stormy-switch-coming/",
+            "https://wsvn.com/news/help-me-howard/refund/",
+            "https://wsvn.com/espanol/nota/",
+        ] {
+            assert_eq!(entry_language(link, "en"), Some("en"), "{link}");
+        }
+    }
+
+    #[test]
     fn other_sites_keep_their_feed_language() {
         for link in [
             "https://www.nbcmiami.com/news/world/2026/12/13/story/",
             "https://wsvn.com/business/story/",
             "https://example.com/espanol/nota/",
+            "https://example.com/news/us-world/story/",
+            "https://notwsvn.com/news/us-world/story/",
             "not a url",
             "",
         ] {
