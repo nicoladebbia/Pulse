@@ -134,7 +134,8 @@ const LOCAL10_WIRE_SECTIONS: &[&str] = &["/news/world/", "/news/national/", "/ne
 
 /// WSVN's feed is site-wide too: its `/news/us-world/` section is national and
 /// world wire copy (a Brooklyn subway case, a Japanese zoo, Ukraine). Its
-/// `/news/politics/` stays: it carries Miami's own politics (the G20 at Doral).
+/// `/news/politics/` stays: it is mixed, and carries Miami's own politics (the
+/// G20 at Doral, local protests) next to national stories.
 const WSVN_WIRE_SECTIONS: &[&str] = &["/news/us-world/"];
 
 /// The wire sections dropped from a site-wide local feed, by host.
