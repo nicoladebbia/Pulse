@@ -192,11 +192,9 @@ pub(crate) fn card_text(meta: &Value, company_hint: Option<&str>) -> Option<(Str
             String::new()
         }
     };
-    let who = if role.is_empty() {
-        owner.to_string()
-    } else {
-        format!("{owner} ({role})")
-    };
+    // The Signals page shows the headline on one line, so it carries who and
+    // what; the role is in the summary.
+    let who = owner;
 
     let shares = num(meta, "shares");
     let price = num(meta, "price_per_share");
@@ -353,7 +351,7 @@ mod tests {
     #[test]
     fn a_buy_names_company_person_and_amount() {
         let (h, s) = card_text(&hpe_meta(), None).unwrap();
-        assert_eq!(h, "Hewlett Packard Enterprise Co (HPE): Culloty Maeve C (director) bought 12,000 shares ($258K)");
+        assert_eq!(h, "Hewlett Packard Enterprise Co (HPE): Culloty Maeve C bought 12,000 shares ($258K)");
         assert!(s.starts_with("Culloty Maeve C, director at Hewlett Packard Enterprise Co (HPE), bought 12,000 shares at $21.50 a share, about $258,000 in total."), "{s}");
         assert!(s.contains("Holds 40,000 shares after it."));
         assert!(s.contains("2026-12-09"));
@@ -372,7 +370,7 @@ mod tests {
         });
         let hint = company_from_bare_headline("LEVI STRAUSS & CO insider filing (Form 4)");
         let (h, s) = card_text(&meta, hint).unwrap();
-        assert_eq!(h, "LEVI STRAUSS & CO (LEVI): Hillman Karyn (EVP and Chief Product Officer) had 1,181 shares withheld for taxes");
+        assert_eq!(h, "LEVI STRAUSS & CO (LEVI): Hillman Karyn had 1,181 shares withheld for taxes");
         assert!(s.contains("about $26,017 in total"), "{s}");
         assert!(s.contains("2026-12-14"));
     }
@@ -385,7 +383,7 @@ mod tests {
         meta["price_per_share"] = json!(0.0);
         meta["total_value"] = json!(0.0);
         let (h, s) = card_text(&meta, None).unwrap();
-        assert_eq!(h, "Hewlett Packard Enterprise Co (HPE): Culloty Maeve C (director) filed an insider report (Form 4)");
+        assert_eq!(h, "Hewlett Packard Enterprise Co (HPE): Culloty Maeve C filed an insider report (Form 4)");
         assert!(!h.contains(" 0 shares") && !s.contains(" 0 shares"), "{s}");
     }
 
@@ -405,7 +403,8 @@ mod tests {
         meta["is_officer"] = json!(true);
         meta["officer_title"] = json!("General Counsel &amp; Secretary");
         let (h, s) = card_text(&meta, None).unwrap();
-        assert!(h.contains("(General Counsel & Secretary)"), "{h}");
+        assert!(s.contains("General Counsel & Secretary at"), "{s}");
+        assert!(!h.contains("&amp;"), "{h}");
         assert!(!s.contains("&amp;"), "{s}");
     }
 

@@ -569,7 +569,7 @@ mod store_enriched_tests {
         let c = conn();
         store_enriched(&c, 1, "LEVI STRAUSS & CO insider filing (Form 4)", &sale());
         let (h, s, snip, meta) = row(&c, 1);
-        assert_eq!(h, "LEVI STRAUSS & CO (LEVI): Hillman Karyn (EVP) sold 5,000 shares ($110K)");
+        assert_eq!(h, "LEVI STRAUSS & CO (LEVI): Hillman Karyn sold 5,000 shares ($110K)");
         assert!(s.contains("sold 5,000 shares at $22.00 a share"), "{s}");
         assert_eq!(s, snip);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap(), sale());

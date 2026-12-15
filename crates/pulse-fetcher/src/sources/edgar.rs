@@ -1157,7 +1157,7 @@ fn build_filing_text(form_type: &str, entity: &str, src: &EdgarSource) -> (Strin
         .unwrap_or("unknown date");
 
     match form_type {
-        "4" => {
+        "4" | "4/A" => {
             // Until the filing itself is read, name the company it is about
             // (`entity` is usually the person filing). No file label at the
             // end: a Form 4's description is only "FORM 4", "4" or the form's
