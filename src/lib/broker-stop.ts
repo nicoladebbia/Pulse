@@ -14,6 +14,8 @@ export interface BrokerStopInput {
   noAtrFallback: boolean;
   liveTrailingStop: number | null;
   hardStopPrice: number;
+  /** The price the broker stop holds now, if known. */
+  brokerStopPrice?: number | null;
 }
 
 /** The level the broker stop follows right now. */
@@ -52,6 +54,21 @@ export function brokerStopNote(p: BrokerStopInput): string {
       return `${lead} With no ATR data it sits at the fixed stop shown above.`;
     case "hard": {
       const trailing = p.liveTrailingStop ?? 0;
+      const held = p.brokerStopPrice;
+      // A broker stop is never loosened, so one set when the trailing stop was
+      // tighter can stay past the hard stop after the ATR widens.
+      if (
+        held != null &&
+        Number.isFinite(held) &&
+        Math.abs(held - p.hardStopPrice) >
+          Math.max(0.02, p.hardStopPrice * 0.005) &&
+        (p.short ? held < p.hardStopPrice : held > p.hardStopPrice)
+      ) {
+        return (
+          `${lead} It stays where an earlier, tighter trailing stop put it, because it is never loosened; ` +
+          `today's trailing stop (${money(trailing)}) and the hard stop (${money(p.hardStopPrice)}) are both further away. It ${moves}.`
+        );
+      }
       const side = p.short ? "above" : "below";
       const past = p.short ? "falls below" : "climbs above";
       return (

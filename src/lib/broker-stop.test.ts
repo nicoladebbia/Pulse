@@ -39,6 +39,14 @@ describe('brokerStopNote', () => {
 		expect(note).toContain('GTC buy-stop');
 		expect(note).toContain('only moves down');
 	});
+	it('explains a broker stop left tighter than both levels', () => {
+		const note = brokerStopNote({ ...ttmi, brokerStopPrice: 55 });
+		expect(note).toContain('never loosened');
+		expect(note).not.toContain('sits at the hard stop');
+	});
+	it('still says hard stop when the broker holds it (to the cent)', () => {
+		expect(brokerStopNote({ ...ttmi, brokerStopPrice: 47.18 })).toContain('sits at the hard stop');
+	});
 	it('names the fixed stop without ATR data', () => {
 		expect(brokerStopNote({ ...ttmi, noAtrFallback: true })).toContain('fixed stop');
 	});

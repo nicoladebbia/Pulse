@@ -129,7 +129,7 @@
 		{@const t = detail.trade}
 		{@const plan = detail.exit_plan}
 		{@const money = tradeMoney(t, whole)}
-		{@const stopInput = plan ? { short: t.direction === 'short', noAtrFallback: plan.no_atr_fallback, liveTrailingStop: plan.live_trailing_stop, hardStopPrice: plan.hard_stop_price } : null}
+		{@const stopInput = plan ? { short: t.direction === 'short', noAtrFallback: plan.no_atr_fallback, liveTrailingStop: plan.live_trailing_stop, hardStopPrice: plan.hard_stop_price, brokerStopPrice: t.broker_stop_price } : null}
 		<!-- Header -->
 		<div class="mt-4 flex items-start justify-between">
 			<div>
