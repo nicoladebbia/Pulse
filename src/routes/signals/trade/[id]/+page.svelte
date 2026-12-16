@@ -5,6 +5,7 @@
 	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, WholeTrade } from '$lib/tauri/types';
 	import { parseTradeReason } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
+	import { brokerStopBasis, brokerStopNote } from '$lib/broker-stop';
 
 	let tradeId = $derived(Number($page.params.id));
 	let detail = $state<TradeDetail | null>(null);
@@ -128,6 +129,7 @@
 		{@const t = detail.trade}
 		{@const plan = detail.exit_plan}
 		{@const money = tradeMoney(t, whole)}
+		{@const stopInput = plan ? { short: t.direction === 'short', noAtrFallback: plan.no_atr_fallback, liveTrailingStop: plan.live_trailing_stop, hardStopPrice: plan.hard_stop_price } : null}
 		<!-- Header -->
 		<div class="mt-4 flex items-start justify-between">
 			<div>
@@ -342,7 +344,7 @@
 							{#if t.broker_stop_price}
 								<span class="font-mono text-text">{fmt$(t.broker_stop_price)}</span>
 								{#if plan.current_price > 0}<span class="text-text-muted"> ({distPct(t.broker_stop_price, plan.current_price)})</span>{/if}
-								— a real GTC sell-stop held by the broker, so it sells even when Pulse isn't running. It follows the trailing stop below and only moves up.
+								— {stopInput ? brokerStopNote(stopInput) : ''}
 							{:else}
 								<span class="text-text-muted">None yet — the next hourly check during market hours places it.</span>
 							{/if}
@@ -357,6 +359,9 @@
 								— closes ALL. High-water {fmt$(plan.high_water_mark ?? t.entry_price)} −
 								ATR {fmt$(plan.atr)} × {plan.atr_mult.toFixed(1)}
 								<span class="text-text-muted">(flat — does not tighten with age)</span>
+								{#if stopInput && brokerStopBasis(stopInput) === 'hard'}
+									<span class="text-text-muted">Not in effect yet: the hard stop is {t.direction === 'short' ? 'lower' : 'higher'}.</span>
+								{/if}
 							</span>
 						</div>
 					{/if}
