@@ -166,6 +166,25 @@ fn entry_language<'a>(link: &str, feed_lang: &'a str) -> Option<&'a str> {
     Some(feed_lang)
 }
 
+/// A paid piece the publisher labels as such (`sources::sponsored`): a
+/// `sponsored-…` link, a "Sponsored by …" byline or category, or a title or
+/// summary that opens with a sponsored tag ("SPONSORED FEATURE: …"). The Register carries IBM's advertorials in its
+/// headline feed under news-like titles; only the link and byline give them away.
+fn is_sponsored_entry(entry: &feed_rs::model::Entry) -> bool {
+    use super::sponsored::{is_sponsored_label, is_sponsored_link, is_sponsored_title};
+    entry.links.iter().any(|l| is_sponsored_link(&l.href))
+        || entry.authors.iter().any(|a| is_sponsored_label(&a.name))
+        || entry
+            .categories
+            .iter()
+            .any(|c| is_sponsored_label(&c.term) || c.label.as_deref().is_some_and(is_sponsored_label))
+        || entry.title.as_ref().is_some_and(|t| is_sponsored_title(&t.content))
+        || entry
+            .summary
+            .as_ref()
+            .is_some_and(|s| is_sponsored_title(&crate::article_text::strip_tags(&s.content)))
+}
+
 /// The id a feed's articles carry, and its row in `feed_runs`.
 fn feed_id(name: &str) -> String {
     format!("rss_{}", name.to_lowercase().replace(' ', "_"))
@@ -235,9 +254,9 @@ async fn fetch_single(
     // 48h covers timezone gaps and feeds with stale pub dates)
     let cutoff = chrono::Utc::now() - chrono::Duration::hours(48);
 
-    // Out-of-section entries are dropped before the cap, so a feed still hands
-    // over up to 20 of the entries it is in the briefing for.
-    let wanted = feed.entries.iter().filter_map(|entry| {
+    // Out-of-section and sponsored entries are dropped before the cap, so a
+    // feed still hands over up to 20 of the entries it is in the briefing for.
+    let wanted = feed.entries.iter().filter(|entry| !is_sponsored_entry(entry)).filter_map(|entry| {
         let link = entry.links.first().map(|l| l.href.as_str()).unwrap_or_default();
         entry_language(link, lang).map(|language| (entry, language))
     });
@@ -320,6 +339,61 @@ mod tests {
             .filter(|id| !seen.insert(id.clone()))
             .collect();
         assert!(repeated.is_empty(), "feed ids used twice: {repeated:?}");
+    }
+
+    fn entries(xml: &str) -> Vec<feed_rs::model::Entry> {
+        feed_rs::parser::parse(xml.as_bytes()).expect("test feed parses").entries
+    }
+
+    /// The Register's headline feed, with its IBM advertorial (December 2026)
+    /// between two news stories.
+    #[test]
+    fn sponsored_entries_are_dropped() {
+        let feed = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>The Register</title><id>tag:theregister.com</id><updated>2026-12-15T10:00:00Z</updated>
+  <entry>
+    <id>1</id><title>State-sponsored hackers hit water utilities</title><updated>2026-12-15T10:00:00Z</updated>
+    <author><name>Jessica Lyons</name></author>
+    <link rel="alternate" href="https://www.theregister.com/2026/12/15/state_sponsored_hackers_water/"/>
+  </entry>
+  <entry>
+    <id>2</id><title>AI agents: be prepared to fail</title><updated>2026-12-15T09:00:00Z</updated>
+    <author><name>Contributed by IBM</name></author>
+    <link rel="alternate" href="https://www.theregister.com/ai-and-ml/2026/12/15/sponsored-ai-agents-be-prepared-to-fail/"/>
+  </entry>
+  <entry>
+    <id>3</id><title>Storage that scales</title><updated>2026-12-15T08:00:00Z</updated>
+    <author><name>Sponsored by Dell</name></author>
+    <link rel="alternate" href="https://www.theregister.com/2026/12/15/storage_that_scales/"/>
+  </entry>
+  <entry>
+    <id>4</id><title>Backups that work</title><updated>2026-12-15T07:00:00Z</updated>
+    <category term="Sponsored"/>
+    <link rel="alternate" href="https://example.com/2026/12/15/backups/"/>
+  </entry>
+  <entry>
+    <id>5</id><title>Sponsored: five ways to cut cloud costs</title><updated>2026-12-15T06:00:00Z</updated>
+    <link rel="alternate" href="https://example.com/2026/12/15/cloud/"/>
+  </entry>
+  <entry>
+    <id>7</id><title>Agents everywhere</title><updated>2026-12-15T05:30:00Z</updated>
+    <summary type="html">&lt;span class="font-weight-bold"&gt;SPONSORED FEATURE:&lt;/span&gt; Agentic AI sprawl</summary>
+    <link rel="alternate" href="https://example.com/2026/12/15/agents/"/>
+  </entry>
+  <entry>
+    <id>6</id><title>Kernel 6.19 lands</title><updated>2026-12-15T05:00:00Z</updated>
+    <author><name>Liam Proven</name></author>
+    <category term="Software"/>
+    <link rel="alternate" href="https://www.theregister.com/2026/12/15/kernel_619/"/>
+  </entry>
+</feed>"#;
+        let kept: Vec<String> = entries(feed)
+            .iter()
+            .filter(|e| !is_sponsored_entry(e))
+            .map(|e| e.title.as_ref().map(|t| t.content.clone()).unwrap_or_default())
+            .collect();
+        assert_eq!(kept, vec!["State-sponsored hackers hit water utilities", "Kernel 6.19 lands"]);
     }
 
     #[test]
