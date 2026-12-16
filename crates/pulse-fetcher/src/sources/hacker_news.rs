@@ -145,6 +145,8 @@ async fn fetch_endpoint(
                 financial_metadata: None,
             })
         })
+        // A paid piece someone posted (The Register's `sponsored-…` features).
+        .filter(|a| !super::sponsored::is_sponsored_link(&a.url))
         .collect();
 
     tracing::info!("Fetched {} articles from HN ({})", articles.len(), sector);
