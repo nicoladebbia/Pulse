@@ -38,26 +38,28 @@ pub fn is_sponsored_label(label: &str) -> bool {
         || l == "paid content"
 }
 
-/// A title that opens with a sponsored tag: "Sponsored: …", "[Sponsored] …",
-/// "(Sponsored) …", "Sponsored content: …", "Sponsored post: …". A headline that
-/// starts with the word as part of a sentence ("Sponsored visas fall") stays.
+/// A title or summary that opens with a sponsored tag: "Sponsored: …",
+/// "[Sponsored] …", "(Sponsored) …", "Sponsored content: …", "SPONSORED FEATURE:
+/// …", "Sponsored Post - …". The tag must be followed by a separator, so a
+/// headline that starts with the words as part of a sentence ("Sponsored visas
+/// fall", "Sponsored posts surge on TikTok") stays.
 pub fn is_sponsored_title(title: &str) -> bool {
     let t = title.trim_start().to_lowercase();
-    [
-        "sponsored:",
-        "sponsored -",
-        "sponsored –",
-        "sponsored —",
-        "sponsored |",
-        "[sponsored]",
-        "(sponsored)",
-        "sponsored content",
-        "sponsored post",
-        "sponsored feature",
-        "sponsored article",
-    ]
-    .iter()
-    .any(|tag| t.starts_with(tag))
+    if t.starts_with("[sponsored]") || t.starts_with("(sponsored)") {
+        return true;
+    }
+    ["sponsored content", "sponsored post", "sponsored feature", "sponsored article", "sponsored"]
+        .iter()
+        .any(|tag| {
+            t.strip_prefix(tag).is_some_and(|rest| {
+                let trimmed = rest.trim_start();
+                // A dash only counts with a space before it: "Sponsored-content
+                // rules" is a compound word, not a tag.
+                let spaced = trimmed.len() < rest.len();
+                [':', '：', '|'].iter().any(|sep| trimmed.starts_with(*sep))
+                    || (spaced && ['-', '–', '—'].iter().any(|sep| trimmed.starts_with(*sep)))
+            })
+        })
 }
 
 #[cfg(test)]
@@ -133,6 +135,11 @@ mod tests {
             "Sponsored visas fall to a ten-year low",
             "State-sponsored hackers hit utilities",
             "Sponsorship deals lift club revenue",
+            "Sponsored posts surge on TikTok",
+            "Sponsored content rules tightened by FTC",
+            "Sponsored features are coming to Threads",
+            "Sponsored content is everywhere now",
+            "Sponsored-content rules tightened",
             "",
         ] {
             assert!(!is_sponsored_title(title), "{title}");
