@@ -1,6 +1,7 @@
 mod collapse;
 mod cost;
 mod form4;
+mod local_area;
 pub(crate) mod notify;
 pub(crate) mod signals;
 mod tickers;
@@ -398,6 +399,20 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
                     Err(e) => tracing::warn!("Dedicated connections pass failed (non-fatal): {}", e),
                 }
             }
+
+    // Phase 4.4: Leave out Miami cards that are about somewhere else and that analyze
+    // scored as barely relevant (a Minneapolis murder charge, a UK memo leak), instead
+    // of filling the section to 30 with them. Before folding, so a dropped card's
+    // copies are judged on their own.
+    let (analysis, out_of_area) = local_area::drop_out_of_area(analysis);
+    if !out_of_area.is_empty() {
+        tracing::info!(
+            "Left {} out-of-area Miami stories with relevance <= {} out of the briefing: {:?}",
+            out_of_area.len(),
+            local_area::MAX_DROPPED_RELEVANCE,
+            out_of_area.iter().map(|s| s.headline.as_str()).collect::<Vec<_>>()
+        );
+    }
 
     // Phase 4.5: Fold repeated stories into one card (the same article curated
     // twice, the same AI headline, or a near-same rewrite of one event), as the
