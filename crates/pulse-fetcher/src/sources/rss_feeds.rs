@@ -138,26 +138,50 @@ const LOCAL10_WIRE_SECTIONS: &[&str] = &["/news/world/", "/news/national/", "/ne
 /// G20 at Doral, local protests) next to national stories.
 const WSVN_WIRE_SECTIONS: &[&str] = &["/news/us-world/"];
 
-/// The wire sections dropped from a site-wide local feed, by host.
-fn wire_sections(host: &str) -> &'static [&'static str] {
+/// NBC 6's site-wide feed (`nbcmiami.com/news/feed/`, "WTVJ NBC 6") is mostly
+/// NBC News wire copy: in two weeks of December 2026 it gave 12 national and
+/// international stories, 2 Washington politics, 1 tech and no local one. Those
+/// sections, and the CNBC business copy, are dropped from that feed only: NBC 6's
+/// own local feed (`/news/local/feed/`) files some Miami stories under
+/// `/news/national-international/` and Florida politics under `/news/politics/`,
+/// so its entries are kept whatever their section. Health and the rest stay.
+const NBC_MIAMI_WIRE_SECTIONS: &[&str] =
+    &["/news/national-international/", "/news/politics/", "/news/tech/", "/news/business/"];
+
+/// Whether a feed address is NBC 6's site-wide feed (any trailing slash, case
+/// or `www.`), the one feed `NBC_MIAMI_WIRE_SECTIONS` applies to.
+fn is_nbc_miami_site_feed(feed_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(feed_url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    host.strip_prefix("www.").unwrap_or(&host) == "nbcmiami.com"
+        && parsed.path().to_ascii_lowercase().trim_end_matches('/') == "/news/feed"
+}
+
+/// The wire sections dropped from a site-wide local feed, by the link's host
+/// (and, for NBC 6, by the feed the entry came from).
+fn wire_sections(feed_url: &str, host: &str) -> &'static [&'static str] {
     match host.strip_prefix("www.").unwrap_or(host) {
         "local10.com" => LOCAL10_WIRE_SECTIONS,
         "wsvn.com" => WSVN_WIRE_SECTIONS,
+        "nbcmiami.com" if is_nbc_miami_site_feed(feed_url) => NBC_MIAMI_WIRE_SECTIONS,
         _ => &[],
     }
 }
 
 /// What to do with one feed entry by its link: `None` drops it, otherwise the
-/// language it is written in. Only local10.com and wsvn.com links have rules:
-/// their wire sections are dropped, and Local10's `/espanol/` pages are Spanish
-/// copies of its own stories, carried in the same English-labelled feed.
-fn entry_language<'a>(link: &str, feed_lang: &'a str) -> Option<&'a str> {
+/// language it is written in. Only local10.com, wsvn.com and (from NBC 6's
+/// site-wide feed) nbcmiami.com links have rules: their wire sections are
+/// dropped, and Local10's `/espanol/` pages are Spanish copies of its own
+/// stories, carried in the same English-labelled feed.
+fn entry_language<'a>(feed_url: &str, link: &str, feed_lang: &'a str) -> Option<&'a str> {
     let Ok(parsed) = url::Url::parse(link) else {
         return Some(feed_lang);
     };
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     let path = parsed.path().to_ascii_lowercase();
-    if wire_sections(&host).iter().any(|s| path.starts_with(s)) {
+    if wire_sections(feed_url, &host).iter().any(|s| path.starts_with(s)) {
         return None;
     }
     if (host == "local10.com" || host == "www.local10.com") && path.starts_with("/espanol/") {
@@ -258,7 +282,7 @@ async fn fetch_single(
     // feed still hands over up to 20 of the entries it is in the briefing for.
     let wanted = feed.entries.iter().filter(|entry| !is_sponsored_entry(entry)).filter_map(|entry| {
         let link = entry.links.first().map(|l| l.href.as_str()).unwrap_or_default();
-        entry_language(link, lang).map(|language| (entry, language))
+        entry_language(url, link, lang).map(|language| (entry, language))
     });
     for (entry, language) in wanted.take(20) {
         let pub_date = entry.published.or(entry.updated);
@@ -327,6 +351,66 @@ async fn fetch_single(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A feed with no rules of its own: Local10's and WSVN's rules go by the link.
+    const ANY_FEED: &str = "https://example.com/feed/";
+    const NBC_SITE_FEED: &str = "https://www.nbcmiami.com/news/feed/";
+    const NBC_LOCAL_FEED: &str = "https://www.nbcmiami.com/news/local/feed/";
+
+    /// The feed list really carries the feed the NBC 6 rule is for, and only one.
+    #[test]
+    fn nbc_miami_site_feed_is_in_the_miami_sector() {
+        let site: Vec<_> = FEEDS.iter().filter(|(_, _, url, _)| is_nbc_miami_site_feed(url)).collect();
+        assert_eq!(site.len(), 1, "{site:?}");
+        assert_eq!(site[0].0, "miami");
+        assert!(FEEDS.iter().any(|(_, _, url, _)| *url == NBC_LOCAL_FEED));
+        assert!(!is_nbc_miami_site_feed(NBC_LOCAL_FEED));
+        assert!(is_nbc_miami_site_feed("https://NBCMiami.com/news/feed"));
+        assert!(!is_nbc_miami_site_feed("https://notnbcmiami.com/news/feed/"));
+        assert!(!is_nbc_miami_site_feed("not a url"));
+    }
+
+    #[test]
+    fn nbc_miami_site_feed_drops_wire_sections() {
+        for link in [
+            "https://www.nbcmiami.com/news/national-international/opentable-outage/3901500/",
+            "https://www.nbcmiami.com/news/politics/senate-house-bill-avert-government-shutdown/3899600/",
+            "https://www.nbcmiami.com/news/politics/president-trump/ice-report-record-high-arrests/3888000/",
+            "https://www.nbcmiami.com/news/tech/jensen-huang-closed-testimony/3901200/",
+            "https://www.nbcmiami.com/news/business/money-report/stocks-today/3901300/",
+            "https://NBCMIAMI.com/News/National-International/x/1/",
+        ] {
+            assert_eq!(entry_language(NBC_SITE_FEED, link, "en"), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn nbc_miami_site_feed_keeps_local_sections() {
+        for link in [
+            "https://www.nbcmiami.com/news/local/broward-dengue-case/3900000/",
+            "https://www.nbcmiami.com/news/health/broward-reports-locally-acquired-dengue/3900001/",
+            "https://www.nbcmiami.com/weather/live-radar/3900002/",
+            "https://www.nbcmiami.com/news/sports/heat-win/3900003/",
+            "https://www.nbcmiami.com/world-cup/south-florida-heat/3900004/",
+            // Only a path that starts with a section counts, not one that mentions it.
+            "https://www.nbcmiami.com/news/local/tech-startup-miami/3900005/",
+        ] {
+            assert_eq!(entry_language(NBC_SITE_FEED, link, "en"), Some("en"), "{link}");
+        }
+    }
+
+    /// NBC 6's local feed files some Miami stories under the wire sections, so
+    /// nothing is dropped from it.
+    #[test]
+    fn nbc_miami_local_feed_keeps_every_section() {
+        for link in [
+            "https://www.nbcmiami.com/news/national-international/miami-beach-senior-high-treasurer-arrested/3890000/",
+            "https://www.nbcmiami.com/news/politics/fl-amendment-3-property-taxes/3890001/",
+            "https://www.nbcmiami.com/news/local/x/3890002/",
+        ] {
+            assert_eq!(entry_language(NBC_LOCAL_FEED, link, "en"), Some("en"), "{link}");
+        }
+    }
 
     /// `feed_runs` holds one row per feed id per run, and the id is made from the
     /// name: two feeds sharing a name would be counted as one.
@@ -405,7 +489,7 @@ mod tests {
             "https://www.local10.com/business/2026/12/14/bank-of-japan-tankan-report/",
             "https://LOCAL10.com/Business/2026/12/14/x/",
         ] {
-            assert_eq!(entry_language(link, "en"), None, "{link}");
+            assert_eq!(entry_language(ANY_FEED, link, "en"), None, "{link}");
         }
     }
 
@@ -419,14 +503,14 @@ mod tests {
             // Only a path that starts with a section counts, not one that mentions it.
             "https://www.local10.com/news/local/2026/12/13/business-owners-react/",
         ] {
-            assert_eq!(entry_language(link, "en"), Some("en"), "{link}");
+            assert_eq!(entry_language(ANY_FEED, link, "en"), Some("en"), "{link}");
         }
     }
 
     #[test]
     fn local10_espanol_pages_are_spanish() {
         let link = "https://www.local10.com/espanol/2026/12/13/cierres-de-trafico-por-el-g20/";
-        assert_eq!(entry_language(link, "en"), Some("es"));
+        assert_eq!(entry_language(ANY_FEED, link, "en"), Some("es"));
     }
 
     #[test]
@@ -436,7 +520,7 @@ mod tests {
             "https://wsvn.com/news/us-world/michelle-khare-tiny-house-flight/",
             "https://www.wsvn.com/News/US-World/zelenxyy-invites-trump-to-ukraine/",
         ] {
-            assert_eq!(entry_language(link, "en"), None, "{link}");
+            assert_eq!(entry_language(ANY_FEED, link, "en"), None, "{link}");
         }
     }
 
@@ -450,7 +534,7 @@ mod tests {
             "https://wsvn.com/news/help-me-howard/refund/",
             "https://wsvn.com/espanol/nota/",
         ] {
-            assert_eq!(entry_language(link, "en"), Some("en"), "{link}");
+            assert_eq!(entry_language(ANY_FEED, link, "en"), Some("en"), "{link}");
         }
     }
 
@@ -465,8 +549,8 @@ mod tests {
             "not a url",
             "",
         ] {
-            assert_eq!(entry_language(link, "en"), Some("en"), "{link}");
+            assert_eq!(entry_language(ANY_FEED, link, "en"), Some("en"), "{link}");
         }
-        assert_eq!(entry_language("https://www.ansa.it/sito/notizie/mondo/x.html", "it"), Some("it"));
+        assert_eq!(entry_language(ANY_FEED, "https://www.ansa.it/sito/notizie/mondo/x.html", "it"), Some("it"));
     }
 }
