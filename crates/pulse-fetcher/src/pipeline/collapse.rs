@@ -5,9 +5,9 @@
 //! measured 41 times in November 2026), and every outlet's rewrite of a big
 //! event arrives as its own story. On 25 Nov 2026 the evening briefing put one
 //! satellite approval in 9 of the 15 front-page spots, two of them the same Ars
-//! Technica article under the same headline. The Freedoms edition already keeps
-//! one story per headline (`assign_freedom_indices`); this is the daily
-//! briefing's counterpart, applied to what `analyze` curated.
+//! Technica article under the same headline. This is applied to what `analyze`
+//! curated; the Freedoms edition asks the same question of each card it places
+//! (`assign_freedom_indices`, through [`RepeatKey::repeats`]).
 //!
 //! Two stories are one when they are the same article (URL), carry the same AI
 //! headline once case and punctuation are ignored (`dedup::title_hash`), or
@@ -160,6 +160,50 @@ pub fn short_title_in_longer(a: &OriginalTitle, b: &OriginalTitle, headline_a: &
     a.numbers.is_empty() || b.numbers.is_empty() || !a.numbers.is_disjoint(&b.numbers)
 }
 
+/// What the repeat checks read of one curated story: its article's address,
+/// its AI headline (hash and content words) and its original title.
+///
+/// The daily briefing's fold ([`collapse_repeats`]) and the Freedoms edition's
+/// card assignment (`pipeline::assign_freedom_indices`) both ask
+/// [`RepeatKey::repeats`], so "the same event" means the same in both.
+#[derive(Debug, Clone)]
+pub struct RepeatKey {
+    url_hash: String,
+    title_hash: String,
+    words: HashSet<String>,
+    original: OriginalTitle,
+}
+
+impl RepeatKey {
+    pub fn of(story: &SummarizedStory) -> Self {
+        Self {
+            url_hash: crate::dedup::url_hash(&story.article.url),
+            title_hash: crate::dedup::title_hash(&story.headline),
+            words: crate::dedup::headline_words(&story.headline),
+            original: OriginalTitle::of(&story.article),
+        }
+    }
+
+    /// Why this story repeats `kept`, if it does: the same article, the same AI
+    /// headline, a near-same AI headline, a near-same original title in one
+    /// language, or a short original title inside a much longer one.
+    pub fn repeats(&self, kept: &RepeatKey) -> Option<Repeat> {
+        if self.url_hash == kept.url_hash {
+            Some(Repeat::SameArticle)
+        } else if self.title_hash == kept.title_hash {
+            Some(Repeat::SameHeadline)
+        } else if crate::dedup::near_same_headline(&self.words, &kept.words) {
+            Some(Repeat::NearSameHeadline)
+        } else if same_original_title(&self.original, &kept.original, &self.words, &kept.words) {
+            Some(Repeat::NearSameOriginalTitle)
+        } else if short_title_in_longer(&self.original, &kept.original, &self.words, &kept.words) {
+            Some(Repeat::LongerOriginalTitle)
+        } else {
+            None
+        }
+    }
+}
+
 /// A story folded into one that stays.
 #[derive(Debug, Clone)]
 pub struct Twin {
@@ -223,19 +267,7 @@ pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
             .unwrap_or(stories[i].importance_score)
     };
 
-    let url_hashes: Vec<String> = stories
-        .iter()
-        .map(|s| crate::dedup::url_hash(&s.article.url))
-        .collect();
-    let title_hashes: Vec<String> = stories
-        .iter()
-        .map(|s| crate::dedup::title_hash(&s.headline))
-        .collect();
-    let words: Vec<HashSet<String>> = stories
-        .iter()
-        .map(|s| crate::dedup::headline_words(&s.headline))
-        .collect();
-    let originals: Vec<OriginalTitle> = stories.iter().map(|s| OriginalTitle::of(&s.article)).collect();
+    let keys: Vec<RepeatKey> = stories.iter().map(RepeatKey::of).collect();
 
     // Best-ranked first; a story joins the first kept story it repeats. Comparing
     // only with kept stories (never with other twins) stops a chain of
@@ -246,21 +278,9 @@ pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
     // For every old position: the old position of the story it stays as, and why.
     let mut home: Vec<(usize, Option<Repeat>)> = (0..n).map(|i| (i, None)).collect();
     for &i in &by_rank {
-        let found = kept_old.iter().find_map(|&k| {
-            if url_hashes[i] == url_hashes[k] {
-                Some((k, Repeat::SameArticle))
-            } else if title_hashes[i] == title_hashes[k] {
-                Some((k, Repeat::SameHeadline))
-            } else if crate::dedup::near_same_headline(&words[i], &words[k]) {
-                Some((k, Repeat::NearSameHeadline))
-            } else if same_original_title(&originals[i], &originals[k], &words[i], &words[k]) {
-                Some((k, Repeat::NearSameOriginalTitle))
-            } else if short_title_in_longer(&originals[i], &originals[k], &words[i], &words[k]) {
-                Some((k, Repeat::LongerOriginalTitle))
-            } else {
-                None
-            }
-        });
+        let found = kept_old
+            .iter()
+            .find_map(|&k| keys[i].repeats(&keys[k]).map(|why| (k, why)));
         match found {
             Some((k, why)) => {
                 if matches!(why, Repeat::NearSameOriginalTitle | Repeat::LongerOriginalTitle) {
