@@ -1,0 +1,23 @@
+entities mapped: before 4105, after 8132
+mappings removed: 8, ticker changed: 9
+1. conflicts with own ticker/CIK: before 9, after 0
+2. own-ticker mappings kept: 2431/2431 = 100.00%
+3. other banks still on TBBK: 0 []
+   changed: 'ACP Holdings Acquisition Corp.  (ACGC)' ACGCU -> ACGCW
+   changed: 'HOME BANCORP, INC.  (HBCP)' TBBK -> HBCP
+   changed: 'Seneca Bancorp, Inc.  (SNNF)' TBBK -> SNNF
+   changed: 'Hoyne Bancorp, Inc.  (HYNE)' TBBK -> HYNE
+   changed: 'FB Bancorp, Inc. /MD/  (FBLA)' TBBK -> FBLA
+   changed: 'JACK IN THE BOX INC  (JACK)' BOX -> JACK
+   changed: 'Yorkville International Capital Corp.  (YICC)' YICCU -> YICCW
+   changed: 'APEX CRITICAL METALS CORP.  (APXCF)' CRMLW -> APXC
+   changed: 'APEX CRITICAL METALS CORP.  (APXCF)  (CIK 0002093856)' CRMLW -> APXC
+   removed: 'Revolut' was RVMDW (0.6)
+   removed: '1864 Bancorp, Inc.' was TBBK (0.6)
+   removed: '1864 Bancorp, Inc.  (CIK 0002126696)' was TBBK (0.6)
+   removed: 'Dynamix Corp  (ETHM, ETHMU, ETHMW)' was DYNCW (0.6)
+   removed: 'Real Brokerage' was REAX (0.6)
+   removed: 'Urban Edge Properties LP  (CIK 0001681169)' was UE (0.6)
+   removed: 'Commencement Bancorp, Inc.' was TBBK (0.6)
+   removed: 'Commencement Bancorp, Inc.  (CIK 0002139373)' was TBBK (0.6)
+PASS
