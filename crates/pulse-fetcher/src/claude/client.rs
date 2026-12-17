@@ -1967,6 +1967,34 @@ mod tests {
         assert!(p.contains("only ONE of the four lists"));
     }
 
+    /// The story prompt keeps news neutral: the reader's work appears only in
+    /// why_it_matters and only with a real link, and tragedies are never turned into
+    /// product pitches (an infant's death was once framed around AI baby monitors and
+    /// Shopify safety products).
+    #[test]
+    fn summary_prompt_keeps_news_neutral() {
+        let p = super::super::prompts::SUMMARY_SYSTEM;
+        assert!(p.contains("NEUTRALITY RULE"));
+        assert!(p.contains("Use this profile ONLY in why_it_matters"));
+        assert!(p.contains("ONLY when one really exists"));
+        assert!(p.contains("Never invent a connection"));
+        assert!(p.contains("Crime, accidents, deaths, disasters"));
+        assert!(p.contains("Never turn them into a product idea"));
+        assert!(p.contains("Never address the reader"));
+        // The old instruction that pushed every story toward the reader's work is gone.
+        assert!(!p.contains("connecting this to the reader's world"));
+        assert!(!p.contains("how this impacts their work, their projects"));
+    }
+
+    /// The executive summary and the deep briefing carry the same tragedy rule.
+    #[test]
+    fn exec_and_deep_prompts_never_frame_tragedies_around_the_reader() {
+        use super::super::prompts::{DEEP_SUMMARY_SYSTEM, EXEC_SUMMARY_SYSTEM};
+        assert!(EXEC_SUMMARY_SYSTEM.contains("Never frame crime, accidents, deaths or disasters"));
+        assert!(DEEP_SUMMARY_SYSTEM.contains("never turn crime, accidents, deaths or disasters"));
+        assert!(DEEP_SUMMARY_SYSTEM.contains("only where a real, direct link exists"));
+    }
+
     /// A missing `curation` field must now parse (tolerant defaults) instead of erroring,
     /// and the connections the model DID return must survive — this is the exact
     /// non-compliance mode that degraded briefing 314.
