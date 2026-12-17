@@ -21,6 +21,7 @@ pub(crate) mod prediction_markets;
 pub(crate) mod snapshot;
 pub(crate) mod learning;
 pub(crate) mod event_signals;
+pub(crate) mod form4_card;
 pub(crate) mod position_sizing;
 pub(crate) mod edge_report;
 pub(crate) mod research;

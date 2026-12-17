@@ -215,9 +215,8 @@ async fn fetch_filing_type(
             })
         } else { None };
 
-        let (title, content_snippet) = if let Some(ref f4) = form4_data {
-            build_form4_text(&entity, f4)
-        } else if let Some(ref ek) = eight_k_data {
+        let has_form4 = form4_data.is_some();
+        let (title, content_snippet) = if let Some(ref ek) = eight_k_data {
             build_8k_text(&entity, ek)
         } else {
             build_filing_text(&form, &entity, &src)
@@ -257,6 +256,14 @@ async fn fetch_filing_type(
             metadata["event_severity"] = serde_json::json!(ek.event_severity);
             metadata["content_preview"] = serde_json::json!(ek.content_preview);
         }
+
+        // A parsed Form 4 says which company, who, and what they did. The
+        // metadata (read by entity extraction and the signals) is unchanged.
+        let (title, content_snippet) = if has_form4 {
+            crate::form4_card::card_text(&metadata, None).unwrap_or((title, content_snippet))
+        } else {
+            (title, content_snippet)
+        };
 
         articles.push(RawArticle {
             title,
@@ -1141,44 +1148,6 @@ fn build_13f_text(entity: &str, holdings: &[Holding]) -> (String, String) {
     (title, snippet)
 }
 
-/// Build human-readable title/snippet for a parsed Form 4.
-fn build_form4_text(entity: &str, f4: &Form4Data) -> (String, String) {
-    let action = match f4.transaction_code.as_str() {
-        "P" => "purchased",
-        "S" => "sold",
-        "A" => "was awarded",
-        "M" => "exercised options for",
-        "G" => "gifted",
-        "F" => "withheld for taxes",
-        _ => "reported transaction of",
-    };
-
-    let role = if f4.is_officer && !f4.officer_title.is_empty() {
-        format!("{} ({})", f4.owner_name, f4.officer_title)
-    } else if f4.is_director {
-        format!("{} (Director)", f4.owner_name)
-    } else if !f4.owner_name.is_empty() {
-        f4.owner_name.clone()
-    } else {
-        "Insider".to_string()
-    };
-
-    let title = if f4.total_value >= 1_000_000.0 {
-        format!("{} insider {} ${:.1}M of stock ({} shares)", entity, action, f4.total_value / 1_000_000.0, f4.shares as i64)
-    } else if f4.total_value >= 1_000.0 {
-        format!("{} insider {} ${:.0}K of stock ({} shares)", entity, action, f4.total_value / 1_000.0, f4.shares as i64)
-    } else {
-        format!("{} insider {} {} shares", entity, action, f4.shares as i64)
-    };
-
-    let snippet = format!(
-        "SEC Form 4: {} {} {} shares of {} at ${:.2}/share (total ${:.0}). Post-transaction holdings: {} shares.",
-        role, action, f4.shares as i64, entity, f4.price_per_share, f4.total_value, f4.post_transaction_shares as i64,
-    );
-
-    (title, snippet)
-}
-
 fn build_filing_text(form_type: &str, entity: &str, src: &EdgarSource) -> (String, String) {
     let desc = src.file_description.as_deref().unwrap_or("");
     let date = src
@@ -1188,13 +1157,31 @@ fn build_filing_text(form_type: &str, entity: &str, src: &EdgarSource) -> (Strin
         .unwrap_or("unknown date");
 
     match form_type {
-        "4" => {
-            let title = format!("{} filed insider transaction report (Form 4)", entity);
-            let snippet = format!(
-                "Insider trade filing: {} reported insider transactions on {}. {}",
-                entity, date, desc
-            );
-            (title, snippet)
+        "4" | "4/A" => {
+            // Until the filing itself is read, name the company it is about
+            // (`entity` is usually the person filing). No file label at the
+            // end: a Form 4's description is only "FORM 4", "4" or the form's
+            // own title.
+            let cik = src.ciks.as_ref().and_then(|c| c.last()).map(String::as_str);
+            let company = src
+                .display_names
+                .as_deref()
+                .and_then(|n| crate::form4_card::issuer_from_display_names(n, cik))
+                .map(|(name, ticker)| match ticker {
+                    Some(t) => format!("{name} ({t})"),
+                    None => name,
+                })
+                .filter(|c| c != entity);
+            match company {
+                Some(company) => (
+                    format!("{}: {} filed an insider trade report (Form 4)", company, entity),
+                    format!("Insider trade filing: {} reported a trade in {} shares on {}.", entity, company, date),
+                ),
+                None => (
+                    format!("{} filed insider transaction report (Form 4)", entity),
+                    format!("Insider trade filing: {} reported insider transactions on {}.", entity, date),
+                ),
+            }
         }
         "8-K" => {
             let title = format!("{} reports material event (8-K)", entity);
@@ -1267,4 +1254,43 @@ fn clean_html(s: &str) -> String {
         }
     }
     result.trim().to_string()
+}
+
+#[cfg(test)]
+mod form4_filing_text_tests {
+    use super::{build_filing_text, EdgarSource};
+
+    fn src(desc: &str) -> EdgarSource {
+        EdgarSource {
+            display_names: Some(vec![
+                "TAYLOR EMILY C  (CIK 0001826409)".to_string(),
+                "DOLLAR GENERAL CORP  (DG)  (CIK 0000029534)".to_string(),
+            ]),
+            file_date: Some("2026-12-09".to_string()),
+            period_of_report: Some("2026-12-09".to_string()),
+            form: Some("4".to_string()),
+            adsh: Some("0000029534-26-000086".to_string()),
+            ciks: Some(vec!["0001826409".to_string(), "0000029534".to_string()]),
+            file_description: Some(desc.to_string()),
+        }
+    }
+
+    #[test]
+    fn an_unread_form4_names_the_company_and_drops_the_file_label() {
+        for desc in ["FORM 4", "4", "STATEMENT OF CHANGES IN BENEFICIAL OWNERSHIP OF SECURITIES"] {
+            let (title, snippet) = build_filing_text("4", "TAYLOR EMILY C", &src(desc));
+            assert_eq!(title, "DOLLAR GENERAL CORP (DG): TAYLOR EMILY C filed an insider trade report (Form 4)");
+            assert_eq!(snippet, "Insider trade filing: TAYLOR EMILY C reported a trade in DOLLAR GENERAL CORP (DG) shares on 2026-12-09.");
+            assert!(crate::form4_card::is_bare_headline(&title));
+        }
+    }
+
+    #[test]
+    fn without_a_company_it_keeps_the_filer() {
+        let mut s = src("FORM 4");
+        s.display_names = Some(vec!["TAYLOR EMILY C  (CIK 0001826409)".to_string()]);
+        let (title, snippet) = build_filing_text("4", "TAYLOR EMILY C", &s);
+        assert_eq!(title, "TAYLOR EMILY C filed insider transaction report (Form 4)");
+        assert!(!snippet.contains("FORM 4"));
+    }
 }
