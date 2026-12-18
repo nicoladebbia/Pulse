@@ -354,8 +354,15 @@ fn opens_with_name(text: &str, name: &str) -> bool {
 
 /// An SEC filing notice filed by a company other than the one traded. The filer's own ticker
 /// tag decides; a notice without one must open with the company's name.
+///
+/// An insider report (Form 4) is filed by the insider: a person, or a company that holds the
+/// stock, whose own ticker says nothing about the stock traded. Those are never judged, except
+/// the "Acme Corp insider filing (Form 4)" notices, which name the company whose stock it is.
 pub fn filing_of_another_company(headline: &str, source: Option<&str>, ticker: &str, name: Option<&str>) -> bool {
     if !source.is_some_and(|s| s.starts_with("SEC EDGAR")) {
+        return false;
+    }
+    if matches!(source, Some("SEC EDGAR 4" | "SEC EDGAR 4/A")) && !headline.ends_with(" insider filing (Form 4)") {
         return false;
     }
     if let Some(tickers) = filer_tickers(headline) {
@@ -363,7 +370,8 @@ pub fn filing_of_another_company(headline: &str, source: Option<&str>, ticker: &
     }
     // "Material: Acme Corp reported material event": the filer comes after the grade.
     let filer = headline.split_once(": ").map_or(headline, |(_, rest)| rest);
-    name.is_some_and(|n| !opens_with_name(filer, n))
+    // A trade known only by its ticker ("AMD") has no name to compare with.
+    name.is_some_and(|n| !n.eq_ignore_ascii_case(ticker) && !opens_with_name(filer, n))
 }
 
 /// Company names as the SEC files them, by ticker.
@@ -1084,6 +1092,23 @@ mod tests {
         assert!(!other("Bancorp, Inc. files private placement offering (Form D)", "SEC EDGAR D"));
         assert!(!other("FB Bancorp (FBLA) to merge with a rival", "Reuters"), "news is never filtered");
         assert!(!filing_of_another_company("Acme files private placement offering (Form D)", Some("SEC EDGAR D"), "TBBK", None));
+    }
+
+    #[test]
+    fn insider_reports_are_not_judged_by_who_filed_them() {
+        let other = |h: &str, src: &str| filing_of_another_company(h, Some(src), "SYM", Some("Symbotic Inc.  (SYM)"));
+        assert!(!other("KRASNOW TODD filed insider transaction report (Form 4)", "SEC EDGAR 4"));
+        assert!(!other("KRASNOW TODD filed 4/A with SEC", "SEC EDGAR 4/A"));
+        assert!(!other("KRASNOW TODD insider sold $1.2M of stock (20000 shares)", "SEC EDGAR 4"));
+        assert!(
+            !other("Walmart Inc.  (WMT) filed insider transaction report (Form 4)", "SEC EDGAR 4"),
+            "a company can be the insider"
+        );
+        // These name the company whose stock it is, so they can be judged.
+        assert!(!other("Symbotic Inc. insider filing (Form 4)", "SEC EDGAR 4"));
+        assert!(other("FB Bancorp, Inc. insider filing (Form 4)", "SEC EDGAR 4"));
+        let amd = "ADVANCED MICRO DEVICES INC insider filing (Form 4)";
+        assert!(!filing_of_another_company(amd, Some("SEC EDGAR 4"), "AMD", Some("AMD")), "only the ticker is known");
     }
 
     #[test]
