@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cardTake, parseTradeReason } from './trade-reason';
+import { cardTake, journalText, parseTradeReason } from './trade-reason';
 
 const EVENT = 'Mudick Stephanie B, a director, bought about $47,495 of its stock';
 const zeros = { government: 0, insider: 0, news: 0, search: 0, trigger: 'insider_director_buy' };
@@ -33,5 +33,15 @@ describe('cardTake', () => {
 	});
 	it('shows the second sentence of a convergence take', () => {
 		expect(cardTake('News fired. Attention leads flow. No edge.', false)).toBe('Attention leads flow.');
+	});
+});
+
+describe('journalText', () => {
+	const j = 'Entered FBK long on 2026-10-22 at $53.97 driven by convergence signals. Position size: $967. Exited.';
+	it('gives an event trade its event and leaves the rest', () => {
+		expect(journalText(j, EVENT)).toBe(
+			`Entered FBK long on 2026-10-22 at $53.97 on one event: ${EVENT}. Position size: $967. Exited.`
+		);
+		expect(journalText(j, null)).toBe(j);
 	});
 });

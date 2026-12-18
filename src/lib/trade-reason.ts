@@ -65,3 +65,12 @@ export function cardTake(text: string, isEvent: boolean): string {
 	const sentences = text.match(/[^.!?]+[.!?]+(?:\s+|$)/g)?.map((s) => s.trim()) ?? [text.trim()];
 	return sentences[1] ?? sentences[0] ?? text;
 }
+
+/** A closed trade's journal, with an event trade's real reason. The journal writers only know
+ * signal scores, so they say "driven by convergence signals" for a director buy; the stored
+ * text stays as it is and is corrected where it is shown. */
+export function journalText(journal: string, entryEvent?: string | null): string {
+	if (!entryEvent) return journal;
+	// A function, because the event holds "$47,495" and "$4" means a group in a plain replacement.
+	return journal.replace(/driven by .*?\. Position size:/, () => `on one event: ${entryEvent}. Position size:`);
+}

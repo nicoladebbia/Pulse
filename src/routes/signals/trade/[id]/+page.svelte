@@ -3,7 +3,7 @@
 	import { isTauri } from '$lib/tauri/mock';
 	import { getTradeDetail, getTradeExplanations, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
 	import type { TradeDetail, TradeSignalSnapshot, TradeExplanation, TradeRationale, WholeTrade } from '$lib/tauri/types';
-	import { parseTradeReason } from '$lib/trade-reason';
+	import { journalText, parseTradeReason } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 	import { brokerStopBasis, brokerStopNote } from '$lib/broker-stop';
 
@@ -287,7 +287,7 @@
 				{/if}
 				{#if reason.stories.length > 0}
 					<div class="mt-4">
-						<p class="text-[11px] text-text-muted mb-1.5">{reason.event ? 'Also on file that day (not why Pulse traded):' : 'Headlines captured at entry:'}</p>
+						<p class="text-[11px] text-text-muted mb-1.5">{reason.event ? 'Recent items on file at entry:' : 'Headlines captured at entry:'}</p>
 						<ul class="space-y-1">
 							{#each reason.stories as story}
 								<li class="text-xs text-text-secondary">
@@ -491,7 +491,7 @@
 					{/if}
 				</div>
 				{#if t.trade_journal}
-					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{t.trade_journal}</p>
+					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{journalText(t.trade_journal, t.entry_event)}</p>
 				{/if}
 			</div>
 		{/if}

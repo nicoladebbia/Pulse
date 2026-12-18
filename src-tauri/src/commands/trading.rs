@@ -59,7 +59,8 @@ pub fn get_paper_trades(db: State<'_, DbState>, status: Option<String>) -> Resul
         .prepare(
             "SELECT id, entity_id, ticker, direction, entry_price, entry_date,
                     exit_price, exit_date, position_size, confidence,
-                    signal_profile, status, pnl, pnl_pct, trade_journal
+                    signal_profile, status, pnl, pnl_pct, trade_journal,
+                    entry_trigger, entry_context
              FROM paper_trades WHERE status = ?1
              ORDER BY entry_date DESC LIMIT 50"
         )
@@ -83,6 +84,7 @@ pub fn get_paper_trades(db: State<'_, DbState>, status: Option<String>) -> Resul
                 pnl: row.get(12)?,
                 pnl_pct: row.get(13)?,
                 trade_journal: row.get(14)?,
+                entry_event: paper_trading::entry_event(row, 3, 15, 16)?,
                 ..Default::default()
             })
         })
