@@ -5,9 +5,9 @@
 //! measured 41 times in November 2026), and every outlet's rewrite of a big
 //! event arrives as its own story. On 25 Nov 2026 the evening briefing put one
 //! satellite approval in 9 of the 15 front-page spots, two of them the same Ars
-//! Technica article under the same headline. The Freedoms edition already keeps
-//! one story per headline (`assign_freedom_indices`); this is the daily
-//! briefing's counterpart, applied to what `analyze` curated.
+//! Technica article under the same headline. The daily briefing folds what `analyze`
+//! curated; the freedoms briefing folds its summaries before its curator reads
+//! them ([`fold_summaries`]), so a section's 10 places go to 10 events.
 //!
 //! Two stories are one when they are the same article (URL), carry the same AI
 //! headline once case and punctuation are ignored (`dedup::title_hash`), or
@@ -408,6 +408,35 @@ pub fn other_sources<'a>(kept: &[SummarizedStory], twins: &'a [Twin]) -> Vec<Vec
         }
     }
     out
+}
+
+/// The freedoms briefing's stories with repeats folded.
+pub struct FoldedSummaries {
+    pub stories: Vec<SummarizedStory>,
+    /// The other outlets' articles of each story that had copies, by the
+    /// `dedup::url_hash` of the story's own article (unique among `stories`).
+    pub other_sources: HashMap<String, Vec<RawArticle>>,
+    pub folded: usize,
+}
+
+/// Folds repeated stories of the freedoms briefing, by the daily's rules. It
+/// runs on the summaries, before the curator picks: there are no relevance
+/// scores yet, so the copy with the highest importance stays (ties: the earlier).
+pub fn fold_summaries(summaries: Vec<SummarizedStory>) -> FoldedSummaries {
+    let folded = collapse_repeats(AnalysisResult {
+        curated_stories: summaries,
+        connections: Vec::new(),
+        relevance_scores: Vec::new(),
+        trends: Vec::new(),
+    });
+    let stories = folded.analysis.curated_stories;
+    let other_sources = other_sources(&stories, &folded.twins)
+        .into_iter()
+        .zip(&stories)
+        .filter(|(others, _)| !others.is_empty())
+        .map(|(others, story)| (crate::dedup::url_hash(&story.article.url), others.into_iter().cloned().collect()))
+        .collect();
+    FoldedSummaries { stories, other_sources, folded: folded.twins.len() }
 }
 
 /// One story for entity extraction to read.
@@ -1277,5 +1306,65 @@ mod real_data {
              ({same_article} same article, {same_headline} same headline, {near} near-same headline, \
              {original} near-same original title, {longer} short title in a longer one)"
         );
+    }
+
+    /// The same replay over the stories the freedoms page showed, printing every
+    /// fold. The real run folds before the curator picks, from a longer list that
+    /// is not stored, so this counts the repeats that reached the page.
+    /// `PULSE_DB_PATH=<copy> cargo test -p pulse-fetcher real_freedoms -- --ignored --nocapture`
+    #[test]
+    #[ignore = "reads a copy of the live database"]
+    fn real_freedoms() {
+        let Ok(path) = std::env::var("PULSE_DB_PATH") else {
+            eprintln!("PULSE_DB_PATH not set");
+            return;
+        };
+        let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let since = std::env::var("PULSE_FOLD_SINCE").unwrap_or_else(|_| "2026-11-01".into());
+        let ids: Vec<(i64, String)> = conn
+            .prepare("SELECT id, date FROM briefings WHERE briefing_type = 'freedoms' AND date >= ?1 ORDER BY id")
+            .unwrap()
+            .query_map([&since], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        let (mut before, mut after, mut days) = (0, 0, 0);
+        for (id, date) in ids {
+            let stories: Vec<SummarizedStory> = conn
+                .prepare(
+                    "SELECT original_url, freedom, headline, importance_score, original_title, original_language, source_name
+                     FROM freedom_stories WHERE briefing_id = ?1 ORDER BY display_order",
+                )
+                .unwrap()
+                .query_map([id], |r| {
+                    let mut s = tests_story(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?, &r.get::<_, String>(2)?, r.get(3)?);
+                    s.article.title = r.get(4)?;
+                    s.article.language = r.get(5)?;
+                    s.article.source_name = r.get(6)?;
+                    Ok(s)
+                })
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let n = stories.len();
+            let c = collapse_repeats(AnalysisResult {
+                curated_stories: stories,
+                connections: Vec::new(),
+                relevance_scores: Vec::new(),
+                trends: Vec::new(),
+            });
+            before += n;
+            after += c.analysis.curated_stories.len();
+            days += usize::from(!c.twins.is_empty());
+            for t in &c.twins {
+                let home = &c.analysis.curated_stories[t.kept];
+                println!(
+                    "{date} {:?}\n   [{}] {} | {}\n   [{}] {} | {}",
+                    t.why, t.story.article.sector, t.story.headline, t.story.article.title,
+                    home.article.sector, home.headline, home.article.title
+                );
+            }
+        }
+        println!("\nFreedoms briefings since {since}: {before} -> {after} stories, {days} briefings with a repeat");
     }
 }

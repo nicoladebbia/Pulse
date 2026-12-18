@@ -131,6 +131,26 @@ pub fn load_recent_hashes(conn: &rusqlite::Connection, days: i64) -> (HashSet<St
             }
         }
 
+    // The same for the freedoms briefing, whose stories have a table of their own.
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT fss.article_url, fss.original_title FROM freedom_story_sources fss
+         JOIN freedom_stories fs ON fs.id = fss.freedom_story_id
+         JOIN briefings b ON b.id = fs.briefing_id
+         WHERE b.date >= date('now', ?1)"
+    )
+        && let Ok(rows) = stmt.query_map([&offset], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (url, title) in rows.flatten() {
+                if !url.is_empty() {
+                    url_hashes.insert(hash_url(&url));
+                }
+                if !title.is_empty() {
+                    titles.push(normalize_title(&title));
+                }
+            }
+        }
+
     tracing::info!("Loaded {} historical URL hashes and {} titles for cross-day dedup", url_hashes.len(), titles.len());
     (url_hashes, titles)
 }
