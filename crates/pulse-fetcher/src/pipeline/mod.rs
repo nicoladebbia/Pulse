@@ -401,7 +401,7 @@ pub async fn run(db_path: &Path) -> anyhow::Result<()> {
 
     // Phase 4.5: Fold repeated stories into one card (the same article curated
     // twice, the same AI headline, or a near-same rewrite of one event), as the
-    // Freedoms edition does. Before Phases 5-8 so the summary, prefixes and
+    // Freedoms edition does in its Phase 3.5. Before Phases 5-8 so the summary, prefixes and
     // embeddings are made for the folded list; the folded copies still go to
     // entity extraction (Phase 9) so mention counts are what they were.
     let folded = collapse::collapse_repeats(analysis);
@@ -2083,6 +2083,13 @@ pub async fn run_freedoms(db_path: &Path) -> anyhow::Result<()> {
     let summaries = outcome.stories;
     tracing::info!("Freedoms: {} summaries", summaries.len());
 
+    // Phase 3.5: Fold repeated stories into one, by the daily briefing's rules
+    // (its Phase 4.5). Before the curator, so it picks from distinct events and a
+    // repeat does not take one of a section's places.
+    let collapse::FoldedSummaries { stories: summaries, other_sources, folded } =
+        collapse::fold_summaries(summaries);
+    tracing::info!("Freedoms: folded {} repeated stories; {} remain", folded, summaries.len());
+
     // Phase 4: Curate with freedoms prompt
     tracing::info!("Freedoms: Curating...");
     let api_key = pulse_llm::api_key("GROQ_API_KEY")
@@ -2182,7 +2189,7 @@ pub async fn run_freedoms(db_path: &Path) -> anyhow::Result<()> {
 
     // Phase 5: Write to database
     tracing::info!("Freedoms: Writing to database...");
-    let briefing_id = write_freedoms_to_db(db_path, &curated)?;
+    let briefing_id = write_freedoms_to_db(db_path, &curated, &other_sources)?;
     crate::feed_runs::attach(db_path, &feeds_run_at, "freedoms", briefing_id);
 
     // Phase 5.5: Generate executive summary for freedoms (non-fatal)
@@ -2352,6 +2359,7 @@ fn extract_json_str(text: &str) -> &str {
 fn write_freedoms_to_db(
     db_path: &Path,
     curated: &[(&str, &crate::claude::SummarizedStory)],
+    other_sources: &std::collections::HashMap<String, Vec<sources::RawArticle>>,
 ) -> anyhow::Result<i64> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2456,6 +2464,17 @@ fn write_freedoms_to_db(
                 crate::dedup::title_hash(&story.article.title),
             ],
         )?;
+
+        // The other outlets' copies folded into it, so the next days' repeat
+        // check knows them (migration 051).
+        let freedom_story_id = tx.last_insert_rowid();
+        for other in other_sources.get(&crate::dedup::url_hash(&story.article.url)).into_iter().flatten() {
+            tx.execute(
+                "INSERT INTO freedom_story_sources (freedom_story_id, source_name, source_url, article_url, original_title)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![freedom_story_id, other.source_name, other.source_url, other.url, other.title],
+            )?;
+        }
     }
 
     // Update hero_story_id on briefing (use first freedom_story id)
@@ -3410,7 +3429,7 @@ mod freedom_hero_tests {
     fn heroes_of(curated: &[(&str, &crate::claude::SummarizedStory)]) -> Vec<(String, String)> {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.db");
-        write_freedoms_to_db(&path, curated).unwrap();
+        write_freedoms_to_db(&path, curated, &Default::default()).unwrap();
 
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mut stmt = conn
@@ -3425,6 +3444,59 @@ mod freedom_hero_tests {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    /// The freedoms briefings of 11 and 14 Dec 2026 showed one event on two
+    /// cards next to each other.
+    #[test]
+    fn a_repeated_event_is_one_card_and_its_copy_does_not_come_back() {
+        let titled = |url: &str, headline: &str, title: &str, importance: i32| {
+            let mut s = story(url, title);
+            s.headline = headline.to_string();
+            s.importance_score = importance;
+            s
+        };
+        let folded = collapse::fold_summaries(vec![
+            titled("https://dive.test/1", "Oura Closes Acquisition of Counsel Health, Expanding Clinical Data Integration",
+                "Oura closes acquisition of Counsel Health", 7),
+            titled("https://buyer.test/2", "Oura Completes Acquisition of Counsel Health",
+                "Oura completes Counsel Health acquisition", 7),
+            titled("https://times.test/3", "Trump Admin Expands H-2B Visa Program for Resort Staffing Amid Labor Shortages",
+                "H-2B visa? No problem: Trump administration expands visa program", 5),
+            titled("https://flip.test/4", "Trump Admin Widens H-2B Visa Program for Resort Staffing",
+                "Trump administration widens H-2B visa program, aiding resort hiring of foreign staff", 6),
+            titled("https://other.test/5", "Copa Airlines Adds Phoenix Route in 2027", "Copa Airlines expands to Phoenix", 5),
+        ]);
+        assert_eq!(folded.folded, 2);
+        let urls: Vec<&str> = folded.stories.iter().map(|s| s.article.url.as_str()).collect();
+        // Equal importance keeps the earlier copy, otherwise the higher one stays.
+        assert_eq!(urls, vec!["https://dive.test/1", "https://flip.test/4", "https://other.test/5"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        // The curator left the visa story out: only a shown story's copies are kept.
+        let curated = vec![("whoop", &folded.stories[0]), ("location", &folded.stories[2])];
+        // Twice: a second run of the day replaces the first one, its copies included.
+        write_freedoms_to_db(&path, &curated, &folded.other_sources).unwrap();
+        write_freedoms_to_db(&path, &curated, &folded.other_sources).unwrap();
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let kept: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT fs.original_url, fss.article_url FROM freedom_story_sources fss
+                 LEFT JOIN freedom_stories fs ON fs.id = fss.freedom_story_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(kept, vec![("https://dive.test/1".to_string(), "https://buyer.test/2".to_string())]);
+
+        let (hashes, titles) = crate::dedup::load_recent_hashes(&conn, 7);
+        assert!(hashes.contains(&crate::dedup::url_hash("https://buyer.test/2")));
+        assert!(titles.contains(&"oura completes counsel health acquisition".to_string()));
+        assert!(!hashes.contains(&crate::dedup::url_hash("https://times.test/3")));
     }
 
     #[test]
