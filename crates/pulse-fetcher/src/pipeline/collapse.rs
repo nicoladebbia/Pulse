@@ -193,6 +193,12 @@ impl Collapsed {
 
 /// Folds repeated stories of `analysis.curated_stories` into one each.
 pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
+    collapse_unless(analysis, |_, _| false)
+}
+
+/// [`collapse_repeats`], except that two stories `differ` holds apart are not
+/// folded by likeness. The same article or the same AI headline still folds.
+fn collapse_unless(analysis: AnalysisResult, differ: impl Fn(&SummarizedStory, &SummarizedStory) -> bool) -> Collapsed {
     let AnalysisResult {
         curated_stories: stories,
         connections,
@@ -251,6 +257,8 @@ pub fn collapse_repeats(analysis: AnalysisResult) -> Collapsed {
                 Some((k, Repeat::SameArticle))
             } else if title_hashes[i] == title_hashes[k] {
                 Some((k, Repeat::SameHeadline))
+            } else if differ(&stories[i], &stories[k]) {
+                None
             } else if crate::dedup::near_same_headline(&words[i], &words[k]) {
                 Some((k, Repeat::NearSameHeadline))
             } else if same_original_title(&originals[i], &originals[k], &words[i], &words[k]) {
@@ -419,16 +427,46 @@ pub struct FoldedSummaries {
     pub folded: usize,
 }
 
-/// Folds repeated stories of the freedoms briefing, by the daily's rules. It
-/// runs on the summaries, before the curator picks: there are no relevance
+/// True when each headline opens with a name the other story does not mention at
+/// all, in its headline or its original title: "Iberia Deploys Free Starlink
+/// Wi-Fi..." / "Emirates Deploys Free Starlink Wi-Fi...".
+///
+/// Only the freedoms briefing asks this. Its product and company news repeats one
+/// wording for different companies, and there the repeat rules alone folded four
+/// pairs of different stories out of 31 (1 Nov - 14 Dec 2026, the ignored
+/// `real_freedoms` test); this holds those four apart and no true repeat. The
+/// daily briefing does not use it: what it folds also feeds the trading signals.
+fn different_subjects(a: &SummarizedStory, b: &SummarizedStory) -> bool {
+    // `headline_words` leaves out words under three letters, which here can be the
+    // name itself ("LA Declares State of Emergency").
+    let names = |text: &str| -> HashSet<String> {
+        let short = text
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() == 2 && w.chars().all(|c| c.is_ascii_uppercase()))
+            .map(str::to_ascii_lowercase);
+        crate::dedup::headline_words(text).into_iter().chain(short).collect()
+    };
+    let opens_with = |s: &SummarizedStory| s.headline.split_whitespace().map(names).find(|w| !w.is_empty()).unwrap_or_default();
+    let mentions = |s: &SummarizedStory, name: &HashSet<String>| {
+        !name.is_disjoint(&names(&s.headline)) || !name.is_disjoint(&names(&s.article.title))
+    };
+    let (name_a, name_b) = (opens_with(a), opens_with(b));
+    !name_a.is_empty() && !name_b.is_empty() && !mentions(b, &name_a) && !mentions(a, &name_b)
+}
+
+/// Folds repeated stories of the freedoms briefing, by the daily's rules, but
+/// never two stories about [`different_subjects`]. It runs on the summaries, before the curator picks: there are no relevance
 /// scores yet, so the copy with the highest importance stays (ties: the earlier).
 pub fn fold_summaries(summaries: Vec<SummarizedStory>) -> FoldedSummaries {
-    let folded = collapse_repeats(AnalysisResult {
-        curated_stories: summaries,
-        connections: Vec::new(),
-        relevance_scores: Vec::new(),
-        trends: Vec::new(),
-    });
+    let folded = collapse_unless(
+        AnalysisResult {
+            curated_stories: summaries,
+            connections: Vec::new(),
+            relevance_scores: Vec::new(),
+            trends: Vec::new(),
+        },
+        different_subjects,
+    );
     let stories = folded.analysis.curated_stories;
     let other_sources = other_sources(&stories, &folded.twins)
         .into_iter()
@@ -1156,6 +1194,49 @@ mod tests {
             extraction_plan(&c.analysis.curated_stories, &c.twins, &c.original_order).is_empty()
         );
     }
+
+    #[test]
+    fn freedoms_keep_two_companies_with_the_same_wording_apart() {
+        let titled = |url: &str, headline: &str, title: &str| {
+            let mut s = story(url, "freedom_location", headline, 5);
+            s.article.title = title.to_string();
+            s
+        };
+        let airlines = vec![
+            titled("https://a/1", "Emirates Deploys Free Starlink Wi-Fi on 84 Jets, Enabling Live TV In-Flight",
+                "Emirates Now Has Free Starlink Wi-Fi on Eighty-Four Jets, Bringing Live TV to Seatback Screens"),
+            titled("https://b/2", "Iberia Deploys Free Starlink Wi-Fi on Short-Haul European Routes",
+                "Iberia Brings Free Starlink Wi-Fi to Short-Haul Flights"),
+        ];
+        // The daily's rules are unchanged and still fold them.
+        assert_eq!(collapse_repeats(analysis(airlines.clone())).twins.len(), 1);
+        assert_eq!(fold_summaries(airlines).folded, 0);
+
+        // One event told from two sides: each opening name is in the other's title.
+        let wearable = fold_summaries(vec![
+            titled("https://a/3", "Zomato CEO Claims Temple Wearable Beats Apple Watch Series 12 in Heart Rate Accuracy",
+                "Deepinder Goyal claims Temple wearable beats Apple Watch Series 12 in heart rate tracking: What we know"),
+            titled("https://b/4", "Deepinder Goyal Claims Temple App Beats Apple Watch Series 12 on Heart Rate Precision",
+                "Head-to-head performance: Deepinder Goyal claims Temple outpaces Apple Watch Series 12 on heart rate precision"),
+        ]);
+        assert_eq!(wearable.folded, 1);
+
+        // A two-letter name counts.
+        let storm = fold_summaries(vec![
+            titled("https://a/7", "LA Mayor Bass Urges Remote Work Amid Flash Flood Threat",
+                "Flash Flooding California Threat Prompts Mayor Karen Bass To Urge Remote Work In Los Angeles Amid Dangerous Storm Warning"),
+            titled("https://b/8", "LA Declares State of Emergency, Urges Remote Work Amid Severe Storm",
+                "LA storm — City Declares State of Emergency & Urges Remote Work"),
+        ]);
+        assert_eq!(storm.folded, 1);
+
+        // The same article folds whatever its two headlines open with.
+        let same = fold_summaries(vec![
+            titled("https://a/5", "Emirates Adds Wi-Fi", "Free Wi-Fi in the air"),
+            titled("https://a/5", "Starlink Comes to Jets", "Free Wi-Fi in the air"),
+        ]);
+        assert_eq!(same.folded, 1);
+    }
 }
 
 /// Runs the fold over real briefings and prints each one's front page (the top
@@ -1347,12 +1428,15 @@ mod real_data {
                 .map(|r| r.unwrap())
                 .collect();
             let n = stories.len();
-            let c = collapse_repeats(AnalysisResult {
-                curated_stories: stories,
-                connections: Vec::new(),
-                relevance_scores: Vec::new(),
-                trends: Vec::new(),
-            });
+            let c = collapse_unless(
+                AnalysisResult {
+                    curated_stories: stories,
+                    connections: Vec::new(),
+                    relevance_scores: Vec::new(),
+                    trends: Vec::new(),
+                },
+                different_subjects,
+            );
             before += n;
             after += c.analysis.curated_stories.len();
             days += usize::from(!c.twins.is_empty());
