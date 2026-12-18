@@ -4,7 +4,7 @@
 // reconciled   → {"source":"reconciled"}
 // Older stories entries may be plain strings; newer ones {headline, source}.
 export type TradeReason =
-	| { kind: 'auto'; signals: { label: string; score: number }[]; stories: { title: string; source: string | null }[] }
+	| { kind: 'auto'; event: string | null; signals: { label: string; score: number }[]; stories: { title: string; source: string | null }[] }
 	| { kind: 'manual' }
 	| { kind: 'reconciled' };
 
@@ -19,7 +19,13 @@ export type TradeReason =
 // (position card convergence line, fallback signal bars) inherits the fix.
 const ZERO_WEIGHT_SIGNAL_KEYS = new Set(['institutional', 'supply_chain']);
 
-export function parseTradeReason(profileJson: string | null | undefined): TradeReason | null {
+// `entryEvent` is the trade's `entry_event`. A trade opened by one event (a director's
+// purchase, a jump in news tone) was not opened by its scores, which are usually all zero,
+// nor by the stories on file: callers must show `event` as the reason, not `signals`.
+export function parseTradeReason(
+	profileJson: string | null | undefined,
+	entryEvent?: string | null
+): TradeReason | null {
 	if (!profileJson) return null;
 	try {
 		const p = JSON.parse(profileJson);
@@ -38,8 +44,9 @@ export function parseTradeReason(profileJson: string | null | undefined): TradeR
 			})
 			.filter((s: any): s is { title: string; source: string | null } => s !== null)
 			.slice(0, 3);
-		if (signals.length === 0 && stories.length === 0) return null;
-		return { kind: 'auto', signals, stories };
+		const event = entryEvent || null;
+		if (!event && signals.length === 0 && stories.length === 0) return null;
+		return { kind: 'auto', event, signals, stories };
 	} catch {
 		return null;
 	}
@@ -47,4 +54,14 @@ export function parseTradeReason(profileJson: string | null | undefined): TradeR
 
 export function fmtReasonSignals(signals: { label: string; score: number }[]): string {
 	return signals.slice(0, 4).map(s => `${s.label} ${(s.score * 100).toFixed(0)}%`).join(' · ');
+}
+
+/** The part of an AI take the trade card shows. An event trade's take is stored one part a
+ * line (what happened, the idea, the caveat) and the card already shows the event, so it takes
+ * the idea. The convergence prompt structures sentence 1 as the mechanical "what fired" line
+ * and sentence 2 as the actual thesis, so there the card takes sentence 2. */
+export function cardTake(text: string, isEvent: boolean): string {
+	if (isEvent) return text.split('\n')[1] ?? text;
+	const sentences = text.match(/[^.!?]+[.!?]+(?:\s+|$)/g)?.map((s) => s.trim()) ?? [text.trim()];
+	return sentences[1] ?? sentences[0] ?? text;
 }

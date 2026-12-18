@@ -96,6 +96,21 @@ pub struct PaperTrade {
     pub broker_stop_price: Option<f64>,
     #[serde(default)]
     pub exit_reason: Option<String>,
+    /// The event that opened it (`explain::event_line`); None for a convergence or manual trade.
+    #[serde(default)]
+    pub entry_event: Option<String>,
+}
+
+/// `PaperTrade::entry_event` from a row whose `direction`, `entry_trigger` and `entry_context`
+/// are at these columns.
+pub fn entry_event(row: &rusqlite::Row, direction: usize, trigger: usize, context: usize) -> rusqlite::Result<Option<String>> {
+    let trigger: Option<String> = row.get(trigger)?;
+    let context: Option<String> = row.get(context)?;
+    Ok(pulse_snapshot::explain::event_line(
+        trigger.as_deref().unwrap_or("convergence"),
+        &row.get::<_, String>(direction)?,
+        context.as_deref(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -321,7 +336,8 @@ pub async fn get_portfolio_with_trades(
 const TRADE_COLUMNS: &str = "id, entity_id, ticker, direction, entry_price, entry_date, \
      exit_price, exit_date, position_size, confidence, \
      signal_profile, status, pnl, pnl_pct, trade_journal, \
-     CASE WHEN stop_order_id IS NOT NULL THEN broker_stop_price END, exit_reason";
+     CASE WHEN stop_order_id IS NOT NULL THEN broker_stop_price END, exit_reason, \
+     entry_trigger, entry_context";
 
 fn map_trade_row(row: &rusqlite::Row) -> rusqlite::Result<PaperTrade> {
     Ok(PaperTrade {
@@ -342,6 +358,7 @@ fn map_trade_row(row: &rusqlite::Row) -> rusqlite::Result<PaperTrade> {
         trade_journal: row.get(14)?,
         broker_stop_price: row.get(15)?,
         exit_reason: row.get(16)?,
+        entry_event: entry_event(row, 3, 17, 18)?,
     })
 }
 
