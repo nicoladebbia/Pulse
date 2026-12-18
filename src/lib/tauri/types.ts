@@ -514,6 +514,9 @@ export interface PaperTrade {
 	/** The live sell-stop's price at Alpaca, while one is held. */
 	broker_stop_price?: number | null;
 	exit_reason?: string | null;
+	/** The event that opened it ("Jane Roe, a director, bought about $47,495 of its stock");
+	 * null for a convergence or manual trade. */
+	entry_event?: string | null;
 }
 
 /** A closed trade seen whole (`get_whole_trades`). A trade sold in parts stores only what was

@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { page } from '$app/stores';
 	import { isTauri } from '$lib/tauri/mock';
-	import { getTradeDetail, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
-	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, WholeTrade } from '$lib/tauri/types';
-	import { parseTradeReason } from '$lib/trade-reason';
+	import { getTradeDetail, getTradeExplanations, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
+	import type { TradeDetail, TradeSignalSnapshot, TradeExplanation, TradeRationale, WholeTrade } from '$lib/tauri/types';
+	import { journalText, parseTradeReason } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 	import { brokerStopBasis, brokerStopNote } from '$lib/broker-stop';
 
@@ -16,6 +16,7 @@
 	let rationaleLoading = $state(false);
 	let rationaleError = $state<string | null>(null);
 	let whole = $state<WholeTrade | undefined>(undefined);
+	let explanation = $state<TradeExplanation | undefined>(undefined);
 
 	$effect(() => {
 		const id = tradeId;
@@ -31,6 +32,7 @@
 		rationale = null;
 		rationaleError = null;
 		whole = undefined;
+		explanation = undefined;
 		if (!isTauri()) { isLoading = false; return; }
 		if (!Number.isFinite(id)) {
 			error = 'Invalid trade id';
@@ -50,7 +52,13 @@
 				.then(w => { if (loadedId === id) whole = w[id]; })
 				.catch(() => {});
 		}
-		if (detail && parseTradeReason(detail.trade.signal_profile)?.kind === 'auto') {
+		if (detail?.trade.entry_event) {
+			// An event trade is not sized or chosen by its scores; say why in the words it stored.
+			getTradeExplanations({})
+				.then(e => { if (loadedId === id) explanation = e[id]; })
+				.catch(() => {});
+		}
+		if (detail && parseTradeReason(detail.trade.signal_profile, detail.trade.entry_event)?.kind === 'auto') {
 			loadRationale(id, false);
 		}
 	}
@@ -84,7 +92,7 @@
 	// they never influenced this or any trade's entry decision.
 	const ZERO_WEIGHT_DIMS = new Set<keyof TradeSignalSnapshot>(['institutional', 'supply_chain']);
 
-	let reason = $derived(detail ? parseTradeReason(detail.trade.signal_profile) : null);
+	let reason = $derived(detail ? parseTradeReason(detail.trade.signal_profile, detail.trade.entry_event) : null);
 	let isOpen = $derived(detail?.trade.status === 'open');
 	// position_size is dollar notional; unrealized P&L scales it by price move.
 	let livePnlPct = $derived(
@@ -188,7 +196,9 @@
 				{/if}
 			</div>
 			<p class="mt-3 text-xs text-text-secondary leading-relaxed">
-				{#if reason?.kind === 'auto'}
+				{#if reason?.kind === 'auto' && reason.event}
+					Opened automatically by Pulse on one event: {reason.event}.
+				{:else if reason?.kind === 'auto'}
 					Placed automatically by the daily fetcher pipeline (Phase 13.5).
 					{#if detail.entry_signals?.computed_at}
 						Convergence was computed on <span class="font-mono">{detail.entry_signals.computed_at.slice(0, 10)}</span>
@@ -241,7 +251,9 @@
 					{/if}
 				</div>
 
-				{#if detail.entry_signals}
+				{#if reason.event}
+					<p class="text-xs text-text-secondary leading-relaxed">{explanation?.why ?? `${reason.event}.`}</p>
+				{:else if detail.entry_signals}
 					{@const es = detail.entry_signals}
 					<div class="space-y-1.5">
 						{#each DIMS as d}
@@ -275,7 +287,7 @@
 				{/if}
 				{#if reason.stories.length > 0}
 					<div class="mt-4">
-						<p class="text-[11px] text-text-muted mb-1.5">Headlines captured at entry:</p>
+						<p class="text-[11px] text-text-muted mb-1.5">{reason.event ? 'Recent items on file at entry:' : 'Headlines captured at entry:'}</p>
 						<ul class="space-y-1">
 							{#each reason.stories as story}
 								<li class="text-xs text-text-secondary">
@@ -284,23 +296,28 @@
 							{/each}
 						</ul>
 					</div>
-				{:else}
+				{:else if !reason.event}
 					<p class="mt-4 text-[11px] text-text-muted">
 						No specific headlines were captured at entry — the drivers above came from structured data
 						(lobbying filings, government contracts, filings) rather than news stories.
 					</p>
 				{/if}
-				<p class="mt-4 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
-					Entry rule: convergence (2+ signals above 0.30 with source diversity ≥ 2, or compound ≥ 0.40),
-					compound score &gt; 0.30, no existing open position in the ticker, and no heavy insider selling
-					(net insider sales beyond −$1M veto the trade).
-				</p>
+				{#if !reason.event}
+					<p class="mt-4 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
+						Entry rule: convergence (2+ signals above 0.30 with source diversity ≥ 2, or compound ≥ 0.40),
+						compound score &gt; 0.30, no existing open position in the ticker, and no heavy insider selling
+						(net insider sales beyond −$1M veto the trade).
+					</p>
+				{/if}
 			</div>
 
 			<!-- Why this amount -->
 			<!-- Sized by the whole trade: a trade sold in parts keeps only what was left. -->
 			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
 				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this amount</h2>
+				{#if reason.event}
+				<p class="text-xs text-text-secondary leading-relaxed">{explanation?.size ?? `${money.approx ? '≈' : ''}${fmt$(sizedAt, 0)}.`}</p>
+				{:else}
 				<p class="text-xs text-text-secondary leading-relaxed">
 					Compound score <span class="font-mono">{sz.score.toFixed(2)}</span> lands in the
 					<span class="font-mono">{(sz.tier_pct * 100).toFixed(0)}%</span> tier
@@ -316,6 +333,7 @@
 						Includes {sz.scale_in_count} scale-in{sz.scale_in_count === 1 ? '' : 's'} (1% of buying power each, added when the signal strengthened ≥ 1.2× while the position was green).
 					{/if}
 				</p>
+				{/if}
 			</div>
 		{/if}
 
@@ -473,7 +491,7 @@
 					{/if}
 				</div>
 				{#if t.trade_journal}
-					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{t.trade_journal}</p>
+					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{journalText(t.trade_journal, t.entry_event)}</p>
 				{/if}
 			</div>
 		{/if}

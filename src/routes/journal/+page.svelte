@@ -2,6 +2,7 @@
 	import { isTauri } from '$lib/tauri/mock';
 	import { getPaperTrades, getAutoTradeStatus, autoBacktestIfDue, getWholeTrades, type AutoBacktestStatus, type AutoTradeStatus } from '$lib/tauri/commands';
 	import type { PaperTrade, WholeTrade } from '$lib/tauri/types';
+	import { journalText } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 
 	let openTrades = $state<PaperTrade[]>([]);
@@ -247,7 +248,7 @@
 
 							{#if t.trade_journal}
 								<p class="text-xs text-text-secondary leading-relaxed mb-2 italic">
-									{t.trade_journal}
+									{journalText(t.trade_journal, t.entry_event)}
 								</p>
 							{/if}
 

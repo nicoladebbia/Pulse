@@ -260,6 +260,54 @@ fn director_names(v: Option<&Value>) -> Vec<String> {
     names
 }
 
+/// Who bought ("Grimme Arne, a director"; "Two outside directors"), and whether they are named.
+fn director_buyers(event: &Value) -> (String, bool) {
+    let names = director_names(event.get("names"));
+    let who = match names.len() {
+        0 => match num(event, "directors").unwrap_or(0.0) as usize {
+            n if n >= 2 => {
+                let n = count_word(n);
+                let mut c = n.chars();
+                let n = c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default();
+                format!("{n} outside directors")
+            }
+            _ => "An outside director".to_string(),
+        },
+        1 => format!("{}, a director", names[0]),
+        _ => format!("{}, directors", join_and(&names)),
+    };
+    (who, !names.is_empty())
+}
+
+fn bought_amount(event: &Value) -> String {
+    num(event, "dollars").map_or_else(|| "a meaningful amount".into(), |d| format!("about {}", money(d)))
+}
+
+/// The event that made Pulse open a trade, in one line without a full stop ("Grimme Arne, a
+/// director, bought about $25,159 of its stock"). None for a convergence trade, whose reason
+/// is its signal scores. Used by the app's trade card and as the opening line of its AI take.
+pub fn event_line(trigger: &str, direction: &str, entry_context: Option<&str>) -> Option<String> {
+    let ctx: Value = entry_context.and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+    let event = ctx.get("event").unwrap_or(&Value::Null);
+    Some(match trigger {
+        "insider_director_buy" => {
+            let (who, named) = director_buyers(event);
+            format!("{who}{} bought {} of its stock", if named { "," } else { "" }, bought_amount(event))
+        }
+        "news_surprise" => {
+            let tone = if direction == "short" { "worse" } else { "better" };
+            let headline = event
+                .get("headline")
+                .and_then(Value::as_str)
+                .map(|h| format!(": “{}”", h.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(110).collect::<String>()))
+                .unwrap_or_default();
+            format!("The tone of its news turned much {tone} than usual{headline}")
+        }
+        "insider_cluster" => "Several of its insiders bought around the same time".to_string(),
+        _ => return None,
+    })
+}
+
 /// SEC filings often give names in capitals ("HENSON MARY BETH"); write them as
 /// "Henson Mary Beth". Roman numerals keep their capitals; mixed-case names stay as they are.
 fn calm_caps(name: &str) -> String {
@@ -334,24 +382,11 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
     let event = ctx.get("event").unwrap_or(&Value::Null);
     let mut text = match f.entry_trigger.as_str() {
         "insider_director_buy" => {
-            let dollars = num(event, "dollars").map(money);
-            let names = director_names(event.get("names"));
-            let directors = num(event, "directors").unwrap_or(0.0).max(names.len() as f64) as usize;
-            let who_bought = match names.len() {
-                0 if directors >= 2 => {
-                    let n = count_word(directors);
-                    let mut c = n.chars();
-                    let n = c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or(n.clone());
-                    format!("{n} outside directors")
-                }
-                0 => "An outside director".to_string(),
-                1 => format!("{}, a director", names[0]),
-                _ => format!("{}, directors", join_and(&names)),
-            };
+            let (who_bought, named) = director_buyers(event);
             format!(
                 "{who_bought} of {who}{} recently bought {} of its shares on the open market. Directors who are not executives or big owners rarely buy with their own money unless they expect the stock to rise, so Pulse follows them and holds on for a long time.",
-                if names.is_empty() { "" } else { "," },
-                dollars.map(|d| format!("about {d}")).unwrap_or_else(|| "a meaningful amount".into())
+                if named { "," } else { "" },
+                bought_amount(event)
             )
         }
         "news_surprise" => {
@@ -772,6 +807,33 @@ mod tests {
         let one = r#"{"event":{"directors":1,"dollars":25159.0,"names":"Grimmer Kurt"}}"#;
         let e = explain(&facts("insider_director_buy", "{}", one));
         assert!(e.why.starts_with("Grimmer Kurt, a director of Acme Corp, recently bought"), "{}", e.why);
+    }
+
+    #[test]
+    fn event_line_names_the_event_and_leaves_convergence_to_its_scores() {
+        let line = |t: &str, d: &str, c: &str| event_line(t, d, Some(c));
+        assert_eq!(
+            line("insider_director_buy", "long", r#"{"event":{"directors":1,"dollars":47495.0,"names":"Mudick Stephanie B"}}"#).as_deref(),
+            Some("Mudick Stephanie B, a director, bought about $47,495 of its stock")
+        );
+        assert_eq!(
+            line("insider_director_buy", "long", r#"{"event":{"directors":2,"dollars":25635.99,"names":"Crider Kimberly Anne,Caylor Mark A"}}"#).as_deref(),
+            Some("Crider Kimberly Anne and Caylor Mark A, directors, bought about $25,636 of its stock")
+        );
+        assert_eq!(
+            event_line("insider_director_buy", "long", None).as_deref(),
+            Some("An outside director bought a meaningful amount of its stock")
+        );
+        assert_eq!(
+            line("news_surprise", "short", r#"{"event":{"headline":"Acme sued"}}"#).as_deref(),
+            Some("The tone of its news turned much worse than usual: “Acme sued”")
+        );
+        assert_eq!(
+            line("news_surprise", "long", r#"{"event":{"test":true}}"#).as_deref(),
+            Some("The tone of its news turned much better than usual")
+        );
+        assert!(event_line("insider_cluster", "long", None).is_some());
+        assert_eq!(line("convergence", "long", "{}"), None);
     }
 
     #[test]
