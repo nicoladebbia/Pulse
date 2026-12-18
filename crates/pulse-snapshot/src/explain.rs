@@ -6,6 +6,8 @@
 //! never invents a reason. Shown on the Mac's Signals page and in the phone
 //! snapshot, which both call `explain`.
 
+use std::collections::HashMap;
+
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -182,7 +184,7 @@ fn drivers(profile: &Value) -> Vec<(&'static str, f64)> {
     }
 }
 
-fn headlines(profile: &Value) -> Vec<String> {
+fn headlines(f: &TradeFacts, profile: &Value) -> Vec<String> {
     profile
         .get("stories")
         .and_then(Value::as_array)
@@ -197,8 +199,12 @@ fn headlines(profile: &Value) -> Vec<String> {
                     if h.contains("Wikipedia views") || h.contains("filed insider transaction") {
                         return None;
                     }
+                    let source = s.get("source").and_then(Value::as_str);
+                    if filing_of_another_company(h, source, &f.ticker, f.name.as_deref()) {
+                        return None;
+                    }
                     let h: String = h.chars().take(110).collect();
-                    Some(match s.get("source").and_then(Value::as_str) {
+                    Some(match source {
                         Some(src) if !src.is_empty() => format!("“{h}” ({src})"),
                         _ => format!("“{h}”"),
                     })
@@ -296,6 +302,116 @@ fn clean_name(name: Option<&str>) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The tickers the SEC puts after a filer's name, two spaces before the bracket:
+/// "Bakkt, Inc.  (BKKT, BKKT-WT)". `None` when the text has no such tag. Names the AI wrote
+/// have one space ("Artificial Intelligence (AI)"), so an abbreviation is not read as a ticker.
+fn filer_tickers(text: &str) -> Option<Vec<String>> {
+    text.split("  (").skip(1).find_map(|rest| {
+        let tickers: Vec<String> = rest.split_once(')')?.0.split(',').map(ticker_key).collect();
+        tickers
+            .iter()
+            .all(|t| {
+                (1..=10).contains(&t.len())
+                    && t.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
+            })
+            .then_some(tickers)
+    })
+}
+
+/// Share classes are "BRK.B" at the broker and "BRK-B" at the SEC.
+fn ticker_key(ticker: &str) -> String {
+    ticker.trim().replace('.', "-")
+}
+
+/// The words that identify a company: lower case, without "The", "Inc.", "/DE" and the like.
+fn name_words(name: &str) -> Vec<String> {
+    let base = name.split(['(', '/']).next().unwrap_or(name).replace('.', "").to_lowercase();
+    let mut words: Vec<String> = base
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect();
+    if words.len() > 1 && words[0] == "the" {
+        words.remove(0);
+    }
+    while words.len() > 1
+        && matches!(
+            words[words.len() - 1].as_str(),
+            "inc" | "corp" | "corporation" | "co" | "company" | "ltd" | "limited" | "plc" | "llc" | "sa" | "nv" | "ag" | "se"
+        )
+    {
+        words.pop();
+    }
+    words
+}
+
+/// `text` opens with the company's name ("Coinbase" and "Coinbase Global, Inc."). Only the
+/// opening counts: "FB Bancorp" is not "Bancorp, Inc.".
+fn opens_with_name(text: &str, name: &str) -> bool {
+    let name = name_words(name);
+    !name.is_empty() && name_words(text).starts_with(&name)
+}
+
+/// An SEC filing notice filed by a company other than the one traded. The filer's own ticker
+/// tag decides; a notice without one must open with the company's name.
+///
+/// An insider report (Form 4) is filed by the insider: a person, or a company that holds the
+/// stock, whose own ticker says nothing about the stock traded. Those are never judged, except
+/// the "Acme Corp insider filing (Form 4)" notices, which name the company whose stock it is.
+pub fn filing_of_another_company(headline: &str, source: Option<&str>, ticker: &str, name: Option<&str>) -> bool {
+    if !source.is_some_and(|s| s.starts_with("SEC EDGAR")) {
+        return false;
+    }
+    if matches!(source, Some("SEC EDGAR 4" | "SEC EDGAR 4/A")) && !headline.ends_with(" insider filing (Form 4)") {
+        return false;
+    }
+    if let Some(tickers) = filer_tickers(headline) {
+        return !tickers.contains(&ticker_key(ticker));
+    }
+    // "Material: Acme Corp reported material event": the filer comes after the grade.
+    let filer = headline.split_once(": ").map_or(headline, |(_, rest)| rest);
+    // A trade known only by its ticker ("AMD") has no name to compare with.
+    name.is_some_and(|n| !n.eq_ignore_ascii_case(ticker) && !opens_with_name(filer, n))
+}
+
+/// Company names as the SEC files them, by ticker.
+pub struct FiledNames(HashMap<String, String>);
+
+impl FiledNames {
+    /// One pass over the entities whose name carries a ticker tag; the latest one wins, as a
+    /// ticker can pass to another company.
+    pub fn load(conn: &Connection) -> rusqlite::Result<Self> {
+        let mut stmt = conn.prepare("SELECT name FROM entities WHERE name LIKE '%  (%' ORDER BY id")?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut by_ticker = HashMap::new();
+        for name in names {
+            let name = name?;
+            for ticker in filer_tickers(&name).unwrap_or_default() {
+                by_ticker.insert(ticker, name.clone());
+            }
+        }
+        Ok(Self(by_ticker))
+    }
+
+    /// The name to show for a trade. `linked` is the name of the entity the trade points at,
+    /// which can be another company (a loose match gave TBBK to eight other banks) or a
+    /// product. It is kept when it is the ticker's own company, as it is often the shorter
+    /// everyday name; otherwise the filed name is used, and `None` when only a wrong one is left.
+    pub fn company(&self, ticker: &str, linked: Option<String>) -> Option<String> {
+        let key = ticker_key(ticker);
+        let tagged = linked.as_deref().and_then(filer_tickers);
+        if tagged.as_ref().is_some_and(|t| t.contains(&key)) {
+            return linked;
+        }
+        match self.0.get(&key) {
+            Some(filed) => linked
+                .filter(|l| l.eq_ignore_ascii_case(ticker) || opens_with_name(filed, l))
+                .or_else(|| Some(filed.clone())),
+            None => linked.filter(|_| tagged.is_none()),
+        }
+    }
+}
+
 /// Shown for a position at the broker that has no trade of Pulse's behind it.
 pub fn not_a_pulse_trade() -> Explanation {
     Explanation {
@@ -379,7 +495,7 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
             }
         }
     };
-    let hl = headlines(profile);
+    let hl = headlines(f, profile);
     if !hl.is_empty() && f.entry_trigger != "news_surprise" {
         text.push_str(&format!(" Recent coverage: {}.", hl.join("; ")));
     }
@@ -637,13 +753,26 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<TradeFacts> {
     })
 }
 
+fn name_companies(conn: &Connection, trades: &mut [TradeFacts]) -> rusqlite::Result<()> {
+    if trades.is_empty() {
+        return Ok(());
+    }
+    let filed = FiledNames::load(conn)?;
+    for t in trades {
+        t.name = filed.company(&t.ticker, t.name.take());
+    }
+    Ok(())
+}
+
 /// Open trades, newest first. The caller fills `current_pct` from live prices.
 pub fn load_open(conn: &Connection) -> rusqlite::Result<Vec<TradeFacts>> {
     let sql = format!(
         "SELECT {COLUMNS} FROM paper_trades pt LEFT JOIN entities e ON e.id = pt.entity_id
          WHERE pt.status = 'open' ORDER BY pt.entry_date DESC, pt.id DESC"
     );
-    conn.prepare(&sql)?.query_map([], row)?.collect()
+    let mut trades: Vec<TradeFacts> = conn.prepare(&sql)?.query_map([], row)?.collect::<rusqlite::Result<_>>()?;
+    name_companies(conn, &mut trades)?;
+    Ok(trades)
 }
 
 /// The `limit` most recently closed trades. Trades merged into another (scale-ins) are skipped.
@@ -658,6 +787,7 @@ pub fn load_closed(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Trad
         .prepare(&sql)?
         .query_map([limit as i64], row)?
         .collect::<rusqlite::Result<_>>()?;
+    name_companies(conn, &mut trades)?;
     // A trade sold in parts kept only what was left after the earlier sales and the last
     // sale's price; tell the whole trade instead.
     for t in &mut trades {
@@ -889,6 +1019,96 @@ mod tests {
         let p = r#"{"news":0.9,"stories":[{"headline":"Same","source":"X"},{"headline":"Same","source":"X"},{"headline":"Other","source":"Y"}]}"#;
         let e = explain(&facts("convergence", p, ""));
         assert!(e.why.contains("“Same” (X); “Other” (Y)"), "{}", e.why);
+    }
+
+    fn filed(names: &[&str]) -> FiledNames {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+        for n in names {
+            conn.execute("INSERT INTO entities (name) VALUES (?1)", [n]).unwrap();
+        }
+        FiledNames::load(&conn).unwrap()
+    }
+
+    #[test]
+    fn a_trade_linked_to_another_bank_is_told_with_its_own_company() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT, direction TEXT,
+                 entry_price REAL, entry_date TEXT, position_size REAL, status TEXT, exit_price REAL, exit_date TEXT,
+                 exit_reason TEXT, pnl REAL, pnl_pct REAL, signal_profile TEXT, entry_context TEXT, entry_trigger TEXT,
+                 broker_stop_price REAL, scale_in_count INTEGER, half_closed_at TEXT);
+             INSERT INTO entities VALUES (1, '1864 Bancorp, Inc.'), (2, 'FB Bancorp, Inc. /MD/  (FBLA)'),
+                 (3, 'Bancorp, Inc.  (TBBK)  (CIK 0001295401)');
+             INSERT INTO paper_trades VALUES (122, 1, 'TBBK', 'long', 49.7, '2026-11-10', 596.46, 'open', NULL, NULL,
+                 NULL, NULL, NULL,
+                 '{\"stories\":[{\"headline\":\"Material: FB Bancorp, Inc. /MD/  (FBLA) reported material event\",\"source\":\"SEC EDGAR 8-K\"}]}',
+                 '{\"event\":{\"directors\":1,\"dollars\":47495.0,\"names\":\"Mudick Stephanie B\"}}',
+                 'insider_director_buy', NULL, 0, NULL);
+             INSERT INTO paper_trades SELECT 123, entity_id, ticker, direction, entry_price, entry_date, position_size,
+                 'closed', 50.0, '2026-11-20', 'manual', 1.0, 0.6, signal_profile, entry_context, entry_trigger,
+                 NULL, 0, NULL FROM paper_trades;",
+        )
+        .unwrap();
+        for t in [load_open(&conn).unwrap().remove(0), load_closed(&conn, 5).unwrap().remove(0)] {
+            let why = explain(&t).why;
+            assert!(why.starts_with("Mudick Stephanie B, a director of Bancorp, Inc., recently bought"), "{why}");
+            assert!(!why.contains("1864") && !why.contains("FB Bancorp") && !why.contains("Recent coverage"), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_linked_name_is_kept_only_when_it_is_the_tickers_company() {
+        let f = filed(&[
+            "Coinbase Global, Inc.  (COIN)",
+            "Dell Technologies Inc.  (DELL)",
+            "ADVANCED MICRO DEVICES INC  (AMD)",
+            "Old Owner Corp  (NEWCO)",
+            "Newco Ltd  (NEWCO)  (CIK 0000000001)",
+            "BERKSHIRE HATHAWAY INC  (BRK-A, BRK-B)",
+            "Artificial Intelligence (AI)",
+        ]);
+        let name = |t: &str, linked: &str| f.company(t, (!linked.is_empty()).then(|| linked.to_string())).unwrap_or_default();
+        assert_eq!(name("COIN", "Coinbase"), "Coinbase", "the everyday name stays");
+        assert_eq!(name("AMD", "AMD"), "AMD");
+        assert_eq!(name("BKKT", "Bakkt, Inc.  (BKKT, BKKT-WT)"), "Bakkt, Inc.  (BKKT, BKKT-WT)");
+        assert_eq!(name("MRK", "Merck"), "Merck", "no filed name to check against");
+        assert_eq!(name("DELL", "Dell XPS 14"), "Dell Technologies Inc.  (DELL)", "a product is not the company");
+        assert_eq!(name("COIN", ""), "Coinbase Global, Inc.  (COIN)");
+        assert!(name("NEWCO", "Old Owner Corp").starts_with("Newco Ltd"), "the latest filer holds the ticker");
+        assert!(name("BRK.B", "").starts_with("BERKSHIRE"));
+        assert_eq!(name("AI", ""), "", "an abbreviation is not a ticker");
+        assert_eq!(name("TBBK", "FB Bancorp, Inc. /MD/  (FBLA)"), "", "only a wrong name: the ticker is shown");
+    }
+
+    #[test]
+    fn only_filings_of_another_company_are_left_out() {
+        let other = |h: &str, src: &str| filing_of_another_company(h, Some(src), "TBBK", Some("Bancorp, Inc.  (TBBK)"));
+        assert!(other("Material: FB Bancorp, Inc. /MD/  (FBLA) reported material event", "SEC EDGAR 8-K"));
+        assert!(other("1864 Bancorp, Inc. files private placement offering (Form D)", "SEC EDGAR D"));
+        assert!(!other("Material: Bancorp, Inc.  (TBBK) reported material event", "SEC EDGAR 8-K"));
+        assert!(!other("Significant: Bancorp, Inc.  (TBBK) made Regulation FD disclosure (Items: 7.01, 9.01)", "SEC EDGAR 8-K"));
+        assert!(!other("Bancorp, Inc. files private placement offering (Form D)", "SEC EDGAR D"));
+        assert!(!other("FB Bancorp (FBLA) to merge with a rival", "Reuters"), "news is never filtered");
+        assert!(!filing_of_another_company("Acme files private placement offering (Form D)", Some("SEC EDGAR D"), "TBBK", None));
+    }
+
+    #[test]
+    fn insider_reports_are_not_judged_by_who_filed_them() {
+        let other = |h: &str, src: &str| filing_of_another_company(h, Some(src), "SYM", Some("Symbotic Inc.  (SYM)"));
+        assert!(!other("KRASNOW TODD filed insider transaction report (Form 4)", "SEC EDGAR 4"));
+        assert!(!other("KRASNOW TODD filed 4/A with SEC", "SEC EDGAR 4/A"));
+        assert!(!other("KRASNOW TODD insider sold $1.2M of stock (20000 shares)", "SEC EDGAR 4"));
+        assert!(
+            !other("Walmart Inc.  (WMT) filed insider transaction report (Form 4)", "SEC EDGAR 4"),
+            "a company can be the insider"
+        );
+        // These name the company whose stock it is, so they can be judged.
+        assert!(!other("Symbotic Inc. insider filing (Form 4)", "SEC EDGAR 4"));
+        assert!(other("FB Bancorp, Inc. insider filing (Form 4)", "SEC EDGAR 4"));
+        let amd = "ADVANCED MICRO DEVICES INC insider filing (Form 4)";
+        assert!(!filing_of_another_company(amd, Some("SEC EDGAR 4"), "AMD", Some("AMD")), "only the ticker is known");
     }
 
     #[test]

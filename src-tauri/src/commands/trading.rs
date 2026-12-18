@@ -867,6 +867,17 @@ fn signal_snapshot(
     }
 }
 
+/// The company behind a trade's ticker. The linked entity can be another company, so its name
+/// goes through the same check as the trade explanations.
+fn company_name(conn: &rusqlite::Connection, ticker: &str, entity_id: Option<i64>) -> Option<String> {
+    let linked: Option<String> =
+        conn.query_row("SELECT name FROM entities WHERE id = ?1", [entity_id], |row| row.get(0)).ok();
+    match pulse_snapshot::explain::FiledNames::load(conn) {
+        Ok(filed) => filed.company(ticker, linked),
+        Err(_) => linked,
+    }
+}
+
 /// Full forensics for one trade: entry provenance, the signal snapshot that
 /// fired it, the sizing derivation, and the live exit plan. Read-only — the
 /// exit numbers mirror pulse-fetcher's position_management constants (hard stop
@@ -931,13 +942,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         )
         .map_err(|_| format!("No trade with id {}", trade_id))?;
 
-    let entity_name: Option<String> = conn
-        .query_row(
-            "SELECT name FROM entities WHERE id = ?1",
-            [trade.entity_id],
-            |row| row.get(0),
-        )
-        .ok();
+    let entity_name = company_name(&conn, &trade.ticker, Some(trade.entity_id));
 
     let entry_signals = signal_snapshot(&conn, &trade.ticker, Some(trade.entry_date.as_str()));
     let current_signals = signal_snapshot(&conn, &trade.ticker, None);
@@ -1212,10 +1217,11 @@ pub async fn get_trade_rationale(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
             )
             .map_err(|_| format!("No trade with id {}", trade_id))?;
-        let entity_name: Option<String> = conn
-            .query_row("SELECT name FROM entities WHERE id = ?1", [entity_id], |row| row.get(0))
-            .ok();
-        let (signals, stories) = parse_signal_profile_facts(&signal_profile);
+        let entity_name = company_name(&conn, &ticker, entity_id);
+        let (signals, mut stories) = parse_signal_profile_facts(&signal_profile);
+        stories.retain(|(headline, source)| {
+            !pulse_snapshot::explain::filing_of_another_company(headline, source.as_deref(), &ticker, entity_name.as_deref())
+        });
 
         RationaleFacts {
             ticker, direction, entity_name, entry_date, entry_price, position_size, status, pnl_pct, signals, stories,
@@ -1732,6 +1738,20 @@ pub fn get_learning_report(db: State<'_, DbState>, limit: Option<i64>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trade_page_names_the_tickers_own_company() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT);
+             INSERT INTO entities VALUES (1, '1864 Bancorp, Inc.'), (2, 'Bancorp, Inc.  (TBBK)'), (3, 'Merck');",
+        )
+        .unwrap();
+        assert_eq!(company_name(&conn, "TBBK", Some(1)).as_deref(), Some("Bancorp, Inc.  (TBBK)"));
+        assert_eq!(company_name(&conn, "TBBK", None).as_deref(), Some("Bancorp, Inc.  (TBBK)"));
+        assert_eq!(company_name(&conn, "MRK", Some(3)).as_deref(), Some("Merck"));
+        assert_eq!(company_name(&conn, "XYZ", None), None);
+    }
 
     fn day(s: &str) -> chrono::NaiveDate {
         chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
