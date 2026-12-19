@@ -49,20 +49,22 @@ export function fmtReasonSignals(signals: { label: string; score: number }[]): s
 	return signals.slice(0, 4).map(s => `${s.label} ${(s.score * 100).toFixed(0)}%`).join(' · ');
 }
 
-// A full stop after one of these, or after a single capital letter ("Dhamu R."), is not
-// the end of a sentence. Company and director names are full of them.
-const ABBREVIATION = /(?:^|[\s(.])(?:[A-Z]|Inc|Corp|Co|Cos|Ltd|Jr|Sr|Mr|Mrs|Ms|Dr|St|No|vs)\.$/;
+// Full stops that do not end a sentence: after an initial ("Dhamu R. Smith") or a title,
+// and after a company's "Inc." unless a new sentence (a capital letter) follows.
+const NEVER_ENDS = /(?:^|[\s(.])(?:[A-Z]|Mr|Mrs|Ms|Dr|St|vs)\.$/;
+const COMPANY_SUFFIX = /\s(?:Inc|Corp|Co|Cos|Ltd|Jr|Sr)\.$/;
 
 function splitSentences(text: string): string[] {
 	const out: string[] = [];
 	let open = '';
-	for (const piece of text.trim().split(/(?<=[.!?])\s+/)) {
+	const pieces = text.trim().split(/(?<=[.!?])\s+/);
+	pieces.forEach((piece, i) => {
 		open = open ? `${open} ${piece}` : piece;
-		if (ABBREVIATION.test(open)) continue;
+		const next = pieces[i + 1];
+		if (next && (NEVER_ENDS.test(open) || (COMPANY_SUFFIX.test(open) && !/^["“]?[A-Z]/.test(next)))) return;
 		out.push(open);
 		open = '';
-	}
-	if (open) out.push(open);
+	});
 	return out;
 }
 

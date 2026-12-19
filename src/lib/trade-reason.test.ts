@@ -17,4 +17,12 @@ describe("the sentence of the AI take on a position card", () => {
       "Pulse treats a purchase by a director of StoneX Group Inc. as bullish.",
     );
   });
+
+  it("starts after a first sentence that ends with a company name", () => {
+    expect(
+      bullThesisSentence(
+        "A director bought shares of StoneX Group Inc. The system treats this as bullish. The edge is weak.",
+      ),
+    ).toBe("The system treats this as bullish.");
+  });
 });

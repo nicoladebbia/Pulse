@@ -1317,7 +1317,7 @@ fn rationale_system_prompt(f: &RationaleFacts) -> String {
              (3) one blunt sentence: {}, so it is running live only as a forward paper-test with \
              fake money, not vetted investment advice. Do not soften or omit this caveat. \
              Use ONLY the facts given: never invent news, catalysts, financials or company \
-             details, never say the trade was entered manually, never mention signals, headlines \
+             details, refer to people by name and never as he or she, never say the trade was entered manually, never mention signals, headlines \
              or data that are missing, and never claim this specific company will go up or down. \
              No markdown, no preamble, no quotes around the output, no disclaimers about being an AI.",
             if f.direction == "short" { "bearish" } else { "bullish" },
