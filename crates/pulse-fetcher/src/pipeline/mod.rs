@@ -1900,22 +1900,27 @@ fn log_freedom_histogram<'a>(stage: &str, sectors: impl Iterator<Item = &'a str>
 /// existed: **53 briefing-days had the same headline on two different freedom
 /// cards**, which is the most visible way a curated feature can look sloppy.
 ///
-/// Two mechanisms produce that, and both are covered here: the same index
-/// appearing in two lists, and two *different* indices whose stories share a
-/// title (the known dedup residual — identical headline, different URL). The
-/// caller supplies the title hash so this stays pure and so "near-identical"
-/// means the same thing here as everywhere else in the pipeline.
+/// A story is also dropped when it repeats one already placed by the daily
+/// briefing's repeat checks ([`collapse::RepeatKey::repeats`]): the same article
+/// (URL), the same or a near-same AI headline, or a near-same original title in
+/// one language (or a short one inside a much longer one). Before that, only an
+/// identical headline counted, and the 14 Dec 2026 evening edition spent two
+/// Whoop cards on one acquisition ("Oura Closes Acquisition of Counsel Health,
+/// Expanding Clinical Data Integration" / "Oura Completes Acquisition of Counsel
+/// Health"). A story is compared with placed stories only, never with dropped
+/// ones, so a chain of lookalikes does not merge, as in the daily fold.
 ///
 /// Order of `lists` is the priority order; a story lands under the first freedom
-/// that claims it. `max_per_freedom` counts stories actually kept, so a freedom
-/// whose top picks were claimed earlier still fills up from its remaining ones.
+/// that claims it, and within a freedom the curator's first pick of an event
+/// stays. `max_per_freedom` counts stories actually kept, so a freedom whose top
+/// picks were claimed earlier still fills up from its remaining ones. `keys[i]`
+/// is the repeat key of the curator's story `i`; an index past its end is a
+/// story the curator invented and is dropped.
 fn assign_freedom_indices<'a>(
     lists: &[(&'a str, &Vec<usize>)],
-    title_hash_of: impl Fn(usize) -> Option<String>,
+    keys: &[collapse::RepeatKey],
     max_per_freedom: usize,
 ) -> Vec<(&'a str, usize)> {
-    let mut claimed_idx: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut claimed_title: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut out: Vec<(&'a str, usize)> = Vec::new();
 
     for (label, indices) in lists {
@@ -1924,10 +1929,22 @@ fn assign_freedom_indices<'a>(
             if kept >= max_per_freedom {
                 break;
             }
-            // An index the curator invented for a story that does not exist is
-            // dropped, exactly as the previous `sorted.get(idx)` guard did.
-            let Some(th) = title_hash_of(idx) else { continue };
-            if !claimed_idx.insert(idx) || !claimed_title.insert(th) {
+            let Some(key) = keys.get(idx) else { continue };
+            let repeat = out.iter().find_map(|&(placed_label, placed)| {
+                if placed == idx {
+                    return Some((placed_label, placed, collapse::Repeat::SameArticle));
+                }
+                keys.get(placed)
+                    .and_then(|k| key.repeats(k))
+                    .map(|why| (placed_label, placed, why))
+            });
+            if let Some((placed_label, placed, why)) = repeat {
+                if placed != idx {
+                    tracing::info!(
+                        "Freedoms: {} story {} folded into {} story {} ({:?})",
+                        label, idx, placed_label, placed, why
+                    );
+                }
                 continue;
             }
             out.push((label, idx));
@@ -2162,11 +2179,8 @@ pub async fn run_freedoms(db_path: &Path) -> anyhow::Result<()> {
         ("health", &parsed.curation.health),
         ("whoop", &parsed.curation.whoop),
     ];
-    let assigned = assign_freedom_indices(
-        &freedom_lists,
-        |idx| sorted.get(idx).map(|s| crate::dedup::title_hash(&s.headline)),
-        max_per_freedom,
-    );
+    let repeat_keys: Vec<collapse::RepeatKey> = sorted.iter().map(collapse::RepeatKey::of).collect();
+    let assigned = assign_freedom_indices(&freedom_lists, &repeat_keys, max_per_freedom);
     for (label, idx) in &assigned {
         curated.push((label, &sorted[*idx]));
     }
@@ -3166,14 +3180,54 @@ mod financial_dedup_tests {
 }
 
 /// Guards the defect measured on the live database: 53 briefing-days carried
-/// the same headline under two different freedom cards.
+/// the same headline under two different freedom cards, and the 14 Dec 2026
+/// evening edition one acquisition twice under Whoop.
 #[cfg(test)]
 mod freedom_assignment_tests {
     use super::*;
 
-    /// Titles keyed by index. Distinct titles unless a test says otherwise.
-    fn titles(n: usize) -> impl Fn(usize) -> Option<String> {
-        move |i| (i < n).then(|| format!("title-{i}"))
+    fn story(url: &str, headline: &str, title: &str) -> crate::claude::SummarizedStory {
+        crate::claude::SummarizedStory {
+            article: sources::RawArticle {
+                title: title.to_string(),
+                url: url.to_string(),
+                source_name: "Outlet".to_string(),
+                source_url: String::new(),
+                published_at: None,
+                content_snippet: String::new(),
+                sector: "freedom_time".to_string(),
+                feed_id: String::new(),
+                language: "en".to_string(),
+                source_type: "news".to_string(),
+                financial_metadata: None,
+            },
+            headline: headline.to_string(),
+            summary: String::new(),
+            key_facts: Vec::new(),
+            why_it_matters: String::new(),
+            what_to_watch: String::new(),
+            importance_score: 7,
+            sentiment: None,
+            novelty: None,
+            event_type: None,
+        }
+    }
+
+    /// `n` stories with nothing in common: distinct addresses, headlines, titles.
+    const TOPICS: &[&str] = &[
+        "Volcano erupts near Reykjavik airport",
+        "Senate passes farm subsidy bill",
+        "Chess champion retires after final tournament",
+        "Coffee prices climb on Brazilian drought",
+        "Museum returns looted bronze statues",
+        "Railway strike halts Belgian freight",
+        "Penguin colony found on remote island",
+    ];
+
+    fn keys(n: usize) -> Vec<collapse::RepeatKey> {
+        (0..n)
+            .map(|i| collapse::RepeatKey::of(&story(&format!("https://x.test/{i}"), TOPICS[i], TOPICS[i])))
+            .collect()
     }
 
     fn lists<'a>(pairs: &'a [(&'a str, Vec<usize>)]) -> Vec<(&'a str, &'a Vec<usize>)> {
@@ -3183,23 +3237,74 @@ mod freedom_assignment_tests {
     #[test]
     fn a_story_claimed_by_two_freedoms_lands_in_the_first_only() {
         let p = [("time", vec![0, 1]), ("wealth", vec![1, 2])];
-        let got = assign_freedom_indices(&lists(&p), titles(3), 10);
+        let got = assign_freedom_indices(&lists(&p), &keys(3), 10);
         assert_eq!(got, vec![("time", 0), ("time", 1), ("wealth", 2)]);
     }
 
     #[test]
     fn two_different_indices_sharing_a_title_count_as_one_story() {
         // The dedup residual: same headline, different URL, so different indices.
-        let p = [("time", vec![0]), ("health", vec![7])];
-        let same = |_: usize| Some("identical headline".to_string());
-        let got = assign_freedom_indices(&lists(&p), same, 10);
+        let mut k = keys(7);
+        k[6] = collapse::RepeatKey::of(&story("https://y.test/other", TOPICS[0], "Some other wording"));
+        let p = [("time", vec![0]), ("health", vec![6])];
+        let got = assign_freedom_indices(&lists(&p), &k, 10);
         assert_eq!(got, vec![("time", 0)]);
+    }
+
+    #[test]
+    fn one_article_under_two_indices_counts_as_one_story() {
+        let mut k = keys(2);
+        k[1] = collapse::RepeatKey::of(&story("https://x.test/0", "Iceland eruption closes airport", "Iceland eruption"));
+        let p = [("time", vec![0]), ("location", vec![1])];
+        assert_eq!(assign_freedom_indices(&lists(&p), &k, 10), vec![("time", 0)]);
+    }
+
+    /// Briefing 735 (14 Dec 2026, Whoop): one acquisition told twice, AI
+    /// headlines too far apart to match, the outlets' titles nearly the same.
+    #[test]
+    fn the_same_event_by_original_title_is_folded() {
+        let a = story(
+            "https://medtechdive.test/oura",
+            "Oura Closes Acquisition of Counsel Health, Expanding Clinical Data Integration",
+            "Oura closes acquisition of Counsel Health",
+        );
+        let b = story(
+            "https://medicalbuyer.test/oura",
+            "Oura Completes Acquisition of Counsel Health",
+            "Oura completes Counsel Health acquisition",
+        );
+        let words = crate::dedup::headline_words;
+        assert!(!crate::dedup::near_same_headline(&words(&a.headline), &words(&b.headline)));
+        let other = story("https://x.test/arpa", "Oura Partners with ARPA-H for Heart-Failure Program", "Oura will be primary wearable partner for ARPA-H heart failure program");
+        let k: Vec<_> = [&other, &a, &b].iter().map(|s| collapse::RepeatKey::of(s)).collect();
+        let p = [("whoop", vec![0, 1, 2])];
+        assert_eq!(assign_freedom_indices(&lists(&p), &k, 10), vec![("whoop", 0), ("whoop", 1)]);
+    }
+
+    #[test]
+    fn a_near_same_headline_across_freedoms_is_folded() {
+        let a = story("https://a.test/1", "OpenAI Secures $11 B Funding, Valuing Company at $1.25 Trillion", "a");
+        let b = story("https://b.test/2", "OpenAI Secures $11 B in New Funding, Valuation Hits $1.25 Trillion", "b");
+        let k = vec![collapse::RepeatKey::of(&a), collapse::RepeatKey::of(&b)];
+        let p = [("wealth", vec![0]), ("time", vec![1])];
+        assert_eq!(assign_freedom_indices(&lists(&p), &k, 10), vec![("wealth", 0)]);
+    }
+
+    #[test]
+    fn a_folded_repeat_does_not_use_up_the_freedoms_cap() {
+        let a = story("https://a.test/1", "OpenAI Secures $11 B Funding, Valuing Company at $1.25 Trillion", "a");
+        let b = story("https://b.test/2", "OpenAI Secures $11 B in New Funding, Valuation Hits $1.25 Trillion", "b");
+        let mut k = keys(4);
+        k[0] = collapse::RepeatKey::of(&a);
+        k[1] = collapse::RepeatKey::of(&b);
+        let p = [("wealth", vec![0, 1, 2, 3])];
+        assert_eq!(assign_freedom_indices(&lists(&p), &k, 2), vec![("wealth", 0), ("wealth", 2)]);
     }
 
     #[test]
     fn a_repeated_index_within_one_list_is_taken_once() {
         let p = [("time", vec![0, 0, 1])];
-        let got = assign_freedom_indices(&lists(&p), titles(2), 10);
+        let got = assign_freedom_indices(&lists(&p), &keys(2), 10);
         assert_eq!(got, vec![("time", 0), ("time", 1)]);
     }
 
@@ -3208,7 +3313,7 @@ mod freedom_assignment_tests {
         // wealth's first two picks were claimed by time; with a cap of 2 it must
         // still end up with two stories, not zero.
         let p = [("time", vec![0, 1]), ("wealth", vec![0, 1, 2, 3, 4])];
-        let got = assign_freedom_indices(&lists(&p), titles(5), 2);
+        let got = assign_freedom_indices(&lists(&p), &keys(5), 2);
         assert_eq!(got, vec![("time", 0), ("time", 1), ("wealth", 2), ("wealth", 3)]);
     }
 
@@ -3216,7 +3321,7 @@ mod freedom_assignment_tests {
     fn an_index_with_no_story_behind_it_is_dropped_not_counted() {
         // The curator can hallucinate an index past the end of the list.
         let p = [("time", vec![99, 0])];
-        let got = assign_freedom_indices(&lists(&p), titles(1), 10);
+        let got = assign_freedom_indices(&lists(&p), &keys(1), 10);
         assert_eq!(got, vec![("time", 0)]);
     }
 
@@ -3230,8 +3335,79 @@ mod freedom_assignment_tests {
             ("health", vec![4]),
             ("whoop", vec![5]),
         ];
-        let got = assign_freedom_indices(&lists(&p), titles(6), 10);
+        let got = assign_freedom_indices(&lists(&p), &keys(6), 10);
         assert_eq!(got.len(), 6);
+    }
+
+    /// Replays every Freedoms edition of a database copy: each briefing's cards in
+    /// their freedom and display order, fed back through the assignment as if the
+    /// curator had picked them, and prints every card the repeat checks now fold.
+    /// `PULSE_FOLD_SINCE` (default 2026-11-01) picks the first day.
+    #[test]
+    #[ignore = "reads a copy of the live database"]
+    fn real_freedoms_briefings() {
+        let Ok(path) = std::env::var("PULSE_DB_PATH") else {
+            eprintln!("PULSE_DB_PATH not set");
+            return;
+        };
+        let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let since = std::env::var("PULSE_FOLD_SINCE").unwrap_or_else(|_| "2026-11-01".into());
+        let ids: Vec<(i64, String)> = conn
+            .prepare("SELECT id, date FROM briefings WHERE briefing_type = 'freedoms' AND date >= ?1 ORDER BY id")
+            .unwrap()
+            .query_map([&since], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        let order = ["time", "wealth", "location", "health", "whoop"];
+        let (mut before, mut after, mut briefings_hit) = (0, 0, 0);
+        for (id, date) in &ids {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT freedom, original_url, headline, original_title, original_language
+                     FROM freedom_stories WHERE briefing_id = ?1 ORDER BY display_order, id",
+                )
+                .unwrap();
+            let rows: Vec<(String, String, String, String, String)> = stmt
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .collect();
+            let mut stories = Vec::new();
+            let mut per: Vec<(&str, Vec<usize>)> = order.iter().map(|f| (*f, Vec::new())).collect();
+            for (freedom, url, headline, title, language) in &rows {
+                let mut s = story(url, headline, title);
+                s.article.language = language.clone();
+                if let Some((_, v)) = per.iter_mut().find(|(f, _)| f == freedom) {
+                    v.push(stories.len());
+                }
+                stories.push(s);
+            }
+            let k: Vec<_> = stories.iter().map(collapse::RepeatKey::of).collect();
+            let got = assign_freedom_indices(&lists(&per), &k, usize::MAX);
+            before += stories.len();
+            after += got.len();
+            if got.len() < stories.len() {
+                briefings_hit += 1;
+                let kept: std::collections::HashSet<usize> = got.iter().map(|(_, i)| *i).collect();
+                for (i, s) in stories.iter().enumerate().filter(|(i, _)| !kept.contains(i)) {
+                    let home = got.iter().find(|(_, j)| k[i].repeats(&k[*j]).is_some()).map(|(_, j)| *j);
+                    println!(
+                        "{id} {date} [{}] {:?} {} / {}\n      into {} / {}",
+                        rows[i].0,
+                        home.and_then(|j| k[i].repeats(&k[j])),
+                        s.headline,
+                        s.article.title,
+                        home.map(|j| stories[j].headline.as_str()).unwrap_or("?"),
+                        home.map(|j| stories[j].article.title.as_str()).unwrap_or("?")
+                    );
+                }
+            }
+        }
+        println!(
+            "\nFreedoms briefings since {since}: {} editions, {before} -> {after} cards, {briefings_hit} editions changed",
+            ids.len()
+        );
     }
 }
 
