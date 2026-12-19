@@ -392,6 +392,17 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
     (headline.to_string(), text)
 }
 
+/// The reason behind a trade opened by an event, in the same words as the explanation and
+/// without any coverage, which had no part in the decision. None for a trade bought on
+/// several signals. The app's AI take is written from this.
+pub fn event_reason(f: &TradeFacts) -> Option<String> {
+    matches!(
+        f.entry_trigger.as_str(),
+        "insider_director_buy" | "news_surprise" | "insider_cluster"
+    )
+    .then(|| why(f, &Value::Null, &parse(&f.entry_context)).1)
+}
+
 fn size(f: &TradeFacts, ctx: &Value) -> Option<String> {
     let source = parse(&f.signal_profile).get("source").and_then(Value::as_str).map(String::from);
     if matches!(source.as_deref(), Some("manual" | "reconciled")) {
@@ -757,6 +768,16 @@ mod tests {
             "{plan}"
         );
         assert!(!plan.contains("closes half") && !plan.contains("signals behind the buy fade"));
+    }
+
+    #[test]
+    fn event_reason_names_the_event_and_leaves_coverage_out() {
+        let profile = r#"{"news":0.0,"stories":[{"headline":"Material: Acme Corp (ACME) reported material event","source":"SEC EDGAR 8-K"}]}"#;
+        let ctx = r#"{"event":{"directors":1,"dollars":47495.0,"names":"ROE JANE B"}}"#;
+        let r = event_reason(&facts("insider_director_buy", profile, ctx)).unwrap();
+        assert!(r.contains("Roe Jane B, a director of Acme Corp") && r.contains("$47,495"), "{r}");
+        assert!(!r.contains("coverage") && !r.contains("Material"), "{r}");
+        assert_eq!(event_reason(&facts("convergence", profile, ctx)), None);
     }
 
     #[test]

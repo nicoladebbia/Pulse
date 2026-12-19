@@ -48,3 +48,31 @@ export function parseTradeReason(profileJson: string | null | undefined): TradeR
 export function fmtReasonSignals(signals: { label: string; score: number }[]): string {
 	return signals.slice(0, 4).map(s => `${s.label} ${(s.score * 100).toFixed(0)}%`).join(' · ');
 }
+
+// Full stops that do not end a sentence: after an initial ("Dhamu R. Smith") or a title,
+// and after a company's "Inc." unless a new sentence (a capital letter) follows.
+const NEVER_ENDS = /(?:^|[\s(.])(?:[A-Z]|Mr|Mrs|Ms|Dr|St|vs)\.$/;
+const COMPANY_SUFFIX = /\s(?:Inc|Corp|Co|Cos|Ltd|Jr|Sr)\.$/;
+
+function splitSentences(text: string): string[] {
+	const out: string[] = [];
+	let open = '';
+	const pieces = text.trim().split(/(?<=[.!?])\s+/);
+	pieces.forEach((piece, i) => {
+		open = open ? `${open} ${piece}` : piece;
+		const next = pieces[i + 1];
+		if (next && (NEVER_ENDS.test(open) || (COMPANY_SUFFIX.test(open) && !/^["“]?[A-Z]/.test(next)))) return;
+		out.push(open);
+		open = '';
+	});
+	return out;
+}
+
+// The AI take's prompt structures sentence 1 as the mechanical "what fired" line and
+// sentence 2 as the actual thesis. The position card shows sentence 2 so the "why"
+// survives truncation; the caveat next to it is the template's, not the model's, so it
+// can't be silently dropped.
+export function bullThesisSentence(text: string): string {
+	const sentences = splitSentences(text);
+	return sentences[1] ?? sentences[0] ?? text;
+}
