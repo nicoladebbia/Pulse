@@ -61,6 +61,10 @@ fn last_sentence_end(text: &str) -> Option<usize> {
             chars.next();
         }
         let after = &text[end..];
+        if !after.chars().any(char::is_alphanumeric) {
+            last = Some(end); // only stray marks are left
+            break;
+        }
         if after.chars().next().is_some_and(|n| !n.is_whitespace()) {
             continue; // "0.9", "example.com"
         }
