@@ -6,6 +6,7 @@
 //! never invents a reason. Shown on the Mac's Signals page and in the phone
 //! snapshot, which both call `explain`.
 
+use crate::company;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,6 +71,9 @@ pub struct TradeFacts {
     pub id: i64,
     pub ticker: String,
     pub name: Option<String>,
+    /// Nothing proves that the linked entity is the company behind `ticker` (`company`), so
+    /// neither its name nor the news linked through it is used.
+    pub entity_unproven: bool,
     pub direction: String,
     pub entry_price: f64,
     pub entry_date: String,
@@ -182,7 +186,8 @@ fn drivers(profile: &Value) -> Vec<(&'static str, f64)> {
     }
 }
 
-fn headlines(profile: &Value) -> Vec<String> {
+/// The trade's news, without filings of another company (a wrong link in `entity_tickers`).
+fn headlines(profile: &Value, ticker: &str) -> Vec<String> {
     profile
         .get("stories")
         .and_then(Value::as_array)
@@ -197,8 +202,14 @@ fn headlines(profile: &Value) -> Vec<String> {
                     if h.contains("Wikipedia views") || h.contains("filed insider transaction") {
                         return None;
                     }
+                    let source = s.get("source").and_then(Value::as_str);
+                    if source.is_some_and(|src| src.starts_with("SEC EDGAR"))
+                        && company::names_another_ticker(h, ticker)
+                    {
+                        return None;
+                    }
                     let h: String = h.chars().take(110).collect();
-                    Some(match s.get("source").and_then(Value::as_str) {
+                    Some(match source {
                         Some(src) if !src.is_empty() => format!("“{h}” ({src})"),
                         _ => format!("“{h}”"),
                     })
@@ -312,7 +323,9 @@ fn is_short(f: &TradeFacts) -> bool {
 }
 
 fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
-    let who = clean_name(f.name.as_deref()).unwrap_or_else(|| f.ticker.clone());
+    let who = clean_name(f.name.as_deref())
+        .filter(|_| !f.entity_unproven)
+        .unwrap_or_else(|| f.ticker.clone());
     match profile.get("source").and_then(Value::as_str) {
         Some("manual") => {
             return (
@@ -355,7 +368,7 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
             )
         }
         "news_surprise" => {
-            let h = event.get("headline").and_then(Value::as_str).map(|h| format!(" The headline behind it: “{}”.", h.chars().take(110).collect::<String>())).unwrap_or_default();
+            let h = event.get("headline").and_then(Value::as_str).filter(|_| !f.entity_unproven).map(|h| format!(" The headline behind it: “{}”.", h.chars().take(110).collect::<String>())).unwrap_or_default();
             format!(
                 "The tone of today’s news about {who} was very different from its usual tone over the last 30 days. Pulse bet that the price would {} in the next few days.{h}",
                 if is_short(f) { "fall" } else { "rise" }
@@ -379,7 +392,7 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
             }
         }
     };
-    let hl = headlines(profile);
+    let hl = if f.entity_unproven { vec![] } else { headlines(profile, &f.ticker) };
     if !hl.is_empty() && f.entry_trigger != "news_surprise" {
         text.push_str(&format!(" Recent coverage: {}.", hl.join("; ")));
     }
@@ -608,13 +621,14 @@ pub fn explain(f: &TradeFacts) -> Explanation {
 
 const COLUMNS: &str = "pt.id, pt.ticker, e.name, pt.direction, pt.entry_price, pt.entry_date, pt.position_size, pt.status,
     pt.exit_price, pt.exit_date, pt.exit_reason, pt.pnl_pct, pt.signal_profile, pt.entry_context, pt.entry_trigger,
-    pt.broker_stop_price, COALESCE(pt.scale_in_count, 0), pt.half_closed_at IS NOT NULL";
+    pt.broker_stop_price, COALESCE(pt.scale_in_count, 0), pt.half_closed_at IS NOT NULL, pt.entity_id";
 
-fn row(r: &rusqlite::Row) -> rusqlite::Result<TradeFacts> {
-    Ok(TradeFacts {
+fn row(r: &rusqlite::Row) -> rusqlite::Result<(TradeFacts, Option<i64>)> {
+    let facts = TradeFacts {
         id: r.get(0)?,
         ticker: r.get(1)?,
         name: r.get(2)?,
+        entity_unproven: false,
         direction: r.get(3)?,
         entry_price: r.get(4)?,
         entry_date: r.get(5)?,
@@ -634,7 +648,26 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<TradeFacts> {
         half_closed: r.get(17)?,
         current_pct: None,
         exit_sales: 0,
-    })
+    };
+    Ok((facts, r.get(18)?))
+}
+
+/// Runs a query of `COLUMNS` and marks the trades whose linked entity is not proven to be
+/// the company behind their ticker.
+fn load(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<Vec<TradeFacts>> {
+    let rows: Vec<(TradeFacts, Option<i64>)> =
+        conn.prepare(sql)?.query_map(args, row)?.collect::<rusqlite::Result<_>>()?;
+    let mut companies = company::Companies::new(conn);
+    Ok(rows
+        .into_iter()
+        .map(|(mut t, entity)| {
+            let proven = entity
+                .zip(t.name.as_deref())
+                .is_some_and(|(id, name)| companies.belongs(id, name, &t.ticker));
+            t.entity_unproven = !proven;
+            t
+        })
+        .collect())
 }
 
 /// Open trades, newest first. The caller fills `current_pct` from live prices.
@@ -643,7 +676,7 @@ pub fn load_open(conn: &Connection) -> rusqlite::Result<Vec<TradeFacts>> {
         "SELECT {COLUMNS} FROM paper_trades pt LEFT JOIN entities e ON e.id = pt.entity_id
          WHERE pt.status = 'open' ORDER BY pt.entry_date DESC, pt.id DESC"
     );
-    conn.prepare(&sql)?.query_map([], row)?.collect()
+    load(conn, &sql, [])
 }
 
 /// The `limit` most recently closed trades. Trades merged into another (scale-ins) are skipped.
@@ -654,10 +687,7 @@ pub fn load_closed(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Trad
            AND COALESCE(pt.exit_reason, '') NOT LIKE 'merged_into%'
          ORDER BY pt.exit_date DESC, pt.id DESC LIMIT ?1"
     );
-    let mut trades: Vec<TradeFacts> = conn
-        .prepare(&sql)?
-        .query_map([limit as i64], row)?
-        .collect::<rusqlite::Result<_>>()?;
+    let mut trades = load(conn, &sql, [limit as i64])?;
     // A trade sold in parts kept only what was left after the earlier sales and the last
     // sale's price; tell the whole trade instead.
     for t in &mut trades {
@@ -889,6 +919,49 @@ mod tests {
         let p = r#"{"news":0.9,"stories":[{"headline":"Same","source":"X"},{"headline":"Same","source":"X"},{"headline":"Other","source":"Y"}]}"#;
         let e = explain(&facts("convergence", p, ""));
         assert!(e.why.contains("“Same” (X); “Other” (Y)"), "{}", e.why);
+    }
+
+    /// TBBK, 2026-11-09: the trade was linked to "1864 Bancorp, Inc." and quoted a filing of
+    /// FB Bancorp, two other banks.
+    #[test]
+    fn another_companys_name_and_news_are_not_used() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE entity_tickers (entity_id INTEGER PRIMARY KEY, ticker TEXT, cik TEXT, confidence REAL);
+             CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT, direction TEXT DEFAULT 'long',
+                 entry_price REAL DEFAULT 50, entry_date TEXT DEFAULT '2026-11-09', position_size REAL DEFAULT 600,
+                 status TEXT DEFAULT 'open', exit_price REAL, exit_date TEXT, exit_reason TEXT, pnl_pct REAL,
+                 signal_profile TEXT, entry_context TEXT, entry_trigger TEXT DEFAULT 'insider_director_buy',
+                 broker_stop_price REAL, scale_in_count INTEGER, half_closed_at TEXT);
+             INSERT INTO entities VALUES (1, '1864 Bancorp, Inc.'), (2, 'Bancorp, Inc.  (TBBK)'), (3, 'Corteva, Inc.  (CTVA)');
+             INSERT INTO entity_tickers VALUES (1, 'TBBK', '1295401', 0.6), (3, 'CTVA', '1755672', 0.6);
+             INSERT INTO paper_trades (id, entity_id, ticker, entry_context, signal_profile) VALUES
+                 (1, 1, 'TBBK', '{"event":{"directors":1,"dollars":47495,"names":"Mudick Stephanie B"}}',
+                  '{"stories":[{"headline":"Material: FB Bancorp, Inc. /MD/  (FBLA) reported material event","source":"SEC EDGAR 8-K"}]}'),
+                 (2, 3, 'CTVA', '{"event":{"directors":1}}',
+                  '{"stories":[{"headline":"Material: FB Bancorp, Inc. /MD/  (FBLA) reported material event","source":"SEC EDGAR 8-K"},
+                               {"headline":"Material: Corteva, Inc.  (CTVA) reported material event","source":"SEC EDGAR 8-K"},
+                               {"headline":"Seed makers bet on gene editing (CRISPR)","source":"Reuters"}]}'),
+                 (3, NULL, 'HOOD', '{"event":{"headline":"Someone else in the news"}}', NULL);
+             UPDATE paper_trades SET entry_trigger = 'news_surprise' WHERE id = 3;"#,
+        )
+        .unwrap();
+        let why: std::collections::HashMap<i64, String> =
+            load_open(&conn).unwrap().iter().map(|t| (t.id, explain(t).why)).collect();
+        let tbbk = &why[&1];
+        assert!(
+            tbbk.starts_with("Mudick Stephanie B, a director of TBBK, recently bought about $47,495"),
+            "{tbbk}"
+        );
+        assert!(!tbbk.contains("1864") && !tbbk.contains("Recent coverage"), "{tbbk}");
+        let ctva = &why[&2];
+        assert!(ctva.contains("of Corteva, Inc. recently bought"), "{ctva}");
+        assert!(
+            ctva.ends_with("Recent coverage: “Material: Corteva, Inc.  (CTVA) reported material event” (SEC EDGAR 8-K); “Seed makers bet on gene editing (CRISPR)” (Reuters)."),
+            "{ctva}"
+        );
+        assert!(why[&3].contains("news about HOOD") && !why[&3].contains("headline behind it"), "{}", why[&3]);
     }
 
     #[test]
