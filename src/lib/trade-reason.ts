@@ -48,3 +48,29 @@ export function parseTradeReason(profileJson: string | null | undefined): TradeR
 export function fmtReasonSignals(signals: { label: string; score: number }[]): string {
 	return signals.slice(0, 4).map(s => `${s.label} ${(s.score * 100).toFixed(0)}%`).join(' · ');
 }
+
+// A full stop after one of these, or after a single capital letter ("Dhamu R."), is not
+// the end of a sentence. Company and director names are full of them.
+const ABBREVIATION = /(?:^|[\s(.])(?:[A-Z]|Inc|Corp|Co|Cos|Ltd|Jr|Sr|Mr|Mrs|Ms|Dr|St|No|vs)\.$/;
+
+function splitSentences(text: string): string[] {
+	const out: string[] = [];
+	let open = '';
+	for (const piece of text.trim().split(/(?<=[.!?])\s+/)) {
+		open = open ? `${open} ${piece}` : piece;
+		if (ABBREVIATION.test(open)) continue;
+		out.push(open);
+		open = '';
+	}
+	if (open) out.push(open);
+	return out;
+}
+
+// The AI take's prompt structures sentence 1 as the mechanical "what fired" line and
+// sentence 2 as the actual thesis. The position card shows sentence 2 so the "why"
+// survives truncation; the caveat next to it is the template's, not the model's, so it
+// can't be silently dropped.
+export function bullThesisSentence(text: string): string {
+	const sentences = splitSentences(text);
+	return sentences[1] ?? sentences[0] ?? text;
+}

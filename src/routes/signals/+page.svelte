@@ -24,7 +24,7 @@
 	import LearningReport from '$lib/components/signals/LearningReport.svelte';
 	import FreshnessPill from '$lib/components/shared/FreshnessPill.svelte';
 	import ResearchTab from '$lib/components/research/ResearchTab.svelte';
-	import { parseTradeReason, fmtReasonSignals } from '$lib/trade-reason';
+	import { parseTradeReason, fmtReasonSignals, bullThesisSentence } from '$lib/trade-reason';
 	import { tradeMoney, exitLabel, moneyNote } from '$lib/whole-trade';
 	import { splitCalibrationBatches } from '$lib/calibration';
 
@@ -185,19 +185,6 @@
 		const timer = setInterval(loadExplanations, 60_000);
 		return () => clearInterval(timer);
 	});
-
-	// The rationale prompt structures sentence 1 as the mechanical "what fired"
-	// line and sentence 2 as the actual bull-thesis reasoning — pull sentence 2
-	// specifically for the card so the "why" survives truncation, not whichever
-	// sentence boundary the model happened to land on. A static caveat is always
-	// appended in the template (not model text) so it can't be silently dropped.
-	function splitSentences(text: string): string[] {
-		return text.match(/[^.!?]+[.!?]+(?:\s+|$)/g)?.map(s => s.trim()) ?? [text.trim()];
-	}
-	function bullThesisSentence(text: string): string {
-		const sentences = splitSentences(text);
-		return sentences[1] ?? sentences[0] ?? text;
-	}
 
 	async function loadData() {
 		error = null;
