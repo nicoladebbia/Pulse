@@ -1,4 +1,4 @@
-use super::{SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
+use super::{cutoff, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
 use crate::sources::RawArticle;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -409,6 +409,70 @@ impl SummaryResponse {
     }
 }
 
+/// Reads one answer to the summary prompt, filling the fields a model sometimes
+/// leaves out.
+fn parse_summary(text: &str) -> serde_json::Result<SummaryResponse> {
+    let json_str = extract_json(text);
+    serde_json::from_str::<SummaryResponse>(&json_str).or_else(|e| {
+        // Try lenient parse: fill missing fields with defaults
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&json_str)
+            && let Some(obj) = val.as_object_mut() {
+                obj.entry("importance_score").or_insert(serde_json::json!(5));
+                obj.entry("sentiment").or_insert(serde_json::json!("neutral"));
+                obj.entry("novelty").or_insert(serde_json::json!("incremental"));
+                obj.entry("event_type").or_insert(serde_json::json!("development"));
+                obj.entry("what_to_watch").or_insert(serde_json::json!(""));
+                if let Ok(parsed) = serde_json::from_value::<SummaryResponse>(val) {
+                    return Ok(parsed);
+                }
+            }
+        Err(e)
+    })
+}
+
+/// Asks for a summary and, once, asks again: after an error, an answer that does
+/// not parse, or one whose text stops mid-sentence. A cut answer is never lost to
+/// a failed second try; what is still cut then ends at its last full sentence.
+async fn summarize_twice(
+    article: &RawArticle,
+    user_msg: &str,
+    ask: impl AsyncFn(usize, String) -> anyhow::Result<String>,
+) -> anyhow::Result<SummarizedStory> {
+    let mut last_err = None;
+    let mut cut: Option<SummarizedStory> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+        let mut msg = user_msg.to_string();
+        if let Some(story) = &cut {
+            msg.push_str(&cutoff::ask_again_note(&cutoff::cut_fields(story)));
+        }
+        let answer = ask(attempt, msg).await.and_then(|text| Ok(parse_summary(&text)?));
+        let story = match answer {
+            Ok(parsed) => parsed.into_story(article),
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let fields = cutoff::cut_fields(&story);
+        if fields.is_empty() {
+            return Ok(cutoff::mend(story));
+        }
+        tracing::warn!("Summary of '{}' stops mid-sentence in {} (attempt {})", article.title, fields.join(", "), attempt + 1);
+        cut = Some(match cut {
+            Some(first) => cutoff::better_of(first, story),
+            None => story,
+        });
+    }
+
+    match cut {
+        Some(story) => Ok(cutoff::mend(story)),
+        None => Err(last_err.unwrap_or_else(|| anyhow::anyhow!("summarize_story failed after retries"))),
+    }
+}
+
 /// Section names of the summary JSON (and their usual headings) that the model
 /// sometimes writes as the last line of the field before, e.g. a summary ending
 /// "…remain vigilant.\n\nKey facts" (about one story a briefing, 2026-12).
@@ -420,6 +484,7 @@ const SECTION_LABELS: &[&str] = &[
 /// Drops trailing lines that are only a section label (any case, with or without
 /// markdown `#`/`*` or a closing colon) and the blank space around them. Only a
 /// label on its own last line is removed; the same words inside a sentence stay.
+/// A last line "importance_score: 6" (the next JSON field, leaked) goes too.
 fn strip_trailing_label(text: &str) -> String {
     let mut rest = text.trim_end();
     while let Some(nl) = rest.rfind('\n') {
@@ -428,7 +493,10 @@ fn strip_trailing_label(text: &str) -> String {
             .trim_matches(|c: char| c == '#' || c == '*' || c == '_' || c.is_whitespace())
             .trim_end_matches(':')
             .trim();
-        if !SECTION_LABELS.iter().any(|l| line.eq_ignore_ascii_case(l)) {
+        let is_score_line = line
+            .split_once(':')
+            .is_some_and(|(key, value)| key.trim() == "importance_score" && value.trim().parse::<f64>().is_ok());
+        if !is_score_line && !SECTION_LABELS.iter().any(|l| line.eq_ignore_ascii_case(l)) {
             break;
         }
         rest = rest[..nl].trim_end();
@@ -1012,48 +1080,12 @@ impl GroqClient {
             article.source_name, article.title, article.url, article.content_snippet, article.sector
         );
 
-        // Retry once on transient failures (connection errors, 429, 500)
-        let mut last_err = None;
-        for attempt in 0..2 {
-            if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            }
-
-            // The retry skips the cloud: gpt-oss-120b on Cerebras was seen leaving out
-            // `why_it_matters` on the same story twice in a row, the local model did not.
-            let text = match self.call_with(FAST_MODEL, "summarize", system, &user_msg, 2000, attempt == 0).await {
-                Ok(t) => t,
-                Err(e) => {
-                    last_err = Some(e);
-                    continue;
-                }
-            };
-
-            let json_str = extract_json(&text);
-            match serde_json::from_str::<SummaryResponse>(&json_str) {
-                Ok(parsed) => {
-                    return Ok(parsed.into_story(article));
-                }
-                Err(e) => {
-                    // Try lenient parse: fill missing fields with defaults
-                    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&json_str)
-                        && let Some(obj) = val.as_object_mut() {
-                            obj.entry("importance_score").or_insert(serde_json::json!(5));
-                            obj.entry("sentiment").or_insert(serde_json::json!("neutral"));
-                            obj.entry("novelty").or_insert(serde_json::json!("incremental"));
-                            obj.entry("event_type").or_insert(serde_json::json!("development"));
-                            obj.entry("what_to_watch").or_insert(serde_json::json!(""));
-                            if let Ok(parsed) = serde_json::from_value::<SummaryResponse>(val) {
-                                return Ok(parsed.into_story(article));
-                            }
-                        }
-                    last_err = Some(e.into());
-                    continue;
-                }
-            }
-        }
-
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("summarize_story failed after retries")))
+        // The retry skips the cloud: gpt-oss-120b on Cerebras was seen leaving out
+        // `why_it_matters` on the same story twice in a row, the local model did not.
+        summarize_twice(article, &user_msg, async |attempt, msg: String| {
+            self.call_with(FAST_MODEL, "summarize", system, &msg, 2000, attempt == 0).await
+        })
+        .await
     }
 
     pub async fn analyze(&self, stories: &[SummarizedStory]) -> anyhow::Result<AnalysisResult> {
@@ -1652,6 +1684,7 @@ mod tests {
         assert_eq!(strip_trailing_label("A.\n## Why it matters"), "A.");
         assert_eq!(strip_trailing_label("A.\n\nKey facts\n\nWhy it matters"), "A.");
         assert_eq!(strip_trailing_label("Ends with blanks.\n\n"), "Ends with blanks.");
+        assert_eq!(strip_trailing_label("Via drones.\n\nimportance_score: 6"), "Via drones.");
     }
 
     #[test]
@@ -1688,6 +1721,77 @@ mod tests {
         assert_eq!(story.summary, "Stay alert.");
         assert_eq!(story.why_it_matters, "Plan ahead.");
         assert_eq!(story.what_to_watch, "Landfall Friday.");
+    }
+
+    fn bank_of_italy() -> RawArticle {
+        serde_json::from_str(
+            r#"{"title":"Bankitalia","url":"u","source_name":"ANSA","source_url":"s","published_at":null,
+                "content_snippet":"c","sector":"italy","feed_id":"f","language":"it"}"#,
+        ).expect("article")
+    }
+
+    fn answer(summary: &str, why: &str, watch: &str) -> String {
+        serde_json::json!({"headline": "h", "summary": summary, "key_facts": ["a"], "why_it_matters": why,
+            "what_to_watch": watch, "importance_score": 7, "sentiment": -0.2, "novelty": 0.6,
+            "event_type": "research"}).to_string()
+    }
+
+    /// Runs `summarize_twice` on canned answers (`None` = the call fails); returns
+    /// the story and the messages sent.
+    async fn summarize_canned(answers: &[Option<String>]) -> (anyhow::Result<SummarizedStory>, Vec<String>) {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let story = summarize_twice(&bank_of_italy(), "Summarize.", async |attempt, msg: String| {
+            sent.lock().unwrap().push(msg);
+            answers[attempt].clone().ok_or_else(|| anyhow::anyhow!("no reply"))
+        })
+        .await;
+        (story, sent.into_inner().unwrap())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_summary_that_stops_mid_sentence_is_asked_for_again() {
+        let cut = answer("Growth holds. A slowdown or", "It matters.", "Watch funding to see if the");
+        let whole = answer("Growth holds. A slowdown is a risk.", "It matters.", "Watch funding.");
+        let (story, sent) = summarize_canned(&[Some(cut), Some(whole)]).await;
+        assert_eq!(story.unwrap().summary, "Growth holds. A slowdown is a risk.");
+        assert_eq!(sent[0], "Summarize.");
+        assert!(sent[1].contains("mid-sentence in: summary, what_to_watch."), "{}", sent[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_complete_summary_is_asked_for_once() {
+        let (story, sent) = summarize_canned(&[Some(answer("Growth holds.", "It matters.", ""))]).await;
+        assert_eq!(story.unwrap().what_to_watch, "");
+        assert_eq!(sent.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_summary_survives_a_failed_second_try() {
+        let cut = answer("Growth holds. A slowdown or", "It matters.", "Watch.");
+        for second in [None, Some("not json".to_string())] {
+            let (story, _) = summarize_canned(&[Some(cut.clone()), second]).await;
+            assert_eq!(story.unwrap().summary, "Growth holds.");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn of_two_cut_answers_the_more_complete_one_is_kept_and_trimmed() {
+        let worse = answer("One. Two or", "Three. Four an", "Five.");
+        let better = answer("One. Two or", "Three. Four.", "Five.");
+        for pair in [[worse.clone(), better.clone()], [better, worse]] {
+            let (story, _) = summarize_canned(&pair.map(Some)).await;
+            let story = story.unwrap();
+            assert_eq!((story.summary.as_str(), story.why_it_matters.as_str()), ("One.", "Three. Four."));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_first_try_that_fails_does_not_leave_the_second_untrimmed() {
+        let cut = answer("Growth holds. A slowdown or", "It matters.", "Watch.");
+        let (story, sent) = summarize_canned(&[None, Some(cut)]).await;
+        assert_eq!(story.unwrap().summary, "Growth holds.");
+        assert_eq!(sent[1], "Summarize.");
+        assert!(summarize_canned(&[None, None]).await.0.is_err());
     }
 
     #[test]
