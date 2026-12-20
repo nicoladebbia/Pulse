@@ -48,3 +48,25 @@ export function parseTradeReason(profileJson: string | null | undefined): TradeR
 export function fmtReasonSignals(signals: { label: string; score: number }[]): string {
 	return signals.slice(0, 4).map(s => `${s.label} ${(s.score * 100).toFixed(0)}%`).join(' · ');
 }
+
+/** Why the trade was opened, for the trade detail page. An event (a director's buy, a sharp
+ * change in the news tone) is known from the trade's entry trigger alone: its signal scores
+ * are all zero, so `parseTradeReason` sees nothing in it, or only a filing notice. */
+export type EntryReason = TradeReason | { kind: 'event' };
+
+export function entryReason(entryTrigger: string, profileJson: string | null | undefined): EntryReason | null {
+	const reason = parseTradeReason(profileJson);
+	if (reason?.kind === 'manual' || reason?.kind === 'reconciled') return reason;
+	return entryTrigger && entryTrigger !== 'convergence' ? { kind: 'event' } : reason;
+}
+
+// The first auto-trade run of the market-hours schedule (scripts/scheduled-fetch.sh,
+// scripts/live-signals.sh). Before it, orders were sent at any hour.
+const MARKET_HOURS_SINCE = '2026-10-05T10:00';
+
+/** When Pulse opens trades, as it was when this one was opened. */
+export function entryTiming(entryDate: string): string {
+	return entryDate >= MARKET_HOURS_SINCE
+		? 'Pulse looks for new trades twice on each market day, from 10:00 and from 13:00 New York time, and right away when a stock newly qualifies between 10:00 and 15:30.'
+		: 'It dates from before Pulse kept to market hours, when orders could be sent at any time of day. Pulse now opens trades only between 10:00 and 16:00 New York time.';
+}

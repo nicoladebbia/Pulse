@@ -812,11 +812,18 @@ pub struct TradeSizing {
     /// All 11 trades in the live DB predate the change.
     pub implied_sizing_base: Option<f64>,
     pub scale_in_count: i64,
+    /// Sized by the risk rules: the score tiers above do not explain this trade.
+    pub by_risk: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TradeDetail {
     pub trade: PaperTrade,
+    /// What opened the trade: "convergence", "insider_director_buy", "news_surprise"...
+    pub entry_trigger: String,
+    /// The same plain-language account the Signals page shows.
+    pub explanation: pulse_snapshot::explain::Explanation,
+    /// The company's name, only when it is proven to be the ticker's.
     pub entity_name: Option<String>,
     pub created_at: Option<String>,
     pub alpaca_order_id: Option<String>,
@@ -876,7 +883,10 @@ fn signal_snapshot(
 #[tauri::command]
 pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDetail, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
+    trade_detail(&conn, trade_id)
+}
 
+fn trade_detail(conn: &rusqlite::Connection, trade_id: i64) -> Result<TradeDetail, String> {
     type FullRow = (
         PaperTrade,
         Option<String>,
@@ -890,7 +900,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
     let (trade, created_at, alpaca_order_id, high_water_mark, stored_trailing_stop,
          original_compound_score, scale_in_count, half_closed_at): FullRow = conn
         .query_row(
-            "SELECT id, entity_id, ticker, direction, entry_price, entry_date,
+            "SELECT id, COALESCE(entity_id, 0), ticker, direction, entry_price, entry_date,
                     exit_price, exit_date, position_size, confidence,
                     signal_profile, status, pnl, pnl_pct, trade_journal,
                     created_at, alpaca_order_id, high_water_mark, trailing_stop,
@@ -931,16 +941,16 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         )
         .map_err(|_| format!("No trade with id {}", trade_id))?;
 
-    let entity_name: Option<String> = conn
-        .query_row(
-            "SELECT name FROM entities WHERE id = ?1",
-            [trade.entity_id],
-            |row| row.get(0),
-        )
-        .ok();
+    let facts = pulse_snapshot::explain::load_one(conn, trade_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("No trade with id {}", trade_id))?;
+    let explanation = pulse_snapshot::explain::explain(&facts);
+    let by_risk = pulse_snapshot::explain::sized_by_risk(&facts);
+    let entity_name = facts.name.filter(|_| !facts.entity_unproven);
+    let trigger = facts.entry_trigger;
 
-    let entry_signals = signal_snapshot(&conn, &trade.ticker, Some(trade.entry_date.as_str()));
-    let current_signals = signal_snapshot(&conn, &trade.ticker, None);
+    let entry_signals = signal_snapshot(conn, &trade.ticker, Some(trade.entry_date.as_str()));
+    let current_signals = signal_snapshot(conn, &trade.ticker, None);
 
     // Sizing derivation — mirrors position_sizing::entry_notional tiers.
     // Long-term design (2026-07-23): doubled from 1%/2%/5%, cap $10K -> $20K.
@@ -972,6 +982,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         clamped,
         implied_sizing_base,
         scale_in_count: scale_ins,
+        by_risk,
     };
 
     // Exit plan — open positions only.
@@ -989,13 +1000,6 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         // Mirrors the fetcher's exits (2026-10-08): every trade has a maximum
         // hold in trading days by signal type, and signal decay applies only to
         // convergence longs held at least DECAY_MIN_HELD_DAYS trading days.
-        let trigger: String = conn
-            .query_row(
-                "SELECT COALESCE(entry_trigger, 'convergence') FROM paper_trades WHERE id = ?1",
-                [trade_id],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| "convergence".to_string());
         let max_hold = max_hold_trading_days(&trigger);
         let entry_day = chrono::NaiveDate::parse_from_str(trade.entry_date.get(..10).unwrap_or(""), "%Y-%m-%d").ok();
         let today_day = chrono::Local::now().date_naive();
@@ -1004,7 +1008,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         let days_remaining = (max_hold - held_trading).max(0);
         let decay_applies = trigger == "convergence" && trade.direction != "short";
         let decay_wait_days = (DECAY_MIN_HELD_DAYS - held_trading).max(0);
-        let atr = compute_atr(&conn, &trade.ticker, 14);
+        let atr = compute_atr(conn, &trade.ticker, 14);
         // Flat ATR multiple by trigger, no time-based tightening — mirrors position_management.rs.
         let (atr_mult, hard_stop, fixed_stop, take_half) = exit_rules(&trigger);
         // Mirror the engine: HWM is the max of the stored mark and the latest
@@ -1053,6 +1057,8 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
 
     Ok(TradeDetail {
         trade,
+        entry_trigger: trigger,
+        explanation,
         entity_name,
         created_at,
         alpaca_order_id,
@@ -1735,6 +1741,45 @@ mod tests {
 
     fn day(s: &str) -> chrono::NaiveDate {
         chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    /// An open trade with no matched company (`entity_id` NULL, as some event trades have).
+    fn open_trade(conn: &rusqlite::Connection, trigger: &str, profile: &str, ctx: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO paper_trades (ticker, direction, entry_price, entry_date, position_size, confidence,
+                                       signal_profile, entry_context, entry_trigger, status)
+             VALUES ('ACME', 'long', 30.0, '2026-12-16T13:00:33', 690.0, 0.5, ?1, ?2, ?3, 'open')",
+            [profile, ctx, trigger],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn a_director_buy_without_scores_or_stories_still_says_why() {
+        let conn = crate::db::test_helpers::test_db();
+        let id = open_trade(
+            &conn,
+            "insider_director_buy",
+            r#"{"insider":0.0,"news":0.0,"stories":[],"trigger":"insider_director_buy"}"#,
+            r#"{"event":{"directors":1,"dollars":50000.0,"names":"Roe Jane"},"qty":23,"sizing":{"risk":143.0}}"#,
+        );
+        let d = trade_detail(&conn, id).unwrap();
+        assert_eq!(d.entry_trigger, "insider_director_buy");
+        assert!(d.explanation.why.contains("Roe Jane, a director of ACME"), "{}", d.explanation.why);
+        assert!(d.sizing.by_risk);
+        let plan = d.exit_plan.unwrap();
+        assert!(!plan.decay_applies && (plan.hard_stop_price - 21.0).abs() < 1e-9, "director exits: -30%");
+    }
+
+    #[test]
+    fn a_convergence_trade_is_risk_sized_only_when_that_was_recorded() {
+        let conn = crate::db::test_helpers::test_db();
+        let old = open_trade(&conn, "convergence", r#"{"news":0.8}"#, "{}");
+        let new = open_trade(&conn, "convergence", r#"{"news":0.8}"#, r#"{"sizing":{"risk":143.0}}"#);
+        assert!(!trade_detail(&conn, old).unwrap().sizing.by_risk);
+        assert!(trade_detail(&conn, new).unwrap().sizing.by_risk);
+        assert!(trade_detail(&conn, 999).is_err(), "no such trade");
     }
 
     #[test]
