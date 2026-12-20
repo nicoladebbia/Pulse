@@ -17,7 +17,8 @@ fn setup() -> Connection {
     let conn = Connection::open_in_memory().unwrap();
     conn.execute_batch(
         r#"CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-         CREATE TABLE entity_tickers (entity_id INTEGER, ticker TEXT NOT NULL, is_public INTEGER DEFAULT 1);
+         CREATE TABLE entity_tickers (entity_id INTEGER, ticker TEXT NOT NULL, is_public INTEGER DEFAULT 1,
+           cik TEXT, confidence REAL DEFAULT 1.0);
          CREATE TABLE briefings (id INTEGER PRIMARY KEY, date TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT '2026-10-11 05:00:00',
            status TEXT NOT NULL, briefing_type TEXT NOT NULL DEFAULT 'daily', time_label TEXT, executive_summary TEXT);
          CREATE TABLE stories (id INTEGER PRIMARY KEY, briefing_id INTEGER NOT NULL, sector TEXT NOT NULL, original_title TEXT NOT NULL,
