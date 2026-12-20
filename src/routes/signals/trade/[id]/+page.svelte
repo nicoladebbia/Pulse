@@ -278,9 +278,9 @@
 						{/each}
 					</div>
 				{/if}
-				{#if reason.stories.length > 0}
+				{#if reason.stories.length > 0 && !reason.event}
 					<div class="mt-4">
-						<p class="text-[11px] text-text-muted mb-1.5">{reason.event ? 'News on file at entry (background; the reason is above):' : 'Headlines captured at entry:'}</p>
+						<p class="text-[11px] text-text-muted mb-1.5">Headlines captured at entry:</p>
 						<ul class="space-y-1">
 							{#each reason.stories as story}
 								<li class="text-xs text-text-secondary">
