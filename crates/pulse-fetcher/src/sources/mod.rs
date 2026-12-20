@@ -1,5 +1,6 @@
 pub mod google_news;
 pub mod rss_feeds;
+pub mod feed_dates;
 pub mod hacker_news;
 pub mod reddit;
 pub mod arxiv;
