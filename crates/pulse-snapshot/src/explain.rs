@@ -322,10 +322,23 @@ fn is_short(f: &TradeFacts) -> bool {
     f.direction == "short"
 }
 
-fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
-    let who = clean_name(f.name.as_deref())
+/// The company's name when it is proven to be the ticker's, otherwise the ticker.
+pub fn company_or_ticker(f: &TradeFacts) -> String {
+    clean_name(f.name.as_deref())
         .filter(|_| !f.entity_unproven)
-        .unwrap_or_else(|| f.ticker.clone());
+        .unwrap_or_else(|| f.ticker.clone())
+}
+
+/// For a trade opened by an event (a director's buy, a jump in news tone, an insider cluster):
+/// what the event was, without the other news on file, which did not cause the trade.
+/// `None` for a convergence trade.
+pub fn event_reason(f: &TradeFacts) -> Option<String> {
+    matches!(f.entry_trigger.as_str(), "insider_director_buy" | "news_surprise" | "insider_cluster")
+        .then(|| why(f, &Value::Null, &parse(&f.entry_context)).1)
+}
+
+fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
+    let who = company_or_ticker(f);
     match profile.get("source").and_then(Value::as_str) {
         Some("manual") => {
             return (
@@ -670,6 +683,14 @@ fn load(conn: &Connection, sql: &str, args: impl rusqlite::Params) -> rusqlite::
         .collect())
 }
 
+/// One trade by id, open or closed.
+pub fn load_one(conn: &Connection, id: i64) -> rusqlite::Result<Option<TradeFacts>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM paper_trades pt LEFT JOIN entities e ON e.id = pt.entity_id WHERE pt.id = ?1"
+    );
+    Ok(load(conn, &sql, [id])?.pop())
+}
+
 /// Open trades, newest first. The caller fills `current_pct` from live prices.
 pub fn load_open(conn: &Connection) -> rusqlite::Result<Vec<TradeFacts>> {
     let sql = format!(
@@ -961,6 +982,14 @@ mod tests {
             ctva.ends_with("Recent coverage: “Material: Corteva, Inc.  (CTVA) reported material event” (SEC EDGAR 8-K); “Seed makers bet on gene editing (CRISPR)” (Reuters)."),
             "{ctva}"
         );
+        let one = load_one(&conn, 1).unwrap().unwrap();
+        assert_eq!(company_or_ticker(&one), "TBBK");
+        let reason = event_reason(&one).unwrap();
+        assert!(reason.starts_with("Mudick Stephanie B, a director of TBBK") && !reason.contains("FB Bancorp"), "{reason}");
+        let ctva = load_one(&conn, 2).unwrap().unwrap();
+        assert!(!event_reason(&ctva).unwrap().contains("Recent coverage"), "other news did not cause the trade");
+        assert!(event_reason(&TradeFacts { entry_trigger: "convergence".into(), ..ctva }).is_none());
+        assert!(load_one(&conn, 99).unwrap().is_none());
         assert!(why[&3].contains("news about HOOD") && !why[&3].contains("headline behind it"), "{}", why[&3]);
     }
 

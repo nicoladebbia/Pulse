@@ -24,7 +24,7 @@
 	import LearningReport from '$lib/components/signals/LearningReport.svelte';
 	import FreshnessPill from '$lib/components/shared/FreshnessPill.svelte';
 	import ResearchTab from '$lib/components/research/ResearchTab.svelte';
-	import { parseTradeReason, fmtReasonSignals } from '$lib/trade-reason';
+	import { parseTradeReason, autoReasonLine, cardTake } from '$lib/trade-reason';
 	import { tradeMoney, exitLabel, moneyNote } from '$lib/whole-trade';
 	import { splitCalibrationBatches } from '$lib/calibration';
 
@@ -131,7 +131,7 @@
 
 	// Lazily fetch (and DB-cache, one Haiku call ever per trade) the AI "why this
 	// trade" take for each open auto-buy position. Fire-and-forget: a failure just
-	// leaves the raw signal-convergence line showing, never blocks the page.
+	// leaves the plain reason line showing, never blocks the page.
 	// `portfolio` gets reassigned on every live price tick (see the price-update
 	// effect above) once streaming is on, which re-runs this effect — the
 	// in-flight guard stops a tick landing mid-request from firing a duplicate
@@ -185,19 +185,6 @@
 		const timer = setInterval(loadExplanations, 60_000);
 		return () => clearInterval(timer);
 	});
-
-	// The rationale prompt structures sentence 1 as the mechanical "what fired"
-	// line and sentence 2 as the actual bull-thesis reasoning — pull sentence 2
-	// specifically for the card so the "why" survives truncation, not whichever
-	// sentence boundary the model happened to land on. A static caveat is always
-	// appended in the template (not model text) so it can't be silently dropped.
-	function splitSentences(text: string): string[] {
-		return text.match(/[^.!?]+[.!?]+(?:\s+|$)/g)?.map(s => s.trim()) ?? [text.trim()];
-	}
-	function bullThesisSentence(text: string): string {
-		const sentences = splitSentences(text);
-		return sentences[1] ?? sentences[0] ?? text;
-	}
 
 	async function loadData() {
 		error = null;
@@ -1268,7 +1255,7 @@
 								<div class="mt-1.5 text-[11px] text-text-muted">
 									<span>Opened {dbTrade.entry_date.slice(0, 10)}</span>
 									{#if reason?.kind === 'auto'}
-										<span> &middot; auto-buy on signal convergence: <span class="font-mono text-text-secondary">{fmtReasonSignals(reason.signals)}</span></span>
+										<span> &middot; {dbTrade.direction === 'short' ? 'auto-short' : 'auto-buy'} <span class="text-text-secondary">{autoReasonLine(reason)}</span></span>
 									{:else if reason?.kind === 'manual'}
 										<span> &middot; manual trade</span>
 									{:else if reason?.kind === 'reconciled'}
@@ -1277,11 +1264,11 @@
 								</div>
 								{#if reason?.kind === 'auto' && aiRationales[dbTrade.id]}
 									<p class="mt-1 text-[11px] text-indigo-300/90 leading-relaxed">
-										<span class="text-indigo-400/70 font-medium">AI take:</span> {bullThesisSentence(aiRationales[dbTrade.id].text)}
+										<span class="text-indigo-400/70 font-medium">AI take:</span> {cardTake(aiRationales[dbTrade.id].text, reason.event)}
 										<span class="text-text-muted"> (unproven strategy, paper-only — not investment advice)</span>
 									</p>
 								{/if}
-								{#if reason?.kind === 'auto' && reason.stories.length > 0}
+								{#if reason?.kind === 'auto' && !reason.event && reason.stories.length > 0}
 									<ul class="mt-1 space-y-0.5">
 										{#each reason.stories as story}
 											<li class="text-[11px] text-text-secondary truncate">
@@ -1339,7 +1326,7 @@
 											'bg-zinc-500/15 text-zinc-400'
 										}">{trade.status}</span>
 										{#if reason?.kind === 'auto'}
-											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400" title="Opened automatically on signal convergence: {fmtReasonSignals(reason.signals)}">auto</span>
+											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400" title="Opened automatically {autoReasonLine(reason)}">auto</span>
 										{:else if reason?.kind === 'manual'}
 											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-zinc-500/15 text-zinc-400">manual</span>
 										{:else if reason?.kind === 'reconciled'}
