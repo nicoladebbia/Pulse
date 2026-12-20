@@ -137,6 +137,9 @@
 	// in-flight guard stops a tick landing mid-request from firing a duplicate
 	// call for the same trade before the first one resolves and caches.
 	const aiRationalesInFlight = new Set<number>();
+	// One at a time: a local model answers in sequence, and asking for every open trade at
+	// once would time most of them out.
+	let aiRationaleQueue: Promise<void> = Promise.resolve();
 	$effect(() => {
 		const openTrades = portfolio?.open_trades ?? [];
 		for (const t of openTrades) {
@@ -144,7 +147,7 @@
 			const reason = parseTradeReason(t.signal_profile);
 			if (reason?.kind !== 'auto') continue;
 			aiRationalesInFlight.add(t.id);
-			getTradeRationale(t.id).then(r => {
+			aiRationaleQueue = aiRationaleQueue.then(() => getTradeRationale(t.id)).then(r => {
 				aiRationales = { ...aiRationales, [t.id]: r };
 			}).catch(() => {
 				aiRationaleFailed = { ...aiRationaleFailed, [t.id]: true };
