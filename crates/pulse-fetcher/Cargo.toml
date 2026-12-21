@@ -40,6 +40,8 @@ regex = "1"
 base64 = "0.22"
 # prediction markets: the market list is only practical packed (gzip). Already in the lockfile transitively.
 flate2 = "1"
+# feed dates written in the publisher's own local time (Italy, Miami), summer time included
+chrono-tz = "0.10.4"
 
 [dev-dependencies]
 tempfile = { workspace = true }

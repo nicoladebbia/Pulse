@@ -1,6 +1,6 @@
 use super::RawArticle;
 
-const FEEDS: &[(&str, &str, &str, &str)] = &[
+pub(super) const FEEDS: &[(&str, &str, &str, &str)] = &[
     // === AI (29 feeds) ===
     ("ai", "OpenAI Blog", "https://openai.com/news/rss.xml", "en"),
     ("ai", "Google AI Blog", "https://blog.google/technology/ai/rss/", "en"),
@@ -269,7 +269,7 @@ async fn fetch_single(
 
     // A blocked or moved feed answers with a page that is not a feed. The status
     // is the useful half of that error, so it goes in front.
-    let feed = feed_rs::parser::parse(&response[..])
+    let feed = super::feed_dates::parse_feed(&response, url)
         .map_err(|e| anyhow::anyhow!("HTTP {}: {}", status.as_u16(), e))?;
     let entries = feed.entries.len();
     let mut articles = Vec::new();
