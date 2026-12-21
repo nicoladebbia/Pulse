@@ -172,6 +172,53 @@ pub async fn fetch_all() -> anyhow::Result<Vec<RawArticle>> {
     Ok(all_articles)
 }
 
+/// Longest tail after the last `" - "` read as an outlet name; longer tails are
+/// usually part of the headline itself.
+const MAX_OUTLET_LEN: usize = 40;
+
+/// Splits a Google News title, "Headline - Publisher", into the headline and the
+/// outlet. The suffix is stripped so (a) cross-source dedup's word-set hash
+/// matches the same story from a direct RSS feed (publisher words otherwise
+/// poison the hash), and (b) the summarizer sees a clean headline. Only a short
+/// tail is stripped.
+///
+/// Some outlets put their site slogan after their name ("Headline - ABC News -
+/// Breaking News, Latest News and Videos"): then the outlet is the part before
+/// the slogan, and both are stripped. A slogan with no outlet before it is still
+/// stripped, and the outlet is left unknown (the caller names the feed instead).
+fn split_title(raw: &str) -> (String, Option<String>) {
+    let Some((head, tail)) = raw.rsplit_once(" - ") else {
+        return (raw.to_string(), None);
+    };
+    let tail = tail.trim();
+    let head = head.trim();
+    if tail.len() > MAX_OUTLET_LEN || head.is_empty() {
+        return (raw.to_string(), None);
+    }
+    if !is_site_slogan(tail) {
+        return (head.to_string(), Some(tail.to_string()));
+    }
+    match head.rsplit_once(" - ") {
+        Some((headline, outlet))
+            if !headline.trim().is_empty()
+                && !outlet.trim().is_empty()
+                && outlet.trim().len() <= MAX_OUTLET_LEN
+                && !is_site_slogan(outlet.trim()) =>
+        {
+            (headline.trim().to_string(), Some(outlet.trim().to_string()))
+        }
+        _ => (head.to_string(), None),
+    }
+}
+
+/// A site's tagline rather than its name: "Breaking News, Latest News and
+/// Videos". Outlet names carry no comma (none of the thousands seen do), and a
+/// tagline that opens with "Breaking News" or "Latest News" is not a name either.
+fn is_site_slogan(part: &str) -> bool {
+    let lower = part.to_lowercase();
+    part.contains(',') || lower.starts_with("breaking news") || lower.starts_with("latest news")
+}
+
 async fn fetch_feed(
     client: &reqwest::Client,
     sector: &str,
@@ -196,17 +243,7 @@ async fn fetch_feed(
 
     for entry in feed.entries.iter().take(25) {
         let raw_title = entry.title.as_ref().map(|t| t.content.clone()).unwrap_or_default();
-        // Google News titles are "Headline - Publisher". Strip the suffix so
-        // (a) cross-source dedup's word-set hash matches the same story from a
-        // direct RSS feed (publisher words otherwise poison the hash), and
-        // (b) the summarizer sees a clean headline. Only strip a short tail —
-        // long tails after " - " are usually part of the actual headline.
-        let (title, publisher) = match raw_title.rsplit_once(" - ") {
-            Some((head, tail)) if tail.len() <= 40 && !head.is_empty() => {
-                (head.trim().to_string(), Some(tail.trim().to_string()))
-            }
-            _ => (raw_title, None),
-        };
+        let (title, publisher) = split_title(&raw_title);
         let link = entry
             .links
             .first()
@@ -266,5 +303,61 @@ mod tests {
             .filter(|id| !seen.insert(id.clone()))
             .collect();
         assert!(repeated.is_empty(), "feed ids used twice: {repeated:?}");
+    }
+
+    #[test]
+    fn the_outlet_is_the_last_part_of_the_title() {
+        assert_eq!(
+            split_title("Apple's M5 Max pushes pro laptop limits - MSN"),
+            ("Apple's M5 Max pushes pro laptop limits".to_string(), Some("MSN".to_string()))
+        );
+        // A dash inside the headline stays in the headline.
+        assert_eq!(
+            split_title("Fed holds rates - again - Reuters"),
+            ("Fed holds rates - again".to_string(), Some("Reuters".to_string()))
+        );
+        // A long tail is part of the headline, and so is a title with no dash.
+        let long = "Markets - why the rally that started in March has much further to run";
+        assert_eq!(split_title(long), (long.to_string(), None));
+        assert_eq!(split_title("No outlet here"), ("No outlet here".to_string(), None));
+    }
+
+    /// ABC News titles end in its slogan: the outlet is the part before it.
+    #[test]
+    fn a_site_slogan_after_the_outlet_is_not_the_outlet() {
+        assert_eq!(
+            split_title(
+                "Hurricane Ian flood damage to EVs creating ticking time bombs in Florida \
+                 - ABC News - Breaking News, Latest News and Videos"
+            ),
+            (
+                "Hurricane Ian flood damage to EVs creating ticking time bombs in Florida".to_string(),
+                Some("ABC News".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn a_slogan_with_no_outlet_before_it_leaves_the_outlet_unknown() {
+        assert_eq!(
+            split_title("Parade postponed - Breaking News, Latest News and Videos"),
+            ("Parade postponed".to_string(), None)
+        );
+        // The part before the slogan is too long to be an outlet: headline text.
+        let raw = "Storm - the parade is postponed for the first time in a century - Breaking News";
+        assert_eq!(
+            split_title(raw),
+            ("Storm - the parade is postponed for the first time in a century".to_string(), None)
+        );
+    }
+
+    /// Outlet names with a pipe or many words are still outlets.
+    #[test]
+    fn names_with_pipes_or_many_words_are_outlets() {
+        assert_eq!(split_title("Story - News12 | New Jersey").1, Some("News12 | New Jersey".to_string()));
+        assert_eq!(
+            split_title("Story - The Record from Recorded Future News").1,
+            Some("The Record from Recorded Future News".to_string())
+        );
     }
 }
