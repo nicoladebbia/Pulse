@@ -1,4 +1,4 @@
-import type { BriefingWithStories, Story, Briefing, BriefingConnection, FreedomsBriefing, FreedomStory, ProjectIdea, Prediction, PredictionStats, CalibrationStats, UsageStats, IdeaStreamEvent, TavilyQuota, TrendThread, TrendDossier, ResearchPaperRow, ResearchStats, ResearchPaperDetail, ProposalBacktest, BacktestRun, BacktestRange, CalendarData, RiskReport, PredictionMarkets } from './types';
+import type { BriefingWithStories, Story, Briefing, BriefingConnection, FreedomsBriefing, FreedomStory, ProjectIdea, Prediction, PredictionStats, CalibrationStats, UsageStats, IdeaStreamEvent, TavilyQuota, TrendThread, TrendDossier, ResearchPaperRow, ResearchStats, ResearchPaperDetail, ProposalBacktest, BacktestRun, BacktestRange, CalendarData, RiskReport, PredictionMarkets, OfficialTrades } from './types';
 
 const today = new Date().toISOString().slice(0, 10);
 
@@ -735,6 +735,44 @@ export function buildMockPredictionMarkets(): PredictionMarkets {
 			mockMarket('a2', 'geopolitics', 'Israel x Iran ceasefire continues through December 31?', 0.655, -0.02, 187267, 'active', 'israel-x-iran-ceasefire'),
 			mockMarket('a3', 'politics', 'Will Marine Le Pen win the 2027 French presidential election?', 0.458, -0.036, 171666, 'active', 'next-french-presidential-election'),
 			mockMarket('a4', 'tech', 'Will the chip maker name a new CEO by December 31?', 0.085, null, 1196452, 'active', null)
+		]
+	};
+}
+// === Officials' disclosed trades fixture: a scan, a printed report, one without shares, one that waits ===
+const mockOfficialTrade = (ticker: string, description: string, side: string, trade_date: string | null, amount_low: number, amount_high: number | null) => ({
+	ticker, description, side, trade_date, amount_low, amount_high
+});
+const mockOfficialFiling = (doc_id: string, person: string, title: string, agency: string | null, posted: string) => ({
+	doc_id, person, title, agency, posted, url: `https://extapps2.oge.gov/201/Presiden.nsf/PAS+Index/${doc_id}/$FILE/report.pdf`,
+	status: 'read', scanned: false, lines_unread: 0, trades: 0, share_buys: 0, share_sells: 0, shares: []
+});
+export function buildMockOfficialTrades(): OfficialTrades {
+	return {
+		window_days: 90, checked_at: `${mockDay(0)}T08:04:00`,
+		filings: [
+			{
+				...mockOfficialFiling('A1', 'Doe, Jane', 'Chairman', 'Council of Economic Advisers', mockDay(-3)),
+				trades: 3, share_sells: 2,
+				shares: [
+					mockOfficialTrade('XOM', 'Exxon Mobil Corp. (XOM)', 'sell', mockDay(-61), 100001, 250000),
+					mockOfficialTrade('AAPL', 'Apple, Inc. (AAPL)', 'sell', mockDay(-61), 15001, 50000)
+				]
+			},
+			{
+				...mockOfficialFiling('B2', 'Roe, Richard J', 'President', 'White House Office', mockDay(-20)),
+				status: 'partial', scanned: true, lines_unread: 43, trades: 711, share_buys: 5, share_sells: 1,
+				shares: [
+					mockOfficialTrade('HD', 'HOME DEPOT INC', 'sell', mockDay(-70), 1000001, 5000000),
+					mockOfficialTrade('TJX', 'TJX COS INC', 'buy', mockDay(-75), 250001, 500000),
+					mockOfficialTrade('FIS', 'FIDELITY NATIONAL INFORMATION SERVICES INC', 'buy', null, 15001, 50000),
+					mockOfficialTrade('GLW', 'CORNING INC', 'buy', null, 15001, 50000),
+					mockOfficialTrade('SHW', 'SHERWIN WILLIAMS CO', 'buy', mockDay(-80), 15001, 50000),
+					mockOfficialTrade('AMGN', 'AMGEN INC', 'buy', mockDay(-80), 1001, 15000)
+				]
+			},
+			{ ...mockOfficialFiling('C3', 'Poe, Mary', 'Secretary', 'Department of the Interior', mockDay(-26)), trades: 27 },
+			{ ...mockOfficialFiling('D4', 'Loe, Sam', 'Governor & Chairman', 'Federal Reserve System', mockDay(-40)), status: 'pending' },
+			{ ...mockOfficialFiling('E5', 'Roe, Richard J', 'President', 'White House Office', mockDay(-60)), status: 'unreadable', scanned: true }
 		]
 	};
 }

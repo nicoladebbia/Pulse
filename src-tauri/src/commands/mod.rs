@@ -14,5 +14,6 @@ pub mod engagement;
 pub mod research;
 pub mod calendar;
 pub mod prediction_markets;
+pub mod official_trades;
 pub mod risk;
 pub mod trade_view;

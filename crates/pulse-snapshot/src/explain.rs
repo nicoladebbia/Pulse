@@ -119,7 +119,7 @@ fn dim_label(key: &str) -> Option<&'static str> {
         "government" => "government contracts or filings",
         "search" => "more people searching for it",
         "patent" => "new patents",
-        "political" => "politicians trading it",
+        "political" => "lobbying in Washington",
         _ => return None,
     })
 }
