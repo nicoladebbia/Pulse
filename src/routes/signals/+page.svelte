@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { isTauri } from '$lib/tauri/mock';
+	import { isTauri, buildMockOfficialTrades } from '$lib/tauri/mock';
 	import { goto } from '$app/navigation';
 	import {
 		getCrossSignals, getConvergenceAlerts, getEntityPrices, getPortfolio,
@@ -7,13 +7,13 @@
 		getFinancialQuotas, refreshPrices, getPortfolioAnalytics, getExitReview, getTradeJournal,
 		startPriceStream, stopPriceStream, getTradeRationale, getTradeExplanations, getWholeTrades,
 		getPendingCalibration, applyPendingCalibration, rejectPendingCalibration, getCalibrationGateStatus,
-		getBenchmark, getGoLiveGate, getTradeDecisions, getSignalScorecard, getLearningReport
+		getBenchmark, getGoLiveGate, getTradeDecisions, getSignalScorecard, getLearningReport, getOfficialTrades
 	} from '$lib/tauri/commands';
 	import type {
 		CrossSignal, EntityPrice, Portfolio, FinancialEvent,
 		SignalEvidence, SourceHealth, FinancialApiQuota, PortfolioAnalytics, ExitReview,
 		TradeJournal, PriceUpdate, TradeRationale, TradeExplanation as Explanation,
-		PendingCalibrationRow, CalibrationGateStatus, Benchmark, GoLiveGate, TradeDecision, SignalScorecard as Scorecard, LearningReport as Learning,
+		PendingCalibrationRow, CalibrationGateStatus, Benchmark, GoLiveGate, TradeDecision, SignalScorecard as Scorecard, LearningReport as Learning, OfficialTrades as Officials,
 		WholeTrade
 	} from '$lib/tauri/types';
 	import TradeExplanation from '$lib/components/signals/TradeExplanation.svelte';
@@ -21,6 +21,7 @@
 	import GoLiveCard from '$lib/components/signals/GoLiveCard.svelte';
 	import TradeDecisions from '$lib/components/signals/TradeDecisions.svelte';
 	import SignalScorecard from '$lib/components/signals/SignalScorecard.svelte';
+	import OfficialTrades from '$lib/components/signals/OfficialTrades.svelte';
 	import LearningReport from '$lib/components/signals/LearningReport.svelte';
 	import FreshnessPill from '$lib/components/shared/FreshnessPill.svelte';
 	import ResearchTab from '$lib/components/research/ResearchTab.svelte';
@@ -76,6 +77,8 @@
 	let scorecard = $state<Scorecard | null>(null);
 	let scorecardError = $state<string | null>(null);
 	let learning = $state<Learning | null>(null);
+	let officials = $state<Officials | null>(null);
+	let officialsError = $state<string | null>(null);
 	let learningError = $state<string | null>(null);
 	/** Sections whose data failed to load, so a failure doesn't look like "no data". */
 	let loadErrors = $state<string[]>([]);
@@ -204,7 +207,7 @@
 		loadErrors = [];
 		isLoading = true;
 		try {
-			if (!isTauri()) { isLoading = false; return; }
+			if (!isTauri()) { officials = buildMockOfficialTrades(); isLoading = false; return; }
 			const failed = (section: string) => (e: unknown) => {
 				console.warn(`Signals: ${section} failed to load`, e);
 				if (!loadErrors.includes(section)) loadErrors = [...loadErrors, section];
@@ -234,6 +237,8 @@
 			getTradeDecisions(3).then(d => { decisions = d; }).catch(e => { decisionsError = String(e?.message ?? e); });
 			scorecardError = null;
 			getSignalScorecard().then(sc => { scorecard = sc; }).catch(e => { scorecardError = String(e?.message ?? e); });
+			officialsError = null;
+			getOfficialTrades().then(o => { officials = o; }).catch(e => { officialsError = String(e?.message ?? e); });
 			learningError = null;
 			getLearningReport().then(l => { learning = l; }).catch(e => { learningError = String(e?.message ?? e); });
 			// Refresh prices in background, then reload price list
@@ -798,6 +803,8 @@
 				<p class="text-xs text-text-muted">No convergence right now: no company has two or more signal types stacking up. It's recomputed with every briefing.</p>
 			</div>
 		{/if}
+
+		<OfficialTrades data={officials} error={officialsError} />
 
 		<!-- Manual trade shortcut — NOT an instruction. The auto-trading strategy
 		     backtested as no-edge; buying here is YOUR discretionary call. -->

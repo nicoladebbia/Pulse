@@ -42,6 +42,8 @@ base64 = "0.22"
 flate2 = "1"
 # feed dates written in the publisher's own local time (Italy, Miami), summer time included
 chrono-tz = "0.10.4"
+# officials' trade reports (OGE Form 278-T) are PDFs; this one gives each letter with its place on the page
+pdf-extract = "0.12.1"
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -18,6 +18,7 @@ pub(crate) mod entry_filters;
 pub(crate) mod scorecard;
 pub(crate) mod calendar;
 pub(crate) mod prediction_markets;
+pub(crate) mod official_trades;
 pub(crate) mod snapshot;
 pub(crate) mod learning;
 pub(crate) mod event_signals;
@@ -176,11 +177,15 @@ async fn run_research_nonfatal(db_path: &std::path::Path) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    // A child of `official_trades`, before anything opens a file or a database.
+    if args.mode == official_trades::READER_MODE {
+        return official_trades::reader(args.start.as_deref());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("pulse_fetcher=info".parse()?))
         .init();
-
-    let args = Args::parse();
 
     // Auto-load .env from project directory, else the app data dir
     // ~/Projects/Pulse is the long-standing checkout; otherwise use the checkout
@@ -326,6 +331,8 @@ async fn main() -> anyhow::Result<()> {
             // Every wake of this mode, briefing or not, so the odds on the briefing
             // page are a few hours old at most. A few requests when it is due.
             refresh_prediction_markets(&db_path).await;
+            // The same for officials' disclosed trades: two requests when due.
+            refresh_official_trades(&db_path).await;
 
             // Idempotent skip: a day is "done" only if today's daily briefing already
             // has NEWS stories. This is deliberately NOT `status='complete'` — a run
@@ -630,6 +637,14 @@ async fn main() -> anyhow::Result<()> {
                 None => tracing::info!("Prediction markets: nothing done (PULSE_PREDICTION_MARKETS=off, or no database yet)"),
             }
         }
+        "official-trades" => {
+            // Ask for officials' trade reports now and read some of those that
+            // wait: no AI, no orders, only the `official_*` tables.
+            match official_trades::refresh(&db_path, true).await? {
+                Some(p) => tracing::info!("Officials' trades: {} new report(s), {} read, {} waiting", p.new, p.read, p.waiting),
+                None => tracing::info!("Officials' trades: nothing done (PULSE_OFFICIAL_TRADES=off, or no database yet)"),
+            }
+        }
         "edge-report" => {
             // Step 6: re-measure the paper-trading edge on REAL fills placed after
             // the 2026-07-15 ticker fix + arming. Reads ONLY paper_trades, applies an
@@ -683,6 +698,13 @@ async fn protect_new_positions(db_path: &std::path::Path, new_buys: usize) {
 async fn refresh_prediction_markets(db_path: &std::path::Path) {
     if let Err(e) = prediction_markets::refresh_if_stale(db_path).await {
         tracing::warn!("Prediction markets refresh failed: {e:#}");
+    }
+}
+
+/// Never fails the run it is part of: these trades are reading matter.
+async fn refresh_official_trades(db_path: &std::path::Path) {
+    if let Err(e) = official_trades::refresh(db_path, false).await {
+        tracing::warn!("Officials' trades refresh failed: {e:#}");
     }
 }
 

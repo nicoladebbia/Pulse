@@ -1224,6 +1224,50 @@ export interface PredictionMarkets {
 	markets: PredictionMarket[];
 }
 
+// === Officials' disclosed trades (Signals page) ===
+
+export interface OfficialTrade {
+	ticker: string;
+	/** The holding in the words of the report. */
+	description: string;
+	/** 'buy', 'sell' or 'exchange'. */
+	side: string;
+	/** YYYY-MM-DD, or null when a scan leaves the day open. */
+	trade_date: string | null;
+	amount_low: number;
+	/** null for an "over" range. */
+	amount_high: number | null;
+}
+
+export interface OfficialFiling {
+	doc_id: string;
+	/** "Last, First" as the source lists it. */
+	person: string;
+	title: string;
+	agency: string | null;
+	/** Day the report was made public, YYYY-MM-DD. */
+	posted: string;
+	url: string;
+	/** 'read', 'partial', 'unreadable' or 'pending'. */
+	status: string;
+	scanned: boolean;
+	lines_unread: number;
+	/** Every trade read from the report. */
+	trades: number;
+	share_buys: number;
+	share_sells: number;
+	/** Trades in shares of a known listed company, largest first (capped). */
+	shares: OfficialTrade[];
+}
+
+export interface OfficialTrades {
+	window_days: number;
+	/** Local time the source was last asked, or null before the first time. */
+	checked_at: string | null;
+	/** Newest first. */
+	filings: OfficialFiling[];
+}
+
 // === Risk dashboard ===
 
 export interface PositionRisk {

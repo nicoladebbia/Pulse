@@ -26,6 +26,7 @@ pub const FINANCIAL_RATE_LIMITS: &[(&str, i64, i64, i64, &str)] = &[
     ("rss_feeds",          -1,   -1,   -1,     "RSS Feeds"),
     ("wikipedia",          -1,   -1,   -1,     "Wikipedia"),
     ("polymarket",         -1,   -1,   -1,     "Polymarket (prediction markets)"),
+    ("oge",                -1,   -1,   -1,     "Office of Government Ethics (officials' trades)"),
 ];
 
 /// Prices come from the shared pulse-pricing crate, which reads pricing.json
