@@ -15,7 +15,8 @@ type Answer = Result<Value, String>;
 /// Longest text of a story in a list; `read_story` gives it whole.
 const CLIP: usize = 600;
 
-const SECTORS: [&str; 5] = ["ai", "tech", "finance", "miami", "italy"];
+/// "finance" holds filings only, never news.
+const SECTORS: [&str; 4] = ["ai", "tech", "miami", "italy"];
 
 /// Kinds of filing and the sources behind each. Campaign donations (FEC) are left out:
 /// they are mostly private people's names.
@@ -105,7 +106,7 @@ pub fn list() -> Value {
         tool(
             "get_briefing",
             "Read the daily briefing",
-            "Pulse's news briefing: its overview and its top stories with why each matters. \
+            "Pulse's news briefing: its top stories, most important first. \
              The newest one, or the last one of a given day.",
             json!({
                 "date": { "type": "string", "description": "Day of the briefing, YYYY-MM-DD. Leave out for the newest." },
@@ -137,7 +138,7 @@ pub fn list() -> Value {
             "get_filings",
             "Read public filings",
             "Public filings Pulse collected: insider trades (Form 4), company events (8-K), fund \
-             holdings (13F), private placements (Form D), government contracts, lobbying, new \
+             holdings (13F, which can include options and warrants), private placements (Form D), government contracts, lobbying, new \
              regulations and patents. Newest first, by when Pulse saw them; the filing's own date \
              can be older. Of an insider trade Pulse reads only the first transaction on the form.",
             json!({
@@ -145,7 +146,7 @@ pub fn list() -> Value {
                 "kind": { "type": "string", "enum": kinds },
                 "insider_action": {
                     "type": "string", "enum": ["bought", "sold"],
-                    "description": "Only insider trades of this sort on the open market",
+                    "description": "Only insider trades whose first transaction was a purchase or a sale of shares",
                 },
                 "days": number("How many days back to look", 14, 365),
                 "limit": number("How many filings", 15, 50),
@@ -230,30 +231,67 @@ fn object(fields: Vec<(&str, Value)>) -> Value {
 }
 
 const STORY_COLUMNS: &str = "s.id, s.sector, COALESCE(NULLIF(s.headline, ''), s.original_title), s.summary,
-    s.why_it_matters, s.what_to_watch, s.key_facts, s.source_name, s.original_url, s.published_at,
-    s.importance_score, s.created_at";
+    s.key_facts, s.source_name, s.original_url, s.published_at, s.importance_score, s.created_at";
 
+/// A sentence the briefing's AI wrote to the owner ("for your apps", "as a tech founder with
+/// Italian heritage") or for someone just like them, rather than about the news. The words
+/// are those of the reader's description in the fetcher's `claude/prompts.rs`.
+fn is_personal(sentence: &str) -> bool {
+    const PHRASES: [&[&str]; 7] = [
+        &["the", "reader"],
+        &["italian", "heritage"],
+        &["passion", "for", "serie"],
+        &["tech", "founder"],
+        &["tech", "founders"],
+        &["a", "founder"],
+        &["the", "founder", "building"],
+    ];
+    let words = words(sentence);
+    let has = |word: &str| words.iter().any(|w| w == word);
+    ["you", "your", "yours", "yourself"].into_iter().any(has)
+        || (has("shopify") && has("ios"))
+        || PHRASES.iter().any(|p| words.windows(p.len()).any(|w| w == *p))
+}
+
+/// The text without its personal sentences, lines kept.
+fn impersonal(text: &str) -> String {
+    let mut lines = vec![];
+    for line in text.trim().lines() {
+        let mut sentences: Vec<String> = vec![String::new()];
+        for part in line.split_inclusive(['.', '!', '?']) {
+            // "3.5" and "U.S." are not two sentences: a new one starts after a space.
+            if part.starts_with(char::is_whitespace) {
+                sentences.push(String::new());
+            }
+            if let Some(last) = sentences.last_mut() {
+                last.push_str(part);
+            }
+        }
+        sentences.retain(|s| !is_personal(s));
+        lines.push(sentences.concat().trim().to_string());
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// `why_it_matters`, `what_to_watch` and the briefing's overview are not given: they are
+/// written for the owner and repeat what Pulse knows about them.
 fn story_view(r: &rusqlite::Row, whole: bool) -> rusqlite::Result<Value> {
-    let text = |i: usize| -> rusqlite::Result<String> {
-        let t = r.get::<_, Option<String>>(i)?.unwrap_or_default();
-        Ok(if whole { t.trim().to_string() } else { clip(t.trim()) })
-    };
+    let summary = impersonal(&r.get::<_, Option<String>>(3)?.unwrap_or_default());
     let mut fields = vec![
         ("id", json!(r.get::<_, i64>(0)?)),
         ("sector", json!(r.get::<_, String>(1)?)),
         ("headline", json!(r.get::<_, Option<String>>(2)?)),
-        ("summary", json!(text(3)?)),
-        ("why_it_matters", json!(text(4)?)),
-        ("outlet", json!(r.get::<_, Option<String>>(7)?)),
-        ("url", json!(r.get::<_, Option<String>>(8)?)),
-        ("published", json!(r.get::<_, Option<String>>(9)?)),
-        ("importance_out_of_10", json!(r.get::<_, Option<i64>>(10)?)),
-        ("seen_by_pulse", json!(r.get::<_, Option<String>>(11)?.map(utc))),
+        ("summary", json!(if whole { summary } else { clip(&summary) })),
+        ("outlet", json!(r.get::<_, Option<String>>(5)?)),
+        ("url", json!(r.get::<_, Option<String>>(6)?)),
+        ("published", json!(r.get::<_, Option<String>>(7)?)),
+        ("importance_out_of_10", json!(r.get::<_, Option<i64>>(8)?)),
+        ("seen_by_pulse", json!(r.get::<_, Option<String>>(9)?.map(utc))),
     ];
     if whole {
-        let facts = r.get::<_, Option<String>>(6)?.unwrap_or_default();
-        fields.push(("what_to_watch", json!(text(5)?)));
-        fields.push(("key_facts", serde_json::from_str(&facts).unwrap_or(Value::Null)));
+        let facts = r.get::<_, Option<String>>(4)?.unwrap_or_default();
+        let facts: Vec<String> = serde_json::from_str(&facts).unwrap_or_default();
+        fields.push(("key_facts", json!(facts.into_iter().filter(|f| !is_personal(f)).collect::<Vec<_>>())));
     }
     Ok(object(fields))
 }
@@ -268,7 +306,7 @@ fn briefing(conn: &Connection, args: BriefingArgs) -> rusqlite::Result<Answer> {
     }
     let head = conn
         .query_row(
-            "SELECT b.id, b.date, b.time_label, b.executive_summary,
+            "SELECT b.id, b.date, b.time_label,
                     (SELECT COUNT(*) FROM stories s WHERE s.briefing_id = b.id AND s.source_type = 'news'
                         AND (?2 IS NULL OR s.sector = ?2))
              FROM briefings b
@@ -281,13 +319,12 @@ fn briefing(conn: &Connection, args: BriefingArgs) -> rusqlite::Result<Answer> {
                     r.get::<_, i64>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(3)?,
                 ))
             },
         )
         .optional()?;
-    let Some((id, date, time, overview, total)) = head else {
+    let Some((id, date, time, total)) = head else {
         let note = match args.date {
             Some(d) => format!("Pulse has no finished briefing for {d}."),
             None => "Pulse has not made a briefing yet.".to_string(),
@@ -302,16 +339,19 @@ fn briefing(conn: &Connection, args: BriefingArgs) -> rusqlite::Result<Answer> {
     let stories = stmt
         .query_map(params![id, args.sector, clamp(args.limit, 12, 25)], |r| story_view(r, false))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut out = object(vec![("date", json!(date)), ("made_at", json!(time)), ("overview", json!(overview))]);
+    let mut out = object(vec![("date", json!(date)), ("made_at", json!(time))]);
     out["stories_in_briefing"] = json!(total);
     out["stories"] = json!(stories);
     Ok(Ok(out))
 }
 
-/// Words as FTS5 strings: whatever the assistant writes, none of it is query syntax.
+/// Words as FTS5 strings: whatever the assistant writes, none of it is query syntax. The
+/// index knows word endings ("chips" finds "chip"), so words are not cut short: "AI" as a
+/// beginning would find airlines. The "s" of "Nvidia's" is no word of its own.
 fn fts_words(query: &str) -> Vec<String> {
-    let words = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-    words.take(12).map(|w| format!("\"{w}\"*")).collect()
+    let words = words(query);
+    let real = words.iter().any(|w| w.chars().count() > 1);
+    words.iter().filter(|w| !real || w.chars().count() > 1).take(12).map(|w| format!("\"{w}\"")).collect()
 }
 
 fn search(conn: &Connection, args: SearchArgs) -> rusqlite::Result<Answer> {
@@ -327,6 +367,8 @@ fn search(conn: &Connection, args: SearchArgs) -> rusqlite::Result<Answer> {
          ORDER BY bm25(stories_fts, 50.0, 1.0, 5.0, 5.0), s.id DESC LIMIT ?3"
     ))?;
     let mut find = |joined: String| {
+        // Not in the texts written for the owner, which the index also holds.
+        let joined = format!("{{headline summary key_facts}} : ({joined})");
         stmt.query_map(params![joined, since, limit], |r| story_view(r, false))?
             .collect::<rusqlite::Result<Vec<_>>>()
     };
@@ -389,10 +431,10 @@ fn is_asked(party: &Party, asked: &str) -> bool {
 /// A Form 4 transaction, by the SEC's letter for it.
 fn insider_action(code: &str) -> &'static str {
     match code {
-        "P" => "bought shares on the open market",
-        "S" => "sold shares on the open market",
+        "P" => "bought shares (open market or private)",
+        "S" => "sold shares (open market or private)",
         "A" => "was granted shares by the company",
-        "M" => "exercised options",
+        "M" => "exercised or converted options or stock units",
         "F" => "gave up shares to pay tax",
         "G" => "gave shares as a gift",
         _ => "another kind of transaction",
@@ -421,8 +463,36 @@ impl Row {
         self.meta[key].as_f64().filter(|v| *v > 0.0).map_or(Value::Null, |v| json!((v * 100.0).round() / 100.0))
     }
 
+    fn cik(&self) -> String {
+        self.text("cik").trim_start_matches('0').to_string()
+    }
+
     fn list(&self, key: &str) -> &[Value] {
         self.meta[key].as_array().map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// An 8-K whose text Pulse did not get is stored as an "other event" of no form item.
+    fn forget_unread_event(&mut self) {
+        let unread = self.list("item_numbers").is_empty() && self.text("content_preview").is_empty();
+        if unread
+            && self.source.starts_with("SEC EDGAR 8-K")
+            && let Some(meta) = self.meta.as_object_mut()
+        {
+            meta.remove("event_classification");
+        }
+    }
+
+    /// Take from another copy of the same filing what this one does not know.
+    fn complete_from(&mut self, other: Row) {
+        let (Some(mine), Value::Object(theirs)) = (self.meta.as_object_mut(), other.meta) else { return };
+        for (key, value) in theirs {
+            let known = mine.get(&key).is_some_and(|v| {
+                !v.is_null() && v.as_str() != Some("") && !v.as_array().is_some_and(Vec::is_empty)
+            });
+            if !known {
+                mine.insert(key, value);
+            }
+        }
     }
 
     /// The company the filing is about.
@@ -438,13 +508,15 @@ impl Row {
             }
             _ => {}
         }
-        let cik = self.text("cik");
-        let cik = cik.trim_start_matches('0');
+        let cik = self.cik();
         let mut named = self.list("display_names").iter().filter_map(Value::as_str).map(sec_party);
-        if let Some((party, _)) = named.find(|(_, c)| c.is_some_and(|c| c == cik)) {
+        let ticker = self.text("ticker").to_uppercase();
+        if let Some((mut party, _)) = named.find(|(_, c)| c.is_some_and(|c| c == cik)) {
+            if party.tickers.is_empty() && !ticker.is_empty() {
+                party.tickers.push(ticker);
+            }
             return party;
         }
-        let ticker = self.text("ticker").to_uppercase();
         if ticker.is_empty() {
             return plain(sec_party(&self.text("entity_name")).0.name);
         }
@@ -492,15 +564,20 @@ impl Row {
                 fields.push(("value_usd", self.amount("total_value")));
             }
             "company_event" => {
-                fields.push(("headline", json!(self.headline)));
-                fields.push(("event", json!(self.text("event_classification").replace('_', " "))));
-                fields.push(("form_items", json!(self.list("item_numbers"))));
+                let event = self.text("event_classification").replace('_', " ");
+                if event.is_empty() {
+                    fields.push(("event", json!(NOT_READ)));
+                } else {
+                    fields.push(("headline", json!(self.headline)));
+                    fields.push(("event", json!(event)));
+                    fields.push(("form_items", json!(self.list("item_numbers"))));
+                }
             }
             "fund_holdings" => {
-                // Names and share counts only. The stored dollar values and the headline built
+                // Names and counts only; the class tells a warrant from a share. The stored dollar values and the headline built
                 // from them are not used: filers write whole dollars, Pulse keeps them as thousands.
                 let top = self.list("holdings").iter().take(5);
-                let top: Vec<Value> = top.map(|h| json!({ "company": h["issuer"], "shares": h["shares"] })).collect();
+                let top: Vec<Value> = top.map(|h| json!({ "company": h["issuer"], "class": h["class"], "units": h["shares"] })).collect();
                 if top.is_empty() {
                     fields.push(("holdings", json!(NOT_READ)));
                 }
@@ -515,6 +592,15 @@ impl Row {
         }
         object(fields)
     }
+}
+
+/// The SEC's company numbers behind a ticker: many Form 4s name the company without it.
+fn ciks_of(conn: &Connection, ticker: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT LTRIM(cik, '0') FROM entity_tickers
+         WHERE REPLACE(UPPER(ticker), '.', '-') = REPLACE(UPPER(?1), '.', '-') AND LTRIM(COALESCE(cik, ''), '0') <> ''",
+    )?;
+    stmt.query_map([ticker], |r| r.get(0))?.collect()
 }
 
 fn filings(conn: &Connection, args: FilingArgs) -> rusqlite::Result<Answer> {
@@ -547,19 +633,11 @@ fn filings(conn: &Connection, args: FilingArgs) -> rusqlite::Result<Answer> {
     let mut values: Vec<String> = kind_of.keys().map(|s| s.to_string()).collect();
     let marks = vec!["?"; values.len()].join(",");
     values.push(format!("-{} days", clamp(args.days, 14, 365)));
-    let mut sql = format!(
+    let mut stmt = conn.prepare(&format!(
         "SELECT source_name, headline, summary, original_url, published_at, created_at, financial_metadata
-         FROM stories WHERE source_type = 'financial' AND source_name IN ({marks}) AND created_at >= datetime('now', ?)"
-    );
-    // Narrow it down in SQL first; `is_asked` decides. (LIKE only folds plain letters.)
-    let longest = asked.and_then(|a| words(a).into_iter().filter(|w| w.is_ascii()).max_by_key(String::len));
-    if let Some(word) = longest {
-        sql.push_str(" AND (financial_metadata LIKE ? OR headline LIKE ?)");
-        values.extend([format!("%{word}%"), format!("%{word}%")]);
-    }
-    sql.push_str(" ORDER BY created_at DESC, id DESC");
-
-    let mut stmt = conn.prepare(&sql)?;
+         FROM stories WHERE source_type = 'financial' AND source_name IN ({marks}) AND created_at >= datetime('now', ?)
+         ORDER BY created_at DESC, id DESC"
+    ))?;
     let rows = stmt.query_map(params_from_iter(values), |r| {
         Ok(Row {
             source: r.get(0)?,
@@ -572,24 +650,25 @@ fn filings(conn: &Connection, args: FilingArgs) -> rusqlite::Result<Answer> {
         })
     })?;
 
-    // The same filing can be stored twice, by the general feed and by the look-up of one
-    // company. The copy whose details were read is the one to show.
+    // The same filing can be stored twice, by the general feed (which names the company) and
+    // by the look-up of one company (which knows the ticker), and only one may have its
+    // details. They are put together before anything is left out.
     let mut kept: Vec<Row> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     for row in rows {
-        let row = row?;
+        let mut row = row?;
+        row.forget_unread_event();
         let number = row.text("accession_number");
-        if number.is_empty() {
-            kept.push(row);
-        } else if let Some(&i) = seen.get(&number) {
-            if kept[i].text("transaction_code").is_empty() && !row.text("transaction_code").is_empty() {
-                kept[i] = row;
-            }
-        } else {
-            seen.insert(number, kept.len());
-            kept.push(row);
+        if let Some(&i) = seen.get(&number) {
+            kept[i].complete_from(row);
+            continue;
         }
+        if !number.is_empty() {
+            seen.insert(number, kept.len());
+        }
+        kept.push(row);
     }
+    let ciks = asked.map(|a| ciks_of(conn, a)).transpose()?.unwrap_or_default();
 
     let limit = clamp(args.limit, 15, 50) as usize;
     let mut companies = Companies::new(conn);
@@ -605,7 +684,7 @@ fn filings(conn: &Connection, args: FilingArgs) -> rusqlite::Result<Answer> {
         }
         let kind = kind_of.get(row.source.as_str()).copied().unwrap_or_default();
         let party = row.party(kind, &mut companies);
-        if asked.is_some_and(|a| !is_asked(&party, a)) {
+        if asked.is_some_and(|a| !is_asked(&party, a) && !ciks.contains(&row.cik())) {
             continue;
         }
         total += 1;

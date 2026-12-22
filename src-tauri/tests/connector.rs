@@ -34,10 +34,10 @@ fn an_assistant_can_read_the_briefing_in_both_protocols() {
     let db = dir.path().join("pulse.db");
     let conn = pulse_lib::db::connection::initialize(&db).unwrap();
     conn.execute_batch(
-        "INSERT INTO briefings (id, date, status, executive_summary) VALUES (1, '2026-12-21', 'complete', 'Line one\nline two');
+        "INSERT INTO briefings (id, date, status) VALUES (1, '2026-12-21', 'complete');
          INSERT INTO stories (briefing_id, sector, original_title, original_url, source_name, headline, summary,
             key_facts, why_it_matters, what_to_watch, url_hash, title_hash)
-         VALUES (1, 'ai', 't', 'https://example.com', 'Outlet', 'A headline', 's', '[]', 'w', 'x', 'u', 't');",
+         VALUES (1, 'ai', 't', 'https://example.com', 'Outlet', 'A headline', 'Line one\nline two', '[]', 'w', 'x', 'u', 't');",
     )
     .unwrap();
     drop(conn);
@@ -55,7 +55,7 @@ fn an_assistant_can_read_the_briefing_in_both_protocols() {
     let text = old[1]["result"]["content"][0]["text"].as_str().unwrap();
     let briefing: Value = serde_json::from_str(text).unwrap();
     assert_eq!(briefing["stories"][0]["headline"], "A headline");
-    assert_eq!(briefing["overview"], "Line one\nline two");
+    assert_eq!(briefing["stories"][0]["summary"], "Line one\nline two");
 
     let mut params = call.clone();
     params["_meta"] = json!({

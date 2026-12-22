@@ -140,7 +140,7 @@ fn an_insider_trade_is_found_by_the_company_it_is_about() {
         let f = &f["filings"][0];
         assert_eq!(f["company"], "REVIVA PHARMACEUTICALS HOLDINGS, INC.");
         assert_eq!(f["insider"], "Doe Jane");
-        assert_eq!(f["first_transaction"], "bought shares on the open market");
+        assert_eq!(f["first_transaction"], "bought shares (open market or private)");
         assert_eq!(
             (&f["value_usd"], &f["title"]),
             (&json!(250.0), &json!("COO & Chair"))
@@ -179,7 +179,7 @@ fn a_filing_stored_twice_shows_once_with_its_details() {
     assert_eq!(f["matching"], 1);
     assert_eq!(
         f["filings"][0]["first_transaction"],
-        "sold shares on the open market"
+        "sold shares (open market or private)"
     );
 }
 
@@ -270,7 +270,7 @@ fn filings_are_windowed_by_when_pulse_saw_them() {
 fn fund_holdings_leave_out_the_misread_dollar_values() {
     let conn = test_db();
     let meta = json!({ "cik": "1", "entity_name": "FUND LLC", "display_names": ["FUND LLC  (CIK 0000000001)"],
-        "holdings": [{ "issuer": "ACME", "shares": 10.0, "value_thousands": 5941507.0 }] });
+        "holdings": [{ "issuer": "ACME", "class": "COM", "shares": 10.0, "value_thousands": 5941507.0 }] });
     file(
         &conn,
         "SEC EDGAR 13F-HR",
@@ -281,7 +281,7 @@ fn fund_holdings_leave_out_the_misread_dollar_values() {
     let f = ask(&conn, filings, json!({ "kind": "fund_holdings" })).unwrap();
     assert_eq!(
         f["filings"][0]["largest_holdings"],
-        json!([{ "company": "ACME", "shares": 10.0 }])
+        json!([{ "company": "ACME", "class": "COM", "units": 10.0 }])
     );
     assert!(!f.to_string().contains('$') && !f.to_string().contains("5941507"));
 }
@@ -330,4 +330,79 @@ fn it_opens_an_idle_database_and_cannot_change_it() {
         !dir.path().join("missing.db").exists(),
         "a wrong path never makes a new database"
     );
+}
+
+#[test]
+fn texts_written_for_the_owner_stay_out() {
+    let conn = test_db();
+    let mut s = TestStory::new("ai", "Model 3.5 ships in the U.S. today");
+    s.summary = "Version 3.5 is out. As a Miami Beach resident with Italian heritage, this is big.\n\nPrices fall. It helps your Shopify apps. Rivals wait".into();
+    s.key_facts = vec!["It is out".into(), "Useful for your apps".into()];
+    s.why_it_matters = "For a founder building zebras".into();
+    s.what_to_watch = "Watch zebras".into();
+    let (briefing_id, ids) = seed_briefing(&conn, "2026-12-20", &[s]);
+    conn.execute("UPDATE briefings SET executive_summary = 'Good for your zebras' WHERE id = ?1", [briefing_id]).unwrap();
+    let whole = ask(&conn, story_tool(), json!({ "id": ids[0] })).unwrap();
+    assert_eq!(whole["summary"], "Version 3.5 is out.\n\nPrices fall. Rivals wait");
+    assert_eq!(whole["key_facts"], json!(["It is out"]));
+    let all = [whole, ask(&conn, briefing, json!({})).unwrap()];
+    assert!(all.iter().all(|v| !v.to_string().contains("zebra")));
+    let found = ask(&conn, search, json!({ "query": "zebras" })).unwrap();
+    assert_eq!(found["stories"], json!([]), "nor can they be searched");
+}
+
+#[test]
+fn a_short_word_is_a_word_and_not_a_beginning() {
+    let conn = test_db();
+    seed_briefing(&conn, "2026-12-20", &[TestStory::new("tech", "Airline adds planes"), TestStory::new("ai", "Nvidia chip for AI")]);
+    for q in ["AI", "Nvidia's chips"] {
+        let found = ask(&conn, search, json!({ "query": q })).unwrap();
+        assert_eq!(found["stories"].as_array().unwrap().len(), 1, "{q}");
+        assert_eq!(found["stories"][0]["headline"], "Nvidia chip for AI");
+        assert_eq!(found["stories_contain"], "every word");
+    }
+}
+
+#[test]
+fn a_ticker_finds_filings_that_only_name_the_company() {
+    let conn = test_db();
+    conn.execute_batch(
+        "INSERT INTO entities (id, name, name_normalized, entity_type, first_seen, last_seen)
+            VALUES (1, 'Apple', 'apple', 'company', '2026-01-01', '2026-01-01');
+         INSERT INTO entity_tickers (entity_id, ticker, cik, confidence) VALUES (1, 'AAPL', '1742927', 0.95);",
+    )
+    .unwrap();
+    let sold = json!({ "transaction_code": "S", "total_value": 5.0 });
+    insider(&conn, "1", "Newstead J", "Apple Inc.", sold.clone());
+    // The details in one copy, the ticker in the other.
+    insider(&conn, "2", "Cook T", "Apple Inc.", sold);
+    let look_up = json!({ "accession_number": "2", "cik": "1742927", "ticker": "AAPL" });
+    file(&conn, "SEC EDGAR 4", "Apple insider filing (Form 4)", 0, look_up);
+    for asked in ["AAPL", "apple inc"] {
+        let f = ask(&conn, filings, json!({ "company": asked, "insider_action": "sold" })).unwrap();
+        assert_eq!(f["matching"], 2, "{asked}");
+        assert!(f["filings"].as_array().unwrap().iter().all(|f| f["company"] == "Apple Inc." && f["value_usd"] == 5.0));
+    }
+}
+
+#[test]
+fn details_pulse_did_not_read_are_said_to_be_unknown() {
+    let conn = test_db();
+    let meta = |number: &str, class: &str, items: Value| {
+        json!({ "accession_number": number, "cik": "1", "display_names": ["HYORC  (HYOR)  (CIK 0000000001)"],
+            "event_classification": class, "item_numbers": items, "content_preview": "" })
+    };
+    file(&conn, "SEC EDGAR 8-K", "Major: HYORC released results", 1, meta("a", "earnings_results", json!(["2.02"])));
+    file(&conn, "SEC EDGAR 8-K", "Material: HYORC reported material event", 0, meta("b", "other_event", json!([])));
+    let f = ask(&conn, filings, json!({ "company": "HYOR" })).unwrap();
+    assert_eq!(f["filings"][0]["event"], NOT_READ);
+    assert!(f["filings"][0].get("headline").is_none());
+    assert_eq!(f["filings"][1]["event"], "earnings results");
+
+    // A fund's filing stored again without its list keeps the list.
+    let fund = |list: Value| json!({ "accession_number": "c", "cik": "2", "display_names": ["FUND  (CIK 0000000002)"], "holdings": list });
+    file(&conn, "SEC EDGAR 13F-HR", "x", 3, fund(json!([{ "issuer": "ACME", "class": "W EXP", "shares": 1.0 }])));
+    file(&conn, "SEC EDGAR 13F-HR", "x", 0, fund(json!([])));
+    let f = ask(&conn, filings, json!({ "kind": "fund_holdings" })).unwrap();
+    assert_eq!((&f["matching"], &f["filings"][0]["largest_holdings"][0]["class"]), (&json!(1), &json!("W EXP")));
 }

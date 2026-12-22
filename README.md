@@ -163,7 +163,7 @@ Claude Desktop: open `~/Library/Application Support/Claude/claude_desktop_config
 
 Then ask, for example, "What is in today's Pulse briefing?" or "Which insiders bought shares this week, according to Pulse?".
 
-It only reads, opens no network port and holds no keys. It cannot see the trading account, trades, chats or profile. What the assistant reads does go to the company that runs it, like anything else you show it.
+It only reads, opens no network port and holds no keys. It cannot see the trading account, trades or chats, and it leaves out what Pulse writes for you personally (the overview, "why it matters", "what to watch"). What the assistant reads does go to the company that runs it, like anything else you show it.
 
 ---
 

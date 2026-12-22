@@ -5,7 +5,8 @@
 //! stdin and stdout. There is no port and no server, so nothing outside this Mac can reach
 //! it; it opens no window, loads no settings file (so it holds no key) and makes no network
 //! call. The database connection refuses writes. It answers about the news and the public
-//! filings only: the account, positions, trades, chats and profile are not reachable here.
+//! filings only: the account, positions, trades and chats are not reachable here, and texts
+//! written for the owner personally are left out.
 //!
 //! Stdout belongs to the protocol: one JSON message per line. Anything else printed there
 //! breaks the connection, so problems go to stderr.
