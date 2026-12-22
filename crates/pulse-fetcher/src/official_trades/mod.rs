@@ -214,6 +214,12 @@ fn store_report(conn: &Connection, doc_id: &str, report: &Report, companies: &Co
     Ok(())
 }
 
+/// The site could not be reached at all, which says nothing about the report
+/// asked for: it keeps its attempts, and the pass ends instead of trying the rest.
+fn is_unreachable(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect)
+}
+
 /// A download that failed is tried again at a later pass, `MAX_ATTEMPTS` times.
 fn note_failure(conn: &Connection, doc_id: &str) -> anyhow::Result<()> {
     conn.execute(
@@ -353,6 +359,10 @@ async fn pass(
                     store_report(conn, &p.doc_id, &report, &companies, chrono::Local::now().naive_local())?;
                     done.read += 1;
                 }
+                Ok(Err(e)) if is_unreachable(&e) => {
+                    tracing::warn!("Officials' trades: the ethics office cannot be reached, the rest waits: {e:#}");
+                    break;
+                }
                 Ok(Err(e)) => {
                     tracing::warn!("Officials' trades: report {} not read: {e:#}", p.doc_id);
                     note_failure(conn, &p.doc_id)?;
@@ -483,6 +493,16 @@ mod tests {
         assert!(fresh(&c, at("2026-11-20T13:59:00")));
         assert!(!fresh(&c, at("2026-11-20T14:00:00")));
         assert!(!fresh(&c, at("2026-11-20T07:00:00")), "a stamp from the future");
+    }
+
+    #[tokio::test]
+    async fn a_site_that_is_down_is_not_the_reports_fault() {
+        // A port that was free a moment ago: nobody answers.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let p = Pending { doc_id: ID.into(), url: format!("http://127.0.0.1:{port}/a.pdf"), posted: d("2026-11-19") };
+        let e = fetch_report(&reqwest::Client::new(), &p).await.unwrap_err();
+        assert!(is_unreachable(&e), "{e:#}");
+        assert!(!is_unreachable(&anyhow::anyhow!("the PDF reader gave up on this file")));
     }
 
     #[test]
