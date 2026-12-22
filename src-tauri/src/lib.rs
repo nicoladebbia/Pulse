@@ -1,4 +1,5 @@
 mod commands;
+pub mod connector;
 pub mod db;
 mod models;
 pub mod services;
