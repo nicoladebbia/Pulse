@@ -93,7 +93,8 @@
 		{/if}
 		<p class="mt-3 text-[10px] leading-relaxed text-text-muted">
 			Source: U.S. Office of Government Ethics. A report gives a range, never the exact amount, and includes trades by a spouse,
-			a dependent child or a manager acting for them. Reports the office hands out only on request are not here.
+			a dependent child or a manager acting for them. "Other trades" are
+			bonds, funds, private holdings and names Pulse could not match to a listed company. Reports the office hands out only on request are not here.
 		</p>
 	{/if}
 </div>

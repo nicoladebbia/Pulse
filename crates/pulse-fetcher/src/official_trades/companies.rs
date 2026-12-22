@@ -117,6 +117,11 @@ fn is_preferred(ticker: &str) -> bool {
     ticker.split_once('-').is_some_and(|(_, tail)| tail.len() >= 2 || tail == "P")
 }
 
+fn is_partnership(name: &str) -> bool {
+    static FORM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(l\.?\s?p|l\.?\s?l\.?\s?c)\b").unwrap());
+    FORM.is_match(name)
+}
+
 impl Companies {
     fn new(list: HashMap<String, Listed>) -> Self {
         // The keys number the companies by size: "0" is the largest.
@@ -159,7 +164,10 @@ impl Companies {
         for written in BRACKET.captures_iter(description) {
             let ticker = written[1].trim().to_uppercase().replace('.', "-");
             if let Some(l) = self.by_ticker.get(&ticker)
-                && words(&l.title).first() == Some(first)
+                && let title = words(&l.title)
+                && title.first() == Some(first)
+                // "American Airlines (AXP)" is not American Express.
+                && name.get(1).zip(title.get(1)).is_none_or(|(a, b)| a == b)
             {
                 return Some(l.ticker.clone());
             }
@@ -167,6 +175,10 @@ impl Companies {
         let Some(listings) = self.by_name.get(&key(name)) else {
             return self.cut_short(description);
         };
+        // "BGC Holdings, L.P." is a private partnership next to BGC Group, Inc.
+        if is_partnership(description) && !listings.iter().any(|l| is_partnership(&l.title)) {
+            return None;
+        }
         if listings.iter().map(|l| l.cik_str).collect::<HashSet<_>>().len() != 1 {
             return None;
         }
@@ -255,6 +267,10 @@ mod tests {
         assert_eq!(t("ADVANCED MICRO"), None, "not cut, so not this company's name");
         assert_eq!(t("ACME INC"), None, "two companies share the name");
         assert_eq!(t("INC"), None);
+        assert_eq!(t("BGC Group Inc").as_deref(), Some("BGC"));
+        assert_eq!(t("BGC Holdings, L.P."), None, "a private partnership of the listed company");
+        assert_eq!(t("BGC Holdings LLC"), None);
+        assert_eq!(t("Advanced Drainage Systems (AMD)"), None, "only the first word fits");
     }
 
     #[test]

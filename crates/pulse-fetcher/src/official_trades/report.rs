@@ -7,9 +7,10 @@
 use super::layout::Line;
 use chrono::NaiveDate;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     Buy,
     Sell,
@@ -27,13 +28,13 @@ impl Side {
 }
 
 /// Dollars, as a range. No upper end for "Over $50,000,000".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Amount {
     pub low: i64,
     pub high: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Trade {
     pub description: String,
     pub side: Side,
@@ -42,7 +43,7 @@ pub struct Trade {
     pub amount: Amount,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Report {
     pub scanned: bool,
     pub trades: Vec<Trade>,
@@ -333,7 +334,12 @@ fn side_cell<'a>(line: &Line, head: &'a str) -> Option<(&'a str, Side)> {
     let cell = line.cells.iter().rfind(|c| head.ends_with(&c.text))?;
     let before = head.strip_suffix(cell.text.as_str())?;
     let letters: String = cell.text.to_lowercase().chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    let sale = (3..=5).contains(&letters.len()) && distance(&letters, "sale") <= 2;
+    // Two wrong letters only when the first is right: "hase" is half a "Purchase".
+    let sale = match distance(&letters, "sale") {
+        0 | 1 => true,
+        2 => letters.len() == 4 && letters.starts_with('s'),
+        _ => false,
+    };
     let side = if sale { Side::Sell } else { scanned_side(&cell.text, 4)? };
     Some((before.trim_end(), side))
 }
@@ -460,6 +466,17 @@ mod tests {
         assert_eq!(scanned_side("exchange", 3), Some(Side::Exchange));
         for noise in ["", "\"\"\"", "INC", "3112", "COM", "SAN", "scale"] {
             assert_eq!(scanned_side(noise, 4), None, "{noise}");
+        }
+    }
+
+    #[test]
+    fn a_piece_of_a_word_is_not_a_sale() {
+        let side = |word: &str| side_cell(&line(&[(10.0, "ACME CORP"), (200.0, word)]), &format!("ACME CORP {word}")).map(|(_, s)| s);
+        for word in ["sale", "solo", "sate", "Sa1e"] {
+            assert_eq!(side(word), Some(Side::Sell), "{word}");
+        }
+        for word in ["hase", "SAN", "ALL"] {
+            assert_eq!(side(word), None, "{word}");
         }
     }
 

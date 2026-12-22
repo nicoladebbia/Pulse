@@ -133,13 +133,18 @@ fn store_list(conn: &Connection, filings: &[Filing], now: NaiveDateTime) -> anyh
         if (now.date() - f.posted).num_days() > WINDOW_DAYS {
             continue;
         }
-        new += tx.execute(
+        let changed = tx.execute(
             "INSERT INTO official_filings (doc_id, person, title, agency, posted, url, listed_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(doc_id) DO UPDATE SET url = excluded.url, posted = excluded.posted, status = 'pending', attempts = 0
              WHERE url <> excluded.url",
             params![f.doc_id, f.person, f.title, f.agency, f.posted.to_string(), f.url, now.format(STAMP).to_string()],
         )?;
+        if changed > 0 {
+            // The replaced file's trades must not stand under the new address.
+            tx.execute("DELETE FROM official_trades WHERE doc_id = ?1", [&f.doc_id])?;
+            new += changed;
+        }
     }
     tx.execute(
         "INSERT INTO official_trades_state (id, checked_at) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET checked_at = excluded.checked_at",
@@ -229,8 +234,50 @@ async fn fetch_report(client: &reqwest::Client, p: &Pending) -> anyhow::Result<R
             anyhow::bail!("the report is larger than {MAX_PDF} bytes");
         }
     }
-    let posted = p.posted;
-    tokio::task::spawn_blocking(move || layout::read(&bytes).map(|lines| report::parse(&lines, posted))).await?
+    read_apart(&bytes, p.posted).await
+}
+
+/// The `--mode` in which this program reads one PDF from stdin and does nothing
+/// else (`reader`).
+pub const READER_MODE: &str = "read-official-report";
+
+/// Read a PDF in a process of its own. The file comes from outside, and one that
+/// sends the PDF library in circles would end or hold up this program, which has
+/// a briefing to make and positions to look after. The child gets no environment
+/// (so no keys) and dies when the caller's time is up.
+async fn read_apart(pdf: &[u8], posted: NaiveDate) -> anyhow::Result<Report> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .args(["--mode", READER_MODE, "--start", &posted.to_string()])
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("the PDF reader takes no input"))?;
+    // The child reads everything before it answers.
+    stdin.write_all(pdf).await?;
+    drop(stdin);
+    let out = child.wait_with_output().await?;
+    if !out.status.success() {
+        anyhow::bail!("the PDF reader gave up on this file ({})", out.status);
+    }
+    // The answer is the last line: a library may have printed something before it.
+    let text = String::from_utf8(out.stdout)?;
+    Ok(serde_json::from_str(text.lines().last().unwrap_or(""))?)
+}
+
+/// The child's side of `read_apart`: a PDF on stdin, the report as one line of
+/// JSON on stdout. Opens no database and makes no request.
+pub fn reader(posted: Option<&str>) -> anyhow::Result<()> {
+    use std::io::Read;
+    let posted = posted.ok_or_else(|| anyhow::anyhow!("--start must give the day the report was posted"))?.parse()?;
+    let mut pdf = Vec::new();
+    std::io::stdin().take(MAX_PDF as u64).read_to_end(&mut pdf)?;
+    let report = report::parse(&layout::read(&pdf)?, posted);
+    println!("\n{}", serde_json::to_string(&report)?);
+    Ok(())
 }
 
 fn switched_off(value: Option<&str>) -> bool {
@@ -392,7 +439,6 @@ mod tests {
         assert!(pending(&c).unwrap().is_empty());
         assert_eq!(store_list(&c, &[filing("a-AMENDED", "2026-11-20")], now).unwrap(), 1);
         assert_eq!(pending(&c).unwrap().len(), 1);
-        store_report(&c, ID, &Report::default(), &companies::sample(), now).unwrap();
         let left: i64 = c.query_row("SELECT COUNT(*) FROM official_trades", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0, "the replaced file's trades are gone");
     }

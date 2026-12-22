@@ -177,11 +177,15 @@ async fn run_research_nonfatal(db_path: &std::path::Path) {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    // A child of `official_trades`, before anything opens a file or a database.
+    if args.mode == official_trades::READER_MODE {
+        return official_trades::reader(args.start.as_deref());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("pulse_fetcher=info".parse()?))
         .init();
-
-    let args = Args::parse();
 
     // Auto-load .env from project directory, else the app data dir
     // ~/Projects/Pulse is the long-standing checkout; otherwise use the checkout

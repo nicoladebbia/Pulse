@@ -35,7 +35,7 @@ export function dayLabel(day: string | null, now: Date = new Date()): string {
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
 
-/** One line on what the report holds: "2 buys and 14 sales of shares · 28 bonds, funds and other holdings". */
+/** One line on what the report holds: "2 buys and 14 sales of shares · 28 other trades". */
 export function summary(f: OfficialFiling): string {
 	if (f.status === 'pending') return 'Listed, not read yet';
 	if (f.trades === 0) return 'Could not be read by the app. Open the report to see it.';
@@ -43,7 +43,7 @@ export function summary(f: OfficialFiling): string {
 	const shares = [f.share_buys ? plural(f.share_buys, 'buy') : '', f.share_sells ? plural(f.share_sells, 'sale') : ''].filter(Boolean);
 	const parts = [
 		shares.length ? `${shares.join(' and ')} of shares` : '',
-		other > 0 ? plural(other, 'other trade') + (shares.length ? '' : ' (bonds, funds, private holdings)') : '',
+		other > 0 ? plural(other, 'other trade') : '',
 	];
 	return parts.filter(Boolean).join(' · ');
 }

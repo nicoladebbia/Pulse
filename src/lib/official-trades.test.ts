@@ -32,7 +32,7 @@ describe('officials’ trades', () => {
 	it('sums a report up', () => {
 		expect(summary(filing())).toBe('1 buy and 2 sales of shares');
 		expect(summary(filing({ trades: 1203 }))).toBe('1 buy and 2 sales of shares · 1,200 other trades');
-		expect(summary(filing({ trades: 2, share_buys: 0, share_sells: 0 }))).toBe('2 other trades (bonds, funds, private holdings)');
+		expect(summary(filing({ trades: 2, share_buys: 0, share_sells: 0 }))).toBe('2 other trades');
 		expect(summary(filing({ status: 'pending', trades: 0 }))).toBe('Listed, not read yet');
 		expect(summary(filing({ status: 'unreadable', trades: 0 }))).toContain('Open the report');
 	});
