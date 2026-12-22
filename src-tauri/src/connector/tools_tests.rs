@@ -386,6 +386,46 @@ fn a_ticker_finds_filings_that_only_name_the_company() {
 }
 
 #[test]
+fn a_company_that_trades_another_ones_shares_is_not_the_company_traded() {
+    let conn = test_db();
+    conn.execute_batch(
+        "INSERT INTO entities (id, name, name_normalized, entity_type, first_seen, last_seen)
+            VALUES (1, 'WELLS FARGO & COMPANY/MN', 'wells', 'company', '2026-01-01', '2026-01-01');
+         INSERT INTO entity_tickers (entity_id, ticker, cik, confidence) VALUES (1, 'WFC', '72971', 0.95);",
+    )
+    .unwrap();
+    let look_up = |number: &str, owner: &str| {
+        let meta = json!({ "accession_number": number, "cik": "72971", "ticker": "WFC", "owner_name": owner,
+            "transaction_code": "S", "total_value": 9.0 });
+        file(&conn, "SEC EDGAR 4", "WELLS FARGO & COMPANY/MN insider filing (Form 4)", 0, meta);
+    };
+    look_up("1", "Doe Jane");
+    look_up("2", "WELLS FARGO &amp; COMPANY/MN");
+    for asked in ["WFC", "wells fargo"] {
+        let f = ask(&conn, filings, json!({ "company": asked, "insider_action": "sold" })).unwrap();
+        assert_eq!((&f["matching"], &f["filings"][0]["insider"]), (&json!(1), &json!("Doe Jane")), "{asked}");
+        assert_eq!(f["filings"][0]["tickers"], json!(["WFC"]));
+    }
+    let sold = || ask(&conn, filings, json!({ "insider_action": "sold" })).unwrap();
+    let f = sold();
+    assert_eq!(f["matching"], 2);
+    let own = &f["filings"][0];
+    assert_eq!((&own["insider"], &own["company"]), (&json!("WELLS FARGO & COMPANY/MN"), &json!(TRADED_UNKNOWN)));
+    assert!(own.get("tickers").is_none());
+
+    // The general feed's copy names the company traded, whichever copy came first.
+    insider(&conn, "2", "WELLS FARGO & COMPANY/MN", "ACME INC.", json!({}));
+    insider(&conn, "3", "WELLS FARGO & COMPANY/MN", "ACME INC.", json!({}));
+    look_up("3", "WELLS FARGO &amp; COMPANY/MN");
+    let f = sold();
+    assert_eq!(f["matching"], 3);
+    let acme = f["filings"].as_array().unwrap().iter().filter(|f| f["company"] == "ACME INC.");
+    assert!(acme.clone().all(|f| f.get("tickers").is_none() && f["value_usd"] == 9.0));
+    assert_eq!(acme.count(), 2);
+    assert_eq!(ask(&conn, filings, json!({ "company": "WFC" })).unwrap()["matching"], 1);
+}
+
+#[test]
 fn details_pulse_did_not_read_are_said_to_be_unknown() {
     let conn = test_db();
     let meta = |number: &str, class: &str, items: Value| {

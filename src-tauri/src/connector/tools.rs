@@ -1,7 +1,7 @@
 //! What the assistant can ask for. Every tool only reads.
 
 use chrono::NaiveDate;
-use pulse_snapshot::company::Companies;
+use pulse_snapshot::company::{Companies, same_name};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -442,6 +442,7 @@ fn insider_action(code: &str) -> &'static str {
 }
 
 const NOT_READ: &str = "not known: Pulse has not read the details of this filing";
+const TRADED_UNKNOWN: &str = "not known: the insider here is itself a listed company, and Pulse has not stored whose shares these are";
 
 struct Row {
     source: String,
@@ -482,8 +483,30 @@ impl Row {
         }
     }
 
+    /// The name in the headline of a filing looked up company by company.
+    fn looked_up_name(&self) -> &str {
+        self.headline.strip_suffix(" insider filing (Form 4)").unwrap_or_default()
+    }
+
+    /// The look-up of a company also finds the Form 4s it filed as the owner of another
+    /// company's shares. Its own ticker and CIK are then on the filing, not those of the
+    /// company traded, which Pulse does not store.
+    fn is_by_the_company_itself(&self) -> bool {
+        self.list("display_names").is_empty() && same_name(self.looked_up_name(), &self.text("owner_name"))
+    }
+
     /// Take from another copy of the same filing what this one does not know.
-    fn complete_from(&mut self, other: Row) {
+    fn complete_from(&mut self, mut other: Row) {
+        // Copies that disagree on the company: the general feed gives the one whose shares
+        // moved, the look-up the one it looked up, which can be the owner.
+        if self.cik() != other.cik() {
+            let feed_is_other = !other.list("display_names").is_empty();
+            let look_up = if feed_is_other { &mut *self } else { &mut other };
+            if let Some(meta) = look_up.meta.as_object_mut() {
+                meta.remove("cik");
+                meta.remove("ticker");
+            }
+        }
         let (Some(mine), Value::Object(theirs)) = (self.meta.as_object_mut(), other.meta) else { return };
         for (key, value) in theirs {
             let known = mine.get(&key).is_some_and(|v| {
@@ -517,12 +540,15 @@ impl Row {
             }
             return party;
         }
+        if self.is_by_the_company_itself() {
+            return Party::default();
+        }
         if ticker.is_empty() {
             return plain(sec_party(&self.text("entity_name")).0.name);
         }
         // Filings looked up company by company carry a ticker, and a name that can be a
         // wrong guess (see `pulse_snapshot::company`): without proof the ticker stands alone.
-        let guess = self.headline.strip_suffix(" insider filing (Form 4)").unwrap_or_default();
+        let guess = self.looked_up_name();
         let proven = !guess.is_empty() && companies.belongs(-1, guess, &ticker);
         Party { name: if proven { sec_party(guess).0.name } else { String::new() }, tickers: vec![ticker] }
     }
@@ -530,7 +556,7 @@ impl Row {
     fn view(&self, kind: &str, party: &Party) -> Value {
         let mut fields = vec![
             ("kind", json!(kind)),
-            ("company", json!(party.name)),
+            ("company", json!(if self.is_by_the_company_itself() { TRADED_UNKNOWN } else { party.name.as_str() })),
             ("tickers", json!(party.tickers)),
             ("filed", json!(self.published)),
             ("seen_by_pulse", json!(self.seen)),
@@ -684,7 +710,8 @@ fn filings(conn: &Connection, args: FilingArgs) -> rusqlite::Result<Answer> {
         }
         let kind = kind_of.get(row.source.as_str()).copied().unwrap_or_default();
         let party = row.party(kind, &mut companies);
-        if asked.is_some_and(|a| !is_asked(&party, a) && !ciks.contains(&row.cik())) {
+        let by_cik = ciks.contains(&row.cik()) && !row.is_by_the_company_itself();
+        if asked.is_some_and(|a| !is_asked(&party, a) && !by_cik) {
             continue;
         }
         total += 1;

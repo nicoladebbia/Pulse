@@ -98,6 +98,12 @@ fn name_words(name: &str) -> Vec<String> {
     words
 }
 
+/// Two spellings of one company's name: "Ares Management Corp" and "ARES MANAGEMENT LLC".
+pub fn same_name(a: &str, b: &str) -> bool {
+    let a = name_words(a);
+    !a.is_empty() && a == name_words(b)
+}
+
 /// A name in `entities` that carries its own ticker or CIK.
 struct Filed {
     words: Vec<String>,
@@ -291,6 +297,15 @@ mod tests {
         assert!(c.belongs(3, "Bakkt, Inc.  (BKKT, BKKT-WT)", "BKKT"));
         assert!(c.belongs(4, "AMD", "AMD"));
         assert!(!c.belongs(5, "Cypress Capital Management LLC (WY)", "WY"), "not the SEC's form");
+    }
+
+    #[test]
+    fn one_company_is_told_from_a_person_or_a_trust_named_alike() {
+        assert!(same_name("Ares Management Corp", "ARES MANAGEMENT LLC"));
+        assert!(same_name("WELLS FARGO & COMPANY/MN", "Wells Fargo & Co"));
+        assert!(!same_name("HERSHEY CO", "HERSHEY TRUST CO TRUSTEE IN TRUST FOR MILTON HERSHEY SCHOOL"));
+        assert!(!same_name("SCHWAB CHARLES CORP", "Schwab Charles R."));
+        assert!(!same_name("Trust Co", "Holdings Inc"), "nothing left to compare");
     }
 
     #[test]
