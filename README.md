@@ -1,6 +1,6 @@
 # Pulse
 
-**A local-first news-intelligence engine in Rust: a hybrid (BM25 + dense-vector) RAG pipeline with HyDE query expansion, two-stage reranking, and query-class-aware recency decay — shipped as a single Tauri 2 desktop app over a 41k-document SQLite corpus.**
+**A local-first news-intelligence engine in Rust: a hybrid (BM25 + dense-vector) RAG pipeline with HyDE query expansion, two-stage reranking, and query-class-aware recency decay — shipped as a single Tauri 2 desktop app over a SQLite corpus of 50,000+ documents.**
 
 The interesting part of Pulse is not "an app that summarizes news." It's the retrieval layer: a multi-stage RAG pipeline written in Rust that fuses keyword and semantic search, rewrites and decomposes queries with an LLM, reranks with a cross-encoder, decays results by recency *differently depending on what kind of question was asked*, and degrades gracefully when any external model call fails — all running in-process against a local SQLite database with no vector-database dependency.
 
@@ -172,9 +172,9 @@ It only reads, opens no network port and holds no keys. It cannot see the tradin
 Personal project, actively developed, `0.1.0`, **macOS-only**. Single-user and local-first by design — there is no server, no multi-tenancy, and no auth; the SQLite file on disk is the whole backend.
 
 Honest limitations, stated plainly:
-- **Semantic search is a brute-force linear scan**, not an indexed ANN search. Correct and simple at the current corpus size (~41k docs); it will need an index (the `sqlite-vec` swap) before it scales an order of magnitude larger.
+- **Semantic search is a brute-force linear scan**, not an indexed ANN search. Correct and simple at the current corpus size (50,000+ docs); it will need an index (the `sqlite-vec` swap) before it scales an order of magnitude larger.
 - **Query classification is keyword-heuristic**, not a learned classifier — cheap and debuggable, but it mis-routes adversarial phrasings.
 - The **trading layer is paper-only** and intentionally stays that way; the backtester has repeatedly found no real edge.
 - The pipeline depends on external APIs (Anthropic, Voyage, plus free data sources) — every stage degrades gracefully, but with no keys the RAG and fetch paths are inert.
 
-The numbers cited above (41k corpus, 512-dim embeddings, 431 tests, 39 eval cases, 56 commands, 14 sources, 25 migrations) are read from the code and database, not estimated. The eval harness exists and runs; this README does **not** quote eval *scores*, because they depend on a live API run and would go stale — run `pulse-eval` to produce current numbers.
+The numbers cited above (50,000+ corpus, 512-dim embeddings, 431 tests, 39 eval cases, 56 commands, 14 sources, 25 migrations) are read from the code and database, not estimated. The eval harness exists and runs; this README does **not** quote eval *scores*, because they depend on a live API run and would go stale — run `pulse-eval` to produce current numbers.
