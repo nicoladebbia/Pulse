@@ -442,7 +442,7 @@ fn insider_action(code: &str) -> &'static str {
 }
 
 const NOT_READ: &str = "not known: Pulse has not read the details of this filing";
-const TRADED_UNKNOWN: &str = "not known: the insider here is itself a listed company, and Pulse has not stored whose shares these are";
+const TRADED_UNKNOWN: &str = "not known: Pulse found this filing under the name of the insider itself and has not stored whose shares these are";
 
 struct Row {
     source: String,
