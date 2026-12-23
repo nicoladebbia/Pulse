@@ -11,7 +11,7 @@ This is a **do-no-harm** test of a data correction. It is not a search for an ed
 - The new rule: follow redirects, drop disambiguation pages and redirects into a section, and take the article only when Wikidata's CIK or ticker for it is the company's. An article with neither is taken only if it is a company's, and one that carries another company's is refused. Two names on one article give one story. No story while a page move lies in the 37-day window.
 - A company is asked about on a day only when it is among the 300 most recently mentioned, as in the fetcher.
 - Signals are counted as episodes: a ticker's buy-grade days with gaps of up to 10 calendar days are one signal, dated on its first day.
-- Return: from the close of the next price bar to the close 10 bars later, minus the average of all stocks in `entity_prices` with a price of $5+ and $10M+ traded that day (there is no SPY in the table). Each return is capped at +/-50%.
+- Return: from the close of the next price bar to the close 10 bars later, minus the average of all stocks in `entity_prices` with a price of $5+ (there is no SPY in the table). Bars on weekends and market holidays are left out. Each return is capped at +/-50%.
 
 ## Pass mark (written before any return was looked at)
 1. The replay reproduces the stored search value within 0.02 on at least 97% of the rows, and the stored buy-grade flag on at least 99%.
@@ -20,6 +20,9 @@ This is a **do-no-harm** test of a data correction. It is not a search for an ed
 4. The corrected set has at most 25% more episodes than the current set.
 
 All four must hold. Otherwise the change is not made.
+
+## Correction before any return was seen
+The first run measured 0 of its episodes: the method asked for $10M+ traded, and `entity_prices` stores no volumes. It also stores rows for days the market was closed, which would have counted as bars. The volume filter was dropped and closed days are skipped. The pass mark above was not changed.
 
 ## Run
 `python3 replay.py names <db>`, then `views` and `moves` (they talk to different sites and can run side by side), then `run <db>`. Answers are cached in `cache/`, which is not committed. Standard library only.

@@ -8,6 +8,7 @@ CACHE = os.path.join(HERE, "cache")
 START, FIRST_VIEWS = "2026-08-24", "20260701"
 W = (0.3411, 0.3411, 0.2636, 0.0543)  # insider, news, government, search
 UA = {"User-Agent": "Pulse/1.0 (desktop news app)"}
+CLOSED = {"2026-09-07", "2026-11-26"}  # market holidays in the period
 BUSINESS = {"Q4830453", "Q6881511", "Q891723", "Q783794"}
 SUFFIXES = ["s.a.b. de c.v.", "sab de cv", "incorporated", "corporation", "company", "limited", "l.l.c.",
             "p.l.c.", "inc.", "inc", "corp.", "corp", "co.", "co", "ltd.", "ltd", "llc", "plc", "n.v.", "nv",
@@ -315,9 +316,11 @@ def run(db):
     print(f"{n} rows; search value reproduced {ok_s / n:.1%}, buy-grade flag {ok_g / n:.1%}")
 
     bars, by_day = collections.defaultdict(list), collections.defaultdict(dict)
-    for t, d, close, vol in c.execute("SELECT ticker,date,close,COALESCE(volume,0) FROM entity_prices WHERE date>='2026-08-01' AND close>0 ORDER BY date"):
+    for t, d, close in c.execute("SELECT ticker,date,close FROM entity_prices WHERE date>='2026-08-01' AND close>0 ORDER BY date"):
+        if d in CLOSED or D.date.fromisoformat(d).weekday() > 4:
+            continue
         bars[t].append((d, close))
-        by_day[d][t] = (close, vol)
+        by_day[d][t] = close
     cap = lambda r: max(-0.5, min(0.5, r))
 
     def excess(t, d):
@@ -328,7 +331,7 @@ def run(db):
         (d0, p0), (d1, p1) = b[i], b[i + 10]
         if d0 > day(d, 5) or d1 > day(d0, 18):
             return None  # holes in the prices
-        peers = [cap(by_day[d1][x][0] / p - 1) for x, (p, v) in by_day[d0].items() if p >= 5 and p * v >= 1e7 and x in by_day[d1]]
+        peers = [cap(by_day[d1][x] / p - 1) for x, p in by_day[d0].items() if p >= 5 and x in by_day[d1]]
         return (cap(p1 / p0 - 1) - sum(peers) / len(peers)) * 100 if len(peers) >= 50 else None
 
     def describe(label, eps):
