@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { firstSentence } from '$lib/first-sentence';
 	import { SECTORS, type SectorId } from '$lib/config';
 	import type { Story, StoryTrendBadge } from '$lib/tauri/types';
 	import FeedbackControl from './FeedbackControl.svelte';
@@ -9,9 +10,7 @@
 
 	let sector = $derived(SECTORS[story.sector as SectorId]);
 
-	let whySnippet = $derived(
-		story.why_it_matters.split(/[.!?]\s/)[0] + '.'
-	);
+	let whySnippet = $derived(firstSentence(story.why_it_matters));
 
 	let timeStr = $derived(
 		story.published_at
@@ -51,10 +50,12 @@
 		{story.summary}
 	</p>
 
-	<!-- Why it matters snippet -->
-	<p class="text-xs text-text-muted italic line-clamp-1 mb-3">
-		{whySnippet}
-	</p>
+	<!-- Why it matters snippet; a story known only from a teaser has none -->
+	{#if whySnippet}
+		<p class="text-xs text-text-muted italic line-clamp-1 mb-3">
+			{whySnippet}
+		</p>
+	{/if}
 
 	<!-- Footer: source · time -->
 	<div class="text-[11px] text-text-muted truncate">

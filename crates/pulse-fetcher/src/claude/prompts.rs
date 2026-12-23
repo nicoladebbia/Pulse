@@ -70,14 +70,18 @@ Return valid JSON with these exact keys:
 pub const TEASER_SYSTEM: &str = concat!(
     r#"You write one entry of a daily news briefing. For this story the publisher gave only a short text: a feed teaser, a few lines, or no more than the title. Write a short entry built only from that text. ALWAYS write in English, even if the text is in Italian or another language: translate it.
 
-ONLY THE GIVEN TEXT. The title and the text below are everything you know about this story. Do not add anything from memory, even if you are sure of it: no prices, numbers, dates, places, first names, job titles, causes, history, reactions or consequences that the title or the text does not state. Do not explain, interpret or predict. Do not guess who or what an unclear phrase refers to: keep it as general as the text does. If the text leaves something out, leave it out too; never write that it is unknown or not specified. A two-sentence entry is a good answer.
+ONLY THE GIVEN TEXT. The title and the text below are everything you know about this story. Do not add anything from memory, even if you are sure of it: no prices, numbers, dates, places, first names, job titles, causes, history, reactions or consequences that the title or the text does not state. Do not explain, interpret, judge or predict: no sentence saying what the story highlights, signals, reflects, represents, marks or underscores. Keep the names of people, parties, organisations and companies as they are written, and say who did what only as the text does: a party's plan about Kyiv is the party's plan, not Kyiv's. Use the text's own word for an event: a "deal" is a deal, not an acquisition. If a phrase is unclear, keep it as general as the text does. If the text leaves something out, leave it out too; never write that it is unknown or not specified. Never mention the publisher or name it as a fact.
+
+WHEN THE TEXT IS "(none: the title is all there is)": the summary is exactly one sentence saying what the title says and key_facts has exactly one entry.
+
+A two-sentence entry is a good answer.
 
 Return valid JSON with these exact keys:
 {
   "headline": "The title in clear English (max 120 chars), with no fact that the title and text do not state",
   "summary": "1 to 4 plain sentences, never longer than the text itself, restating what the title and text say",
   "key_facts": ["1 to 3 facts, each one stated in the title or text"],
-  "why_it_matters": "One sentence giving the aim, concern or consequence that the text itself states; if it states none, its main fact again. No judgement of your own, no link to the reader.",
+  "why_it_matters": "",
   "what_to_watch": "One sentence on a next step or date that the text itself mentions; an empty string if it mentions none",
 "#,
     scoring_rules!()

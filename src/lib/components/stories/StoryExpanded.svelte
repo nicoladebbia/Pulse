@@ -207,13 +207,15 @@
 		</ul>
 	</div>
 
-	<!-- Why It Matters -->
-	<div class="mb-6 bg-bg-card border border-border rounded-lg p-4">
-		<h3 class="text-xs font-semibold uppercase tracking-wider text-text-muted mb-2">Why It Matters</h3>
-		<p class="text-sm text-text leading-relaxed">
-			{story.why_it_matters}
-		</p>
-	</div>
+	<!-- Why It Matters; a story known only from a teaser has none -->
+	{#if story.why_it_matters}
+		<div class="mb-6 bg-bg-card border border-border rounded-lg p-4">
+			<h3 class="text-xs font-semibold uppercase tracking-wider text-text-muted mb-2">Why It Matters</h3>
+			<p class="text-sm text-text leading-relaxed">
+				{story.why_it_matters}
+			</p>
+		</div>
+	{/if}
 
 	<!-- Entity Context -->
 	{#if storyEntities.length > 0}
