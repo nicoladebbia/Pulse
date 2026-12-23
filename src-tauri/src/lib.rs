@@ -125,6 +125,7 @@ pub fn run() {
             commands::trading::get_portfolio,
             commands::calendar::get_calendar,
             commands::prediction_markets::get_prediction_markets,
+            commands::line_ups::get_line_ups,
             commands::risk::get_risk_report,
             commands::trading::get_paper_trades,
             commands::trading::execute_trade,

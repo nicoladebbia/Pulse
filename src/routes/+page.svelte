@@ -5,10 +5,11 @@
 	import FeaturedCard from '$lib/components/stories/FeaturedCard.svelte';
 	import CompactStoryRow from '$lib/components/stories/CompactStoryRow.svelte';
 	import ConnectionInsight from '$lib/components/stories/ConnectionInsight.svelte';
+	import LineUpsPanel from '$lib/components/stories/LineUpsPanel.svelte';
 	import PredictionMarketsPanel from '$lib/components/stories/PredictionMarketsPanel.svelte';
 	import StoryExpanded from '$lib/components/stories/StoryExpanded.svelte';
-	import type { Story, StoryDetail, BriefingWithStories, StoryTrendBadge, PredictionMarkets } from '$lib/tauri/types';
-	import { isTauri, mockBriefingData, buildMockPredictionMarkets } from '$lib/tauri/mock';
+	import type { Story, StoryDetail, BriefingWithStories, StoryTrendBadge, PredictionMarkets, LineUps } from '$lib/tauri/types';
+	import { isTauri, mockBriefingData, buildMockPredictionMarkets, buildMockLineUps } from '$lib/tauri/mock';
 	import { getStoryTrendBadges, getTodayBriefing, safeInvoke } from '$lib/tauri/commands';
 	import { isFetching, fetchDone } from '$lib/stores/fetch';
 	import FetchTaskList from '$lib/components/FetchTaskList.svelte';
@@ -17,6 +18,8 @@
 	// What prediction markets say, read by the fetcher. An extra: without a recent
 	// reading (or if the read fails) the panel is simply not there.
 	let predictionMarkets = $state<PredictionMarkets | null>(null);
+	// Stocks where three public records agree. Most days have none: no panel then.
+	let lineUps = $state<LineUps | null>(null);
 
 	// Filings are excluded from the front-page TIERS and count. Ranking already kept them
 	// out of the top 15 on 129 of 130 days (relevance beats their hardcoded importance 5),
@@ -100,12 +103,16 @@
 			if (!isTauri()) {
 				currentBriefing.set(mockBriefingData);
 				predictionMarkets = buildMockPredictionMarkets();
+				lineUps = buildMockLineUps();
 				return;
 			}
 
 			// Not awaited: the stories must not wait for it. safeInvoke never rejects.
 			safeInvoke<PredictionMarkets | null>('get_prediction_markets').then(markets => {
 				predictionMarkets = markets;
+			});
+			safeInvoke<LineUps | null>('get_line_ups').then(found => {
+				lineUps = found;
 			});
 
 			const briefing = await Promise.race([
@@ -244,6 +251,11 @@
 					<ConnectionInsight {connection} />
 				{/each}
 			</div>
+		{/if}
+
+		<!-- Stocks where insider, House and contract records line up -->
+		{#if lineUps && lineUps.items.length > 0}
+			<LineUpsPanel data={lineUps} />
 		{/if}
 
 		<!-- What prediction markets say -->

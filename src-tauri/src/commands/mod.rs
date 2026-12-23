@@ -13,6 +13,7 @@ pub mod trading;
 pub mod engagement;
 pub mod research;
 pub mod calendar;
+pub mod line_ups;
 pub mod prediction_markets;
 pub mod risk;
 pub mod trade_view;
