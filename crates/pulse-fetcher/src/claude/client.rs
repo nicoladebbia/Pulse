@@ -1,4 +1,5 @@
 use super::{cutoff, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
+use crate::article_text;
 use crate::sources::RawArticle;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -428,6 +429,23 @@ fn parse_summary(text: &str) -> serde_json::Result<SummaryResponse> {
             }
         Err(e)
     })
+}
+
+/// The system prompt and message that ask for one story's summary. A story with only
+/// a short text is asked for a short entry from that text, sent once and without markup.
+fn summary_request(article: &RawArticle) -> (&'static str, String) {
+    if article_text::is_teaser(&article.content_snippet) {
+        let msg = format!(
+            "Source: {}\nTitle: {}\nText: {}\nSector: {}\n\nReturn valid JSON.",
+            article.source_name, article.title, article_text::source_text(&article.content_snippet), article.sector
+        );
+        return (super::prompts::TEASER_SYSTEM, msg);
+    }
+    let msg = format!(
+        "Source: {}\nTitle: {}\nURL: {}\nSnippet: {}\nSector: {}\n\nReturn valid JSON.",
+        article.source_name, article.title, article.url, article.content_snippet, article.sector
+    );
+    (super::prompts::SUMMARY_SYSTEM, msg)
 }
 
 /// Asks for a summary and, once, asks again: after an error, an answer that does
@@ -1074,11 +1092,7 @@ impl GroqClient {
     }
 
     pub async fn summarize_story(&self, article: &RawArticle) -> anyhow::Result<SummarizedStory> {
-        let system = super::prompts::SUMMARY_SYSTEM;
-        let user_msg = format!(
-            "Source: {}\nTitle: {}\nURL: {}\nSnippet: {}\nSector: {}\n\nReturn valid JSON.",
-            article.source_name, article.title, article.url, article.content_snippet, article.sector
-        );
+        let (system, user_msg) = summary_request(article);
 
         // The retry skips the cloud: gpt-oss-120b on Cerebras was seen leaving out
         // `why_it_matters` on the same story twice in a row, the local model did not.
@@ -1746,6 +1760,36 @@ mod tests {
         })
         .await;
         (story, sent.into_inner().unwrap())
+    }
+
+    #[test]
+    fn a_teaser_is_asked_for_a_short_entry_and_an_article_for_the_analysis() {
+        let teaser = "The ministry says the aim is to streamline prices. Museums fear cuts.";
+        let mut article = bank_of_italy();
+        article.content_snippet = format!("{teaser}\n\nArticle text: {teaser}");
+        let (system, msg) = summary_request(&article);
+        assert_eq!(system, super::super::prompts::TEASER_SYSTEM);
+        assert_eq!(msg.matches(teaser).count(), 1, "{msg}");
+        assert!(msg.contains("Title: Bankitalia"), "{msg}");
+
+        article.content_snippet = format!("{teaser}\n\nArticle text: {}", "The ministry said more. ".repeat(40));
+        let (system, msg) = summary_request(&article);
+        assert_eq!(system, super::super::prompts::SUMMARY_SYSTEM);
+        assert!(msg.contains(&article.content_snippet), "{msg}");
+    }
+
+    #[test]
+    fn both_summary_prompts_name_every_field_and_only_one_asks_for_length() {
+        use super::super::prompts::{SUMMARY_SYSTEM, TEASER_SYSTEM};
+        for prompt in [SUMMARY_SYSTEM, TEASER_SYSTEM] {
+            for key in ["headline", "summary", "key_facts", "why_it_matters", "what_to_watch",
+                "importance_score", "sentiment", "novelty", "event_type"] {
+                assert!(prompt.contains(&format!("\"{key}\": ")), "{key}");
+            }
+            assert!(prompt.contains("importance_score guide for AI sector"));
+        }
+        assert!(SUMMARY_SYSTEM.contains("at least 200 words"));
+        assert!(!TEASER_SYSTEM.contains("200 words") && !TEASER_SYSTEM.contains("Shopify"));
     }
 
     #[tokio::test(start_paused = true)]

@@ -1176,6 +1176,31 @@ async fn generate_executive_summary(analysis: &crate::claude::AnalysisResult, db
     client.call_text(crate::claude::client::fast_model(), "executive_summary", system, &input, 300).await
 }
 
+/// id, headline, summary, key facts, why it matters, what to watch, sector.
+type DeepSummaryCandidate = (i64, String, String, String, String, String, String);
+
+/// The day's five best stories with a relevance of 8 or more. A news story known only
+/// from a short text (`article_text::is_teaser`) is left out: 400-600 words about it
+/// would be made up. Financial stories are short by design and stay.
+fn deep_summary_candidates(conn: &rusqlite::Connection, day: &str) -> rusqlite::Result<Vec<DeepSummaryCandidate>> {
+    let mut stmt = conn.prepare(
+        "SELECT s.id, s.headline, s.summary, s.key_facts, s.why_it_matters, s.what_to_watch, s.sector,
+                s.source_type, s.content_snippet
+         FROM stories s
+         JOIN briefings b ON b.id = s.briefing_id
+         WHERE b.date = ?1 AND s.relevance_score >= 8
+         ORDER BY s.relevance_score DESC, s.importance_score DESC"
+    )?;
+    let rows = stmt.query_map([day], |row| {
+        let source_type: String = row.get(7)?;
+        let content: Option<String> = row.get(8)?;
+        let thin = source_type == "news" && crate::article_text::is_teaser(content.as_deref().unwrap_or(""));
+        let story = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?);
+        Ok((!thin).then_some(story))
+    })?;
+    rows.filter_map(Result::transpose).take(5).collect()
+}
+
 /// Generate deep summaries for stories with relevance_score >= 8.
 /// Uses Anthropic Claude Sonnet for higher quality analysis.
 /// Capped at 5 stories to control API costs.
@@ -1188,25 +1213,11 @@ async fn generate_deep_summaries(db_path: &std::path::Path) -> anyhow::Result<us
     let conn = rusqlite::Connection::open(db_path)?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
 
-    // Find stories with relevance_score >= 8 from today's briefing
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let mut stmt = conn.prepare(
-        "SELECT s.id, s.headline, s.summary, s.key_facts, s.why_it_matters, s.what_to_watch, s.sector
-         FROM stories s
-         JOIN briefings b ON b.id = s.briefing_id
-         WHERE b.date = ?1 AND s.relevance_score >= 8
-         ORDER BY s.relevance_score DESC, s.importance_score DESC
-         LIMIT 5"
-    )?;
-
-    let candidates: Vec<(i64, String, String, String, String, String, String)> = stmt
-        .query_map([&today], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+    let candidates = deep_summary_candidates(&conn, &today)?;
 
     if candidates.is_empty() {
-        tracing::info!("No stories scored >= 8 for deep summaries");
+        tracing::info!("No stories with enough text scored >= 8 for deep summaries");
         return Ok(0);
     }
 
@@ -3599,5 +3610,39 @@ mod folded_write_tests {
         let (hashes, titles) = crate::dedup::load_recent_hashes(&conn, 7);
         assert!(hashes.contains(&crate::dedup::url_hash("https://cnbc.example/y")));
         assert!(titles.contains(&"spacex secures fcc approval for 1 million orbital data center satellites".to_string()));
+    }
+}
+
+#[cfg(test)]
+mod deep_summary_tests {
+    use super::deep_summary_candidates;
+
+    #[test]
+    fn stories_known_only_from_a_teaser_get_no_deep_summary() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::run_migrations(&conn).unwrap();
+        conn.execute("INSERT INTO briefings (id, date) VALUES (1, '2026-12-23')", []).unwrap();
+        let teaser = "Museums will cost more in 2027.";
+        let article = format!("{teaser}\n\nArticle text: {}", "The ministry gave the new prices. ".repeat(30));
+        let add = |id: i64, content: Option<&str>, kind: &str, relevance: i64| {
+            conn.execute(
+                "INSERT INTO stories (id, briefing_id, sector, original_title, original_url, content_snippet, source_name,
+                    headline, summary, key_facts, why_it_matters, what_to_watch, url_hash, title_hash, source_type, relevance_score)
+                 VALUES (?1, 1, 'tech', 't', 'u', ?2, 's', 'h', 's', '[]', 'w', '', ?1, ?1, ?3, ?4)",
+                rusqlite::params![id, content, kind, relevance],
+            ).unwrap();
+        };
+        add(1, Some(&format!("{teaser}\n\nArticle text: {teaser}")), "news", 10);
+        add(2, None, "news", 10);
+        add(3, Some(teaser), "financial", 9);
+        for id in 4..9 {
+            add(id, Some(&article), "news", 8);
+        }
+        add(9, Some(&article), "news", 7);
+        // The teasers do not use up any of the five places.
+        let ids: Vec<i64> = deep_summary_candidates(&conn, "2026-12-23").unwrap().iter().map(|c| c.0).collect();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(ids[0], 3);
+        assert!(ids[1..].iter().all(|id| (4..9).contains(id)), "{ids:?}");
     }
 }
