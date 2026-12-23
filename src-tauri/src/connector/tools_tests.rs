@@ -351,6 +351,63 @@ fn texts_written_for_the_owner_stay_out() {
     assert_eq!(found["stories"], json!([]), "nor can they be searched");
 }
 
+/// The same words are a hint at the owner or the news itself, depending on what the outlet
+/// published.
+#[test]
+fn a_detail_of_the_owner_is_kept_only_when_the_outlet_wrote_it() {
+    let shown = |sector: &str, published: &str, sentence: &str| {
+        let source = Source::new(sector, &[Some(published.to_string()), None]);
+        impersonal(&format!("It is out. {sentence}"), &source) != "It is out."
+    };
+    let beach = "For developers in Miami Beach or elsewhere, this indicates that tone matters.";
+    let power = "Electricity costs in high-demand regions like Miami Beach could easily erode the projected rental income.";
+    let nothing = "It contains no information relevant to artificial intelligence, e-commerce, or iOS development.";
+    let shops = "For founders building AI/ML applications and e\u{2011}commerce tools, this signals caution.";
+    let rivals = "Amazon competes with rivals like Shopify.";
+    let team = "Fans of Serie A will notice.";
+    for (sector, published, sentence) in [
+        ("ai", "Developers say I love you to AI agents", beach),
+        ("tech", "Superheat touts a prototype AI server", power),
+        ("italy", "Violenza sessuale, fermato un uomo", nothing),
+        ("tech", "Morning call sheet: tech selloff", shops),
+        ("ai", "Amazon to buy Decart", rivals),
+        ("miami", "Dolphins vs. Vikings", team),
+        ("miami", "County approves its budget", "For Miami-based entrepreneurs, AI analytics could follow."),
+        ("italy", "Meno voti", "This matters to companies founded by expats like our reader."),
+    ] {
+        assert!(!shown(sector, published, sentence), "{sentence}");
+    }
+    for (sector, published, sentence) in [
+        ("tech", "Data centers strain Miami's grid", power),
+        ("tech", "Florida power prices climb", power),
+        ("miami", "Power prices climb", power),
+        ("ai", "Amazon and Shopify race for AI", rivals),
+        ("italy", "Juventus 2-0 Napoli", team),
+        ("tech", "Serie A clubs buy cameras", team),
+        ("italy", "Pirlo to coach Italy", "Pirlo now coaches Inter Miami."),
+        ("ai", "A new model", "For developers building AI applications, this lowers costs."),
+        ("tech", "New App Store rules", "Developers of iOS apps must label AI images."),
+        ("miami", "County approves its budget", "Miami-Dade developers welcomed the vote."),
+    ] {
+        assert!(shown(sector, published, sentence), "{sentence}");
+    }
+}
+
+#[test]
+fn a_headline_written_for_the_owner_gives_way_to_the_outlets_title() {
+    let conn = test_db();
+    let mut s = TestStory::new("italy", "Irrelevant Crime Report: No Signal for Tech Founder");
+    s.key_facts = vec!["A man was arrested".into(), "Miami Beach is far away".into()];
+    let plain = TestStory::new("ai", "New Model: What You Need to Know");
+    let (_, ids) = seed_briefing(&conn, "2026-12-20", &[s, plain]);
+    conn.execute("UPDATE stories SET original_title = 'Arrestato un uomo nel Leccese'", []).unwrap();
+    let crime = ask(&conn, story_tool(), json!({ "id": ids[0] })).unwrap();
+    assert_eq!(crime["headline"], "Arrestato un uomo nel Leccese");
+    assert_eq!(crime["key_facts"], json!(["A man was arrested"]));
+    let model = ask(&conn, story_tool(), json!({ "id": ids[1] })).unwrap();
+    assert_eq!(model["headline"], "New Model: What You Need to Know");
+}
+
 #[test]
 fn a_short_word_is_a_word_and_not_a_beginning() {
     let conn = test_db();

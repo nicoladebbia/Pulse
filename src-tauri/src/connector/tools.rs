@@ -231,13 +231,54 @@ fn object(fields: Vec<(&str, Value)>) -> Value {
 }
 
 const STORY_COLUMNS: &str = "s.id, s.sector, COALESCE(NULLIF(s.headline, ''), s.original_title), s.summary,
-    s.key_facts, s.source_name, s.original_url, s.published_at, s.importance_score, s.created_at";
+    s.key_facts, s.source_name, s.original_url, s.published_at, s.importance_score, s.created_at,
+    s.original_title, s.content_snippet";
+
+/// What the outlet itself published about a story, as words. The AI knows the owner's profile
+/// (the reader's description in the fetcher's `claude/prompts.rs`), so a detail of that
+/// profile is news when it is in here and a hint at the owner when it is not.
+struct Source(Vec<String>);
+
+impl Source {
+    fn new(sector: &str, published: &[Option<String>]) -> Self {
+        let mut all: Vec<String> = published.iter().flatten().flat_map(|text| words(text)).collect();
+        // Every Miami story is about the city, and Serie A is everyday news in the Italian ones.
+        all.extend(words(match sector {
+            "miami" => "Miami",
+            "italy" => "Serie A",
+            _ => "",
+        }));
+        Source(all)
+    }
+
+    fn has(&self, phrase: &[&str]) -> bool {
+        has_phrase(&self.0, phrase)
+    }
+}
+
+fn has_phrase(words: &[String], phrase: &[&str]) -> bool {
+    words.windows(phrase.len()).any(|w| w == phrase)
+}
+
+/// The owner's lines of work that a text names: AI, online shops, phone apps.
+fn trades(words: &[String]) -> [bool; 3] {
+    let any = |phrases: &[&[&str]]| phrases.iter().any(|p| has_phrase(words, p));
+    [
+        any(&[&["ai"], &["machine", "learning"], &["artificial", "intelligence"], &["intelligenza", "artificiale"]]),
+        any(&[&["shopify"], &["ecommerce"], &["e", "commerce"]]),
+        any(&[&["ios"], &["mobile"]]),
+    ]
+}
 
 /// A sentence the briefing's AI wrote to the owner ("for your apps", "as a tech founder with
-/// Italian heritage") or for someone just like them, rather than about the news. The words
-/// are those of the reader's description in the fetcher's `claude/prompts.rs`.
-fn is_personal(sentence: &str) -> bool {
-    const PHRASES: [&[&str]; 7] = [
+/// Italian heritage") or for someone just like them, rather than about the news.
+fn is_personal(sentence: &str, source: &Source) -> bool {
+    let words = words(sentence);
+    words.iter().any(|w| ["you", "your", "yours", "yourself"].contains(&w.as_str())) || hints_at_owner(&words, source)
+}
+
+fn hints_at_owner(words: &[String], source: &Source) -> bool {
+    const ALWAYS: [&[&str]; 7] = [
         &["the", "reader"],
         &["italian", "heritage"],
         &["passion", "for", "serie"],
@@ -246,15 +287,46 @@ fn is_personal(sentence: &str) -> bool {
         &["a", "founder"],
         &["the", "founder", "building"],
     ];
-    let words = words(sentence);
-    let has = |word: &str| words.iter().any(|w| w == word);
-    ["you", "your", "yours", "yourself"].into_iter().any(has)
-        || (has("shopify") && has("ios"))
-        || PHRASES.iter().any(|p| words.windows(p.len()).any(|w| w == *p))
+    // Only when the outlet did not write them.
+    const UNLESS_PUBLISHED: [&[&str]; 8] = [
+        &["our", "reader"],
+        &["interest", "in", "serie"],
+        &["shopify"],
+        &["serie", "a"],
+        &["ai", "founder"],
+        &["miami", "founder"],
+        &["miami", "founders"],
+        &["miami", "based", "founder"],
+    ];
+    const PEOPLE: [&str; 8] = [
+        "founder",
+        "founders",
+        "entrepreneur",
+        "entrepreneurs",
+        "developer",
+        "developers",
+        "builder",
+        "builders",
+    ];
+    let has = |phrase: &[&str]| has_phrase(words, phrase);
+    let people = PEOPLE.iter().any(|p| has(&[p]));
+    let [ai, shops, phones] = trades(words);
+    let new_trade = trades(words).into_iter().zip(trades(&source.0)).any(|(named, published)| named && !published);
+    // The football club is not the city.
+    let miami = words.iter().enumerate().any(|(i, w)| w == "miami" && (i == 0 || words[i - 1] != "inter"));
+
+    ALWAYS.iter().any(|p| has(p))
+        || (has(&["shopify"]) && has(&["ios"]))
+        || UNLESS_PUBLISHED.iter().any(|p| has(p) && !source.has(p))
+        || (miami && !source.has(&["miami"]) && !source.has(&["florida"]))
+        || (new_trade
+            && ((shops && has(&["ios"]))
+                || (shops && (ai || phones) && (people || has(&["building"])))
+                || (miami && people)))
 }
 
 /// The text without its personal sentences, lines kept.
-fn impersonal(text: &str) -> String {
+fn impersonal(text: &str, source: &Source) -> String {
     let mut lines = vec![];
     for line in text.trim().lines() {
         let mut sentences: Vec<String> = vec![String::new()];
@@ -267,7 +339,7 @@ fn impersonal(text: &str) -> String {
                 last.push_str(part);
             }
         }
-        sentences.retain(|s| !is_personal(s));
+        sentences.retain(|s| !is_personal(s, source));
         lines.push(sentences.concat().trim().to_string());
     }
     lines.join("\n").trim().to_string()
@@ -276,11 +348,19 @@ fn impersonal(text: &str) -> String {
 /// `why_it_matters`, `what_to_watch` and the briefing's overview are not given: they are
 /// written for the owner and repeat what Pulse knows about them.
 fn story_view(r: &rusqlite::Row, whole: bool) -> rusqlite::Result<Value> {
-    let summary = impersonal(&r.get::<_, Option<String>>(3)?.unwrap_or_default());
+    let sector: String = r.get(1)?;
+    let original_title: Option<String> = r.get(10)?;
+    let source = Source::new(&sector, &[original_title.clone(), r.get(11)?, r.get(5)?, r.get(6)?]);
+    // "No Signal for Tech Founder": the outlet's own title instead. A "you" in a headline
+    // is any reader ("What You Need to Know"), not the owner.
+    let headline = r
+        .get::<_, Option<String>>(2)?
+        .map(|h| if hints_at_owner(&words(&h), &source) { original_title.unwrap_or_default() } else { h });
+    let summary = impersonal(&r.get::<_, Option<String>>(3)?.unwrap_or_default(), &source);
     let mut fields = vec![
         ("id", json!(r.get::<_, i64>(0)?)),
-        ("sector", json!(r.get::<_, String>(1)?)),
-        ("headline", json!(r.get::<_, Option<String>>(2)?)),
+        ("sector", json!(sector)),
+        ("headline", json!(headline)),
         ("summary", json!(if whole { summary } else { clip(&summary) })),
         ("outlet", json!(r.get::<_, Option<String>>(5)?)),
         ("url", json!(r.get::<_, Option<String>>(6)?)),
@@ -291,7 +371,7 @@ fn story_view(r: &rusqlite::Row, whole: bool) -> rusqlite::Result<Value> {
     if whole {
         let facts = r.get::<_, Option<String>>(4)?.unwrap_or_default();
         let facts: Vec<String> = serde_json::from_str(&facts).unwrap_or_default();
-        fields.push(("key_facts", json!(facts.into_iter().filter(|f| !is_personal(f)).collect::<Vec<_>>())));
+        fields.push(("key_facts", json!(facts.into_iter().filter(|f| !is_personal(f, &source)).collect::<Vec<_>>())));
     }
     Ok(object(fields))
 }
