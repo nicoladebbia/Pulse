@@ -1,0 +1,13 @@
+stored change rebuilt from the views, by days of lag: {0: 0.216, 1: 0.96, 2: 0.249, 3: 0.128} -> lag 1
+1214 rows; search value reproduced 98.8%, buy-grade flag 100.0%
+current  : 69 episodes, 58 measured, mean +2.33%, beat the market 35/58, t +1.90
+corrected: 60 episodes, 49 measured, mean +0.62%, beat the market 28/49, t +0.37
+only in current: 21 episodes, 16 measured, mean +0.61%, beat the market 8/16, t +0.26
+    BBAAY 2026-09-01 n/a, BRC 2026-09-10 -2.7%, EBAY 2026-09-22 +4.1%, FDX 2026-09-16 -2.9%, FLYW 2026-09-07 -5.3%, LION 2026-09-19 +7.4%, MMXGY 2026-10-25 n/a, MRK 2026-10-24 +0.7%, MVIS 2026-08-31 -13.5%, NAVN 2026-09-27 +25.4%, PFSI 2026-09-16 -5.1%, PSKY 2026-10-07 n/a, SCE-PG 2026-09-06 n/a, SNOW 2026-09-04 +3.1%, SPACE 2026-10-17 n/a, TAK 2026-09-05 +4.8%, TENB 2026-09-03 +6.4%, TONX 2026-08-27 -6.0%, TSM 2026-09-14 +11.2%, VZ 2026-09-14 -7.6%, WFRD 2026-09-01 -10.2%
+only in corrected: 12 episodes, 7 measured, mean -10.21%, beat the market 1/7, t -1.33
+    AMZN 2026-08-31 -2.4%, AMZN 2026-10-12 -2.6%, CRWD 2026-11-24 +16.8%, EA 2026-10-22 n/a, GRABW 2026-09-14 -47.9%, HOOD 2026-09-04 n/a, HUBS 2026-11-17 -9.2%, META 2026-10-22 -3.4%, MS-PL 2026-09-19 n/a, PATH 2026-09-03 -22.8%, QCOM 2026-10-06 n/a, VAL 2026-08-30 n/a
+PASS replay reproduces the stored values
+PASS 10+ measured episodes
+FAIL mean no more than 0.5 points lower
+PASS at most 25% more episodes
+RESULT: FAIL

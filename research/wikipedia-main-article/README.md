@@ -24,5 +24,20 @@ All four must hold. Otherwise the change is not made.
 ## Correction before any return was seen
 The first run measured 0 of its episodes: the method asked for $10M+ traded, and `entity_prices` stores no volumes. It also stores rows for days the market was closed, which would have counted as bars. The volume filter was dropped and closed days are skipped. The pass mark above was not changed.
 
+## Result: FAIL, the change was not made
+| | episodes | measured | mean 10-day excess | beat the market |
+|---|---|---|---|---|
+| current pages | 69 | 58 | +2.33% (t 1.90) | 35 of 58 |
+| corrected pages | 60 | 49 | +0.62% (t 0.37) | 28 of 49 |
+
+Marks 1, 2 and 4 hold (98.8% and 100% reproduced, 49 measured, fewer episodes). Mark 3 does not: the corrected set is 1.71 points lower, and 0.5 was allowed. Full output: `result.txt`.
+
+What it does and does not say (looked at afterwards, it changes nothing above):
+- The gap comes from few signals: 16 measured ones found only with the current pages (+0.61% on average) and 7 found only with the corrected ones (-10.21%). One of the 7, a warrant (`GRABW`), lost 47.9%. Without it the corrected mean is about +1.6%, still more than 0.5 points short.
+- Neither set's result is statistically different from zero, and it covers four months. This does not show that wrong pages predict better; it shows that the correction could not be cleared as harmless.
+- The pages read today are still wrong for some companies, so the figures on the cards stay wrong until the search signal is corrected or switched off.
+
+`not-applied.patch` holds the drafted fix with its unit tests (`git apply` from the repo root). It compiled and passed them in a scratch copy; it was never run against the live sites.
+
 ## Run
 `python3 replay.py names <db>`, then `views` and `moves` (they talk to different sites and can run side by side), then `run <db>`. Answers are cached in `cache/`, which is not committed. Standard library only.
