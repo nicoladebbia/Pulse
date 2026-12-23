@@ -16,8 +16,8 @@
 //! House trades stay out of `stories`, which the signals are computed from.
 //!
 //! Every wake of the `daily` mode calls `refresh_if_stale`, which works at most
-//! every `REFRESH_HOURS`. `PULSE_LINE_UPS=off` switches it off. A failed reading
-//! keeps the previous one.
+//! every `REFRESH_HOURS`. `PULSE_LINE_UPS=off` switches it off. When the House or a
+//! contract search does not answer, what was read before is used in its place.
 
 use crate::house_trades;
 use chrono::{NaiveDate, NaiveDateTime};
@@ -102,10 +102,11 @@ fn form4s(conn: &Connection, since: NaiveDate, today: NaiveDate) -> rusqlite::Re
             "officer".into()
         } else if flag("is_director") {
             "director".into()
-        } else if flag("is_ten_percent_owner") {
-            "owner of 10% or more".into()
         } else {
-            String::new()
+            // Forms are stored under the ticker they were looked up by. A firm that
+            // only owns 10% of another files too, under its own ticker: those would
+            // show its investment as a purchase of its own shares.
+            continue;
         };
         out.push(Form4 {
             ticker,
@@ -152,6 +153,7 @@ fn politician_buys(conn: &Connection, since: NaiveDate, today: NaiveDate) -> rus
         "SELECT t.ticker, t.side, t.traded, t.amount_low, t.amount_high, f.member, f.district, f.filed, f.url
          FROM house_trades t JOIN house_filings f ON f.doc_id = t.doc_id
          WHERE f.filed BETWEEN ?1 AND ?3 AND t.traded BETWEEN ?2 AND ?3 AND t.side IN ('P', 'S')
+           AND julianday(f.filed) - julianday(t.traded) <= ?4
            AND NOT EXISTS (
                SELECT 1 FROM house_trades t2 JOIN house_filings f2 ON f2.doc_id = t2.doc_id
                WHERE f2.member = f.member AND f2.district = f.district AND t2.ticker = t.ticker AND t2.traded = t.traded
@@ -159,7 +161,7 @@ fn politician_buys(conn: &Connection, since: NaiveDate, today: NaiveDate) -> rus
          ORDER BY f.filed DESC, t.traded DESC, t.amount_low DESC, t.doc_id, t.seq",
     )?;
     let oldest_trade = since - chrono::Duration::days(REPORT_DAYS);
-    let mut rows = stmt.query(params![since.to_string(), oldest_trade.to_string(), today.to_string()])?;
+    let mut rows = stmt.query(params![since.to_string(), oldest_trade.to_string(), today.to_string(), REPORT_DAYS])?;
     let mut newest: HashMap<String, PoliticianBuys> = HashMap::new();
     let mut people: HashMap<(String, String), HashSet<(String, String)>> = HashMap::new();
     while let Some(r) = rows.next()? {
@@ -222,10 +224,11 @@ fn parse_awards(body: &Value, since: NaiveDate, today: NaiveDate) -> anyhow::Res
         .collect())
 }
 
-fn summarize(awards: &[Award]) -> Option<NewContracts> {
+fn summarize(awards: &[Award], more: bool) -> Option<NewContracts> {
     let top = awards.iter().max_by(|a, b| a.dollars.partial_cmp(&b.dollars).unwrap_or(std::cmp::Ordering::Equal))?;
     Some(NewContracts {
         count: awards.len(),
+        more,
         dollars: top.dollars,
         agency: top.agency.clone(),
         recipient: top.recipient.clone(),
@@ -274,12 +277,15 @@ async fn new_contracts(
 
     let mut ours: HashMap<String, bool> = HashMap::new();
     let mut lookups = 0;
+    let mut more = body["page_metadata"]["hasNext"] == true;
     for a in &awards {
         if ours.contains_key(&a.recipient) {
             continue;
         }
         let mut proven = companies.belongs(-1, &a.recipient, ticker);
-        if !proven && lookups < MAX_LOOKUPS {
+        if !proven && lookups >= MAX_LOOKUPS {
+            more = true;
+        } else if !proven {
             lookups += 1;
             tokio::time::sleep(CALL_GAP).await;
             *calls += 1;
@@ -290,7 +296,7 @@ async fn new_contracts(
         ours.insert(a.recipient.clone(), proven);
     }
     awards.retain(|a| ours.get(&a.recipient) == Some(&true));
-    Ok(summarize(&awards))
+    Ok(summarize(&awards, more))
 }
 
 /// The company's name on file for a ticker: from the SEC's own list when it is
@@ -319,6 +325,14 @@ pub fn store(conn: &Connection, items: &[LineUp], now: NaiveDateTime) -> anyhow:
         params![day.to_string(), now.format(STAMP).to_string(), serde_json::to_string(items)?],
     )?;
     Ok(())
+}
+
+/// The contracts of the last stored list that are still recent enough, by ticker.
+fn known_contracts(conn: &Connection, since: NaiveDate) -> HashMap<String, NewContracts> {
+    let items: Option<String> =
+        conn.query_row("SELECT items FROM stock_line_ups ORDER BY day DESC LIMIT 1", [], |r| r.get(0)).ok();
+    let items: Vec<LineUp> = items.and_then(|i| serde_json::from_str(&i).ok()).unwrap_or_default();
+    items.into_iter().filter(|i| i.contracts.signed >= since.to_string()).map(|i| (i.ticker, i.contracts)).collect()
 }
 
 fn fresh(conn: &Connection, now: NaiveDateTime) -> bool {
@@ -365,7 +379,17 @@ pub async fn refresh(db_path: &std::path::Path, force: bool) -> anyhow::Result<O
     let deadline = tokio::time::Instant::now() + BUDGET;
     let house = house_trades::update(&conn, &client, since, today, deadline, &mut calls).await;
     crate::db::log_fetch_calls(&conn, "house_clerk", "line_ups", calls);
-    let house = house?;
+    let house = match house {
+        Ok(update) => update,
+        Err(e) => {
+            let stored: i64 = conn.query_row("SELECT COUNT(*) FROM house_filings", [], |r| r.get(0))?;
+            if stored == 0 {
+                return Err(e);
+            }
+            tracing::warn!("Line-ups: no new House reports, using those already read: {e:#}");
+            Default::default()
+        }
+    };
 
     let politicians = politician_buys(&conn, since, today)?;
     let mut both: Vec<(String, InsiderBuys, String, PoliticianBuys)> = insider_buys(&form4s(&conn, since, today)?)
@@ -380,27 +404,30 @@ pub async fn refresh(db_path: &std::path::Path, force: bool) -> anyhow::Result<O
     let mut calls = 0;
     let deadline = tokio::time::Instant::now() + BUDGET;
     let checked = both.len();
-    let found = tokio::time::timeout_at(deadline, async {
-        let mut companies = Companies::new(&conn);
-        let mut items = Vec::new();
-        for (ticker, insiders, on_forms, politicians) in both {
-            let Some(company) = company_name(&conn, &mut companies, &ticker, &on_forms) else { continue };
-            if calls > 0 {
-                tokio::time::sleep(CALL_GAP).await;
-            }
-            let contracts = new_contracts(&client, &mut companies, &ticker, &company, since, today, &mut calls)
-                .await
-                .map_err(|e| e.context(format!("contracts of {ticker}")))?;
-            if let Some(contracts) = contracts {
-                let latest = [&insiders.filed, &politicians.filed, &contracts.signed].into_iter().max().cloned().unwrap_or_default();
-                items.push(LineUp { ticker, company, latest, insiders, politicians, contracts });
-            }
+    let known = known_contracts(&conn, since);
+    let mut companies = Companies::new(&conn);
+    let mut items = Vec::new();
+    for (ticker, insiders, on_forms, politicians) in both {
+        let Some(company) = company_name(&conn, &mut companies, &ticker, &on_forms) else { continue };
+        if calls > 0 {
+            tokio::time::sleep(CALL_GAP).await;
         }
-        anyhow::Ok(items)
-    })
-    .await;
+        let search = new_contracts(&client, &mut companies, &ticker, &company, since, today, &mut calls);
+        let answer = match tokio::time::timeout_at(deadline, search).await {
+            Ok(answer) => answer,
+            Err(_) => Err(anyhow::anyhow!("no time left ({} seconds for all)", BUDGET.as_secs())),
+        };
+        // One company that cannot be asked must not cost the others.
+        let contracts = answer.unwrap_or_else(|e| {
+            tracing::warn!("Line-ups: contracts of {ticker} not read, using the last known: {e:#}");
+            known.get(&ticker).cloned()
+        });
+        if let Some(contracts) = contracts {
+            let latest = [&insiders.filed, &politicians.filed, &contracts.signed].into_iter().max().cloned().unwrap_or_default();
+            items.push(LineUp { ticker, company, latest, insiders, politicians, contracts });
+        }
+    }
     crate::db::log_fetch_calls(&conn, "usaspending", "line_ups", calls);
-    let mut items = found.map_err(|_| anyhow::anyhow!("the contract search took longer than {} seconds", BUDGET.as_secs()))??;
     sort(&mut items);
     store(&conn, &items, now)?;
     tracing::info!(
@@ -466,6 +493,14 @@ mod tests {
         form4(&conn, "Plan Co", ("PLAN", "Staff One", "P", 4_000.0, "2026-12-02", "b1"));
         form4(&conn, "Old Co", ("OLD", "Doe Jane", "P", 90_000.0, "2026-08-02", "c1"));
         form4(&conn, "Fund Holdings Inc", ("FUND", "FUND HOLDINGS LLC", "P", 9e6, "2026-12-02", "d1"));
+        // Owns 10% of some other firm: whose shares it bought is not stored.
+        form4(&conn, "Parent Inc", ("PRNT", "Subsidiary Ltd", "P", 9e6, "2026-12-02", "e1"));
+        conn.execute(
+            "UPDATE stories SET financial_metadata = json_set(financial_metadata, '$.is_director', json('false'),
+                '$.is_ten_percent_owner', json('true')) WHERE financial_metadata LIKE '%PRNT%'",
+            [],
+        )
+        .unwrap();
         let got = buys(&conn);
         assert_eq!(got.keys().collect::<Vec<_>>(), vec!["ACME"]);
         let (acme, name) = &got["ACME"];
@@ -495,7 +530,7 @@ mod tests {
         house(&conn, "1", "Ann A", "2026-10-10", &[("ACME", "P", "2026-10-01", 1001.0), ("ACME", "P", "2026-10-02", 1001.0)]);
         house(&conn, "2", "Bob B", "2026-12-10", &[("ACME", "P", "2026-12-01", 15001.0), ("ACME", "S", "2026-12-02", 1001.0)]);
         // Bought long before it was reported, reported too long ago, only sold.
-        house(&conn, "3", "Cat C", "2026-12-11", &[("LATE", "P", "2025-01-21", 1001.0)]);
+        house(&conn, "3", "Cat C", "2026-12-11", &[("LATE", "P", "2026-09-01", 1001.0)]);
         house(&conn, "4", "Dan D", "2026-08-11", &[("OLD", "P", "2026-08-01", 1001.0)]);
         house(&conn, "5", "Eve E", "2026-12-11", &[("SOLD", "S", "2026-12-01", 1001.0)]);
         let got = politician_buys(&conn, d(SINCE), d(TODAY)).unwrap();
@@ -511,6 +546,9 @@ mod tests {
         house(&conn, "1", "Ann A", "2026-10-10", &[("ACME", "P", "2026-10-01", 1001.0)]);
         house(&conn, "2", "Ann A", "2026-10-20", &[("ACME", "S", "2026-10-01", 1001.0)]);
         assert!(politician_buys(&conn, d(SINCE), d(TODAY)).unwrap().is_empty(), "it was a sale after all");
+        house(&conn, "3", "Bob B", "2026-10-10", &[("TOOK", "P", "2026-10-01", 1001.0)]);
+        house(&conn, "4", "Bob B", "2026-10-20", &[("TOOK", "D", "2026-10-01", 1001.0)]);
+        assert!(politician_buys(&conn, d(SINCE), d(TODAY)).unwrap().is_empty(), "the member took it back");
     }
 
     #[test]
@@ -528,10 +566,10 @@ mod tests {
             award("../../x", 9e6, json!("2026-11-01")),
         ]});
         let awards = parse_awards(&body, d(SINCE), d(TODAY)).unwrap();
-        let got = summarize(&awards).unwrap();
+        let got = summarize(&awards, false).unwrap();
         assert_eq!((got.count, got.dollars, got.signed.as_str()), (2, 5e6, "2026-11-01"));
         assert_eq!(got.url, "https://www.usaspending.gov/award/CONT_AWD_2");
-        assert_eq!(summarize(&[]), None);
+        assert_eq!(summarize(&[], false), None);
         assert!(parse_awards(&json!({ "detail": "busy" }), d(SINCE), d(TODAY)).is_err());
     }
 
@@ -545,12 +583,14 @@ mod tests {
             "insiders": { "buyers": 1, "sellers": 0, "dollars": 5e4, "name": "Doe Jane", "role": "", "filed": "2026-11-02" },
             "politicians": { "buyers": 1, "sellers": 0, "name": "Bob B", "district": "NJ07", "filed": "2026-12-10",
                 "traded": "2026-12-01", "amount_low": 1001.0, "amount_high": null, "url": "u" },
-            "contracts": { "count": 1, "dollars": 2e6, "agency": "Energy", "recipient": "ACME", "signed": "2026-10-01", "url": "u" },
+            "contracts": { "count": 1, "more": false, "dollars": 2e6, "agency": "Energy", "recipient": "ACME", "signed": "2026-10-01", "url": "u" },
         }))
         .unwrap();
         store(&conn, std::slice::from_ref(&item), at("2026-12-22T08:00:00")).unwrap();
         assert!(fresh(&conn, at("2026-12-22T10:59:00")));
         assert!(!fresh(&conn, at("2026-12-22T11:00:00")));
+        assert_eq!(known_contracts(&conn, d(SINCE)).get("ACME"), Some(&item.contracts));
+        assert!(known_contracts(&conn, d("2026-10-02")).is_empty(), "signed too long ago by now");
         store(&conn, &[], at("2026-12-22T11:00:00")).unwrap();
         let items: String = conn.query_row("SELECT items FROM stock_line_ups", [], |r| r.get(0)).unwrap();
         assert_eq!(items, "[]");

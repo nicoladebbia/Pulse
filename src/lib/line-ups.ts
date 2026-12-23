@@ -46,12 +46,12 @@ export interface Leg {
 /** The three records of a line-up, ready to print. */
 export function legs(item: LineUp): Leg[] {
 	const { insiders: i, politicians: p, contracts: c } = item;
-	const role = i.role ? `, ${i.role}` : '';
+	const role = i.role ? ` (${i.role})` : '';
 	return [
 		{
 			title: 'Insiders bought',
 			headline: dollars(i.dollars),
-			detail: `${i.name}${role}${others(i.buyers - 1, 'other', 'others')}. Filed ${shortDay(i.filed)}.`,
+			detail: `${i.name}${role}${others(i.buyers - 1, 'other', 'others')}. ${i.buyers > 1 ? 'Last filed' : 'Filed'} ${shortDay(i.filed)}.`,
 			against: i.sellers > 0 ? `${i.sellers} ${i.sellers === 1 ? 'insider' : 'insiders'} sold in the same time` : '',
 			url: null,
 			link: ''
@@ -65,7 +65,7 @@ export function legs(item: LineUp): Leg[] {
 			link: 'Open the report'
 		},
 		{
-			title: c.count > 1 ? `${c.count} new federal contracts` : 'New federal contract',
+			title: c.count > 1 ? `${c.more ? 'At least ' : ''}${c.count} new federal contracts` : 'New federal contract',
 			headline: `${dollars(c.dollars)}${c.count > 1 ? ' largest' : ''}`,
 			detail: `${c.agency}, with ${c.recipient}. Signed ${shortDay(c.signed)}.`,
 			against: '',

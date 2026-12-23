@@ -40,7 +40,7 @@
 		{/each}
 		<p class="px-4 py-2.5 text-[11px] leading-relaxed text-text-muted">
 			A House report can cover a spouse's or an adviser's trade and comes up to 45 days late. Senators and reports filed
-			on paper are not covered. Three records agreeing is a reason to look, not a tested signal; Pulse does not trade on it.
+			on paper are not covered. For insiders, Pulse reads the first trade on each form. Three records agreeing is a reason to look, not a tested signal; Pulse does not trade on it.
 		</p>
 	</div>
 </div>

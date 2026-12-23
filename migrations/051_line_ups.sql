@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS house_filings (
 CREATE INDEX IF NOT EXISTS idx_house_filings_filed ON house_filings(filed);
 
 -- The stock trades in those reports. The law asks for a range, not an amount.
---   side         'P' bought, 'S' sold (all or part), 'E' exchanged
+--   side         'P' bought, 'S' sold (all or part), 'E' exchanged,
+--                'D' taken back by the member (cancels the trade reported earlier)
 --   amount_high  NULL when the report gives no upper end
 CREATE TABLE IF NOT EXISTS house_trades (
     doc_id      TEXT    NOT NULL REFERENCES house_filings(doc_id) ON DELETE CASCADE,

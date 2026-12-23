@@ -52,7 +52,7 @@ mod tests {
         "insiders":{"buyers":2,"sellers":0,"dollars":140000.0,"name":"Roe Rick","role":"director","filed":"2026-11-02"},
         "politicians":{"buyers":1,"sellers":1,"name":"Bob B","district":"NJ07","filed":"2026-12-10","traded":"2026-12-01",
             "amount_low":50000000.0,"amount_high":null,"url":"u"},
-        "contracts":{"count":1,"dollars":2000000.0,"agency":"Energy","recipient":"ACME LLC","signed":"2026-10-01","url":"u"}}]"#;
+        "contracts":{"count":1,"more":false,"dollars":2000000.0,"agency":"Energy","recipient":"ACME LLC","signed":"2026-10-01","url":"u"}}]"#;
 
     fn add(conn: &Connection, day: &str, items: &str) {
         conn.execute("INSERT INTO stock_line_ups VALUES (?1, ?1 || 'T08:00:00', ?2)", [day, items]).unwrap();

@@ -23,11 +23,13 @@ describe('line-ups', () => {
 		const item = buildMockLineUps().items[0];
 		item.insiders.filed = '2026-10-28';
 		const [insiders, house, contracts] = legs(item);
-		expect(insiders.detail).toBe('Doe Jane, Chair and CEO and 1 other. Filed Oct 28.');
+		expect(insiders.detail).toBe('Doe Jane (Chair and CEO) and 1 other. Last filed Oct 28.');
 		expect(insiders.against).toBe('1 insider sold in the same time');
 		expect(house.detail).toMatch(/^Rep\. Alex Example \(CA99\)\. Traded /);
 		expect(house.against).toBe('2 members reported selling');
 		expect([contracts.title, contracts.headline, contracts.against]).toEqual(['13 new federal contracts', '$84.1M largest', '']);
+		item.contracts.more = true;
+		expect(legs(item)[2].title).toBe('At least 13 new federal contracts');
 		item.contracts.count = 1;
 		item.insiders.sellers = 0;
 		expect(legs(item)[2].title).toBe('New federal contract');

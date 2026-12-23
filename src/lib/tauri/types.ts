@@ -1237,7 +1237,8 @@ export interface LineUp {
 		buyers: number; sellers: number; name: string; district: string; filed: string; traded: string;
 		amount_low: number; amount_high: number | null; url: string;
 	};
-	contracts: { count: number; dollars: number; agency: string; recipient: string; signed: string; url: string };
+	/** `more`: there may be others, not every search result was read. */
+	contracts: { count: number; more: boolean; dollars: number; agency: string; recipient: string; signed: string; url: string };
 }
 
 export interface LineUps {

@@ -190,25 +190,26 @@ fn show(o: &Object, encoding: &Encoding, out: &mut String) {
 /// the end of a page (about 1 in 150) does not match and is missed, never misread.
 static ROW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\(([A-Z][A-Z0-9./-]{0,7})\)\s*\[ST\]\s*([PSE])(?:\s*\(partial\))?\s*(\d{2}/\d{2}/\d{4})\s*\d{2}/\d{2}/\d{4}\s*(?:Over\s*)?\$([\d,]+)(?:\s*-\s*\$([\d,]+))?",
+        r"\(([A-Z][A-Z0-9./-]{0,7})\)\s*\[ST\]\s*([PSE])(?:\s*\(partial\))?\s*(\d{2}/\d{2}/\d{4})\s*\d{2}/\d{2}/\d{4}\s*(?:Over\s*\$([\d,]+)|\$([\d,]+)\s*-\s*\$([\d,]+))",
     )
     .expect("valid pattern")
 });
-/// The report's own note under a trade ("Filing Status: Deleted").
+/// The report's own note under a trade ("Filing Status: Deleted"). Such a row is kept
+/// as side 'D', so that it takes back the same trade in the member's earlier report.
 static DELETED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^.{0,40}?F\s*S\s*:\s*Delet").expect("valid pattern"));
 
 pub fn parse_trades(text: &str) -> Vec<Trade> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let dollars = |m: regex::Match| m.as_str().replace(',', "").parse::<f64>().ok();
     ROW.captures_iter(&text)
-        .filter(|c| !DELETED.is_match(&text[c.get(0).map_or(0, |m| m.end())..]))
         .filter_map(|c| {
+            let deleted = DELETED.is_match(&text[c.get(0).map_or(0, |m| m.end())..]);
             Some(Trade {
                 ticker: c[1].replace(['.', '/'], "-"),
-                side: c[2].chars().next()?,
+                side: if deleted { 'D' } else { c[2].chars().next()? },
                 traded: us_date(&c[3])?,
-                amount_low: c.get(4).and_then(dollars)?,
-                amount_high: c.get(5).and_then(dollars),
+                amount_low: c.get(4).or(c.get(5)).and_then(dollars)?,
+                amount_high: c.get(6).and_then(dollars),
             })
         })
         .collect()
@@ -358,7 +359,8 @@ mod tests {
             Apple Inc. (AAPL) [OP] P 11/12/2026 12/02/2026 $1,001 - $15,000 F S : New
             US Treasury Note [GS] P 11/12/2026 12/02/2026 $1,001 - $15,000 F S : New
             Big One (BIG) [ST] P 11/13/2026 12/02/2026 Over $50,000,000 F S : New
-            Mistake Co (OOPS) [ST] P 11/13/2026 12/02/2026 $1,001 - $15,000 F S : Deleted";
+            Mistake Co (OOPS) [ST] P 11/13/2026 12/02/2026 $1,001 - $15,000 F S : Deleted
+            Cut Range (CUT) [ST] P 11/13/2026 12/02/2026 $1,001 - ID Owner Asset";
         let t = |ticker: &str, side, day, low, high| Trade { ticker: ticker.into(), side, traded: d(day), amount_low: low, amount_high: high };
         assert_eq!(
             parse_trades(text),
@@ -366,6 +368,7 @@ mod tests {
                 t("AKAM", 'P', "2026-11-25", 1001.0, Some(15000.0)),
                 t("BRK-B", 'S', "2026-11-12", 50001.0, Some(100000.0)),
                 t("BIG", 'P', "2026-11-13", 50000000.0, None),
+                t("OOPS", 'D', "2026-11-13", 1001.0, Some(15000.0)),
             ]
         );
     }

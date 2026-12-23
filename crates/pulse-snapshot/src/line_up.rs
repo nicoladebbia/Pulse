@@ -50,6 +50,8 @@ pub struct PoliticianBuys {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewContracts {
     pub count: usize,
+    /// There may be more: not every search result was looked at.
+    pub more: bool,
     /// The largest: dollars committed so far, who pays, who signed it and when.
     pub dollars: f64,
     pub agency: String,

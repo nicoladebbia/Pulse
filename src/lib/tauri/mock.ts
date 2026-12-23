@@ -751,7 +751,7 @@ export function buildMockLineUps(): LineUps {
 					amount_low: 1001, amount_high: 15000, url: 'https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/2026/10000001.pdf'
 				},
 				contracts: {
-					count: 13, dollars: 84066254, agency: 'Department of Education', recipient: 'NORTHWIND FEDERAL SERVICES LLC',
+					count: 13, more: false, dollars: 84066254, agency: 'Department of Education', recipient: 'NORTHWIND FEDERAL SERVICES LLC',
 					signed: mockDay(-60), url: 'https://www.usaspending.gov/award/CONT_AWD_EXAMPLE_1'
 				}
 			}
