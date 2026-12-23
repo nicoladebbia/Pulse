@@ -150,28 +150,41 @@ pub struct Companies<'a> {
     conn: &'a Connection,
     filed: OnceCell<Vec<Filed>>,
     known: HashMap<String, Known>,
+    /// Answers already given, by entity, name and ticker: a year of filings asks for the same
+    /// company again and again, and each proof reads every SEC name.
+    answers: HashMap<(i64, String, String), bool>,
 }
 
 impl<'a> Companies<'a> {
     pub fn new(conn: &'a Connection) -> Self {
-        Self { conn, filed: OnceCell::new(), known: HashMap::new() }
+        Self { conn, filed: OnceCell::new(), known: HashMap::new(), answers: HashMap::new() }
     }
 
     /// True only when there is proof that entity `id`, called `name`, is the company behind
     /// `ticker`. A failed lookup counts as no proof.
     pub fn belongs(&mut self, id: i64, name: &str, ticker: &str) -> bool {
-        let ticker = norm_ticker(ticker);
-        if names_another_ticker(name, &ticker) {
+        let key = (id, name.to_string(), norm_ticker(ticker));
+        if let Some(&answer) = self.answers.get(&key) {
+            return answer;
+        }
+        let answer = self.prove(id, name, &key.2);
+        self.answers.insert(key, answer);
+        answer
+    }
+
+    /// `belongs` for a ticker already in its normal form, worked out from the start.
+    fn prove(&mut self, id: i64, name: &str, ticker: &str) -> bool {
+        if names_another_ticker(name, ticker) {
             return false;
         }
-        if brackets(name).into_iter().any(|(b, sec_form)| sec_form && ticker_list(b).contains(&ticker)) {
+        if brackets(name).into_iter().any(|(b, sec_form)| sec_form && ticker_list(b).iter().any(|t| t == ticker)) {
             return true;
         }
         let conn = self.conn;
         let known = self
             .known
-            .entry(ticker.clone())
-            .or_insert_with(|| load_known(conn, &ticker).unwrap_or_default());
+            .entry(ticker.to_string())
+            .or_insert_with(|| load_known(conn, ticker).unwrap_or_default());
         if let Some(cik) = cik_in(name) {
             return known.ciks.contains(&cik);
         }
@@ -183,17 +196,17 @@ impl<'a> Companies<'a> {
             return false;
         }
         let filed = self.filed.get_or_init(|| load_filed(conn).unwrap_or_default());
-        let (own, others): (Vec<&Filed>, Vec<&Filed>) = filed.iter().partition(|f| {
-            f.tickers.contains(&ticker) || f.cik.as_ref().is_some_and(|c| known.ciks.contains(c))
+        let own = filed.iter().filter(|f| {
+            f.tickers.iter().any(|t| t == ticker) || f.cik.as_ref().is_some_and(|c| known.ciks.contains(c))
         });
-        let names: Vec<&Vec<String>> = own.iter().map(|f| &f.words).chain(&known.sec_names).collect();
+        let names: Vec<&Vec<String>> = own.map(|f| &f.words).chain(&known.sec_names).collect();
         if names.contains(&&words) {
             return true;
         }
         // A short name ("Caterpillar", "Palantir") is fine when it starts this company's name
         // and no other company's: "BlackRock" alone is not BlackRock TCP Capital.
         names.iter().any(|n| n.starts_with(&words))
-            && !others.iter().any(|f| f.words.starts_with(&words) && !names.contains(&&f.words))
+            && !filed.iter().any(|f| f.words.starts_with(&words) && !names.contains(&&f.words))
     }
 }
 
@@ -344,6 +357,24 @@ mod tests {
         assert_eq!(short_name("Trust Co"), "Trust", "never cut to nothing");
         assert_eq!(plain_name("Rivian Automotive, Inc. / DE  (RIVN)"), "Rivian Automotive, Inc.");
         assert_eq!(plain_name("Accenture plc  (ACN)  (CIK 0001467373)"), "Accenture plc");
+    }
+
+    #[test]
+    fn an_answer_is_kept_for_its_own_entity_name_and_ticker_only() {
+        let conn = db(
+            &[(1, "Gartner"), (2, "GARTNER INC  (CIK 0000749251)"), (3, "Big Blue")],
+            &[(1, "IT", "749251", 0.6), (3, "IBM", "", 0.9)],
+        );
+        let mut c = Companies::new(&conn);
+        for _ in 0..2 {
+            assert!(c.belongs(1, "Gartner", "IT"));
+            assert!(c.belongs(1, "Gartner", " it "), "the same ticker, written differently");
+            assert!(!c.belongs(1, "Gartner", "IBM"), "another ticker");
+            assert!(!c.belongs(1, "Big Blue", "IT"), "another name");
+            assert!(c.belongs(3, "Big Blue", "IBM"));
+            assert!(!c.belongs(-1, "Big Blue", "IBM"), "another entity, not the trusted one");
+        }
+        assert_eq!(c.answers.len(), 5, "each question is worked out once");
     }
 
     #[test]
