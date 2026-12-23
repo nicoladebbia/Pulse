@@ -185,12 +185,13 @@ fn show(o: &Object, encoding: &Encoding, out: &mut String) {
 }
 
 /// "Akamai Technologies, Inc. - Common Stock (AKAM) [ST] P 11/25/2026 12/02/2026
-/// $1,001 - $15,000": ticker, side, day of the trade and the range. [ST] is stock;
-/// options, bonds and funds have other codes and are left out. A trade cut in two by
+/// $1,001 - $15,000": ticker, side, day of the trade and the range. [ST] is stock.
+/// A few reports give the exact amount, with cents, and a range cut off is not one.
+/// Options, bonds and funds have other codes and are left out. A trade cut in two by
 /// the end of a page (about 1 in 150) does not match and is missed, never misread.
 static ROW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"\(([A-Z][A-Z0-9./-]{0,7})\)\s*\[ST\]\s*([PSE])(?:\s*\(partial\))?\s*(\d{2}/\d{2}/\d{4})\s*\d{2}/\d{2}/\d{4}\s*(?:Over\s*\$([\d,]+)|\$([\d,]+)\s*-\s*\$([\d,]+))",
+        r"\(([A-Z][A-Z0-9./-]{0,7})\)\s*\[ST\]\s*([PSE])(?:\s*\(partial\))?\s*(\d{2}/\d{2}/\d{4})\s*\d{2}/\d{2}/\d{4}\s*(?:Over\s*\$([\d,]+)|\$([\d,]+)\s*-\s*\$([\d,]+)|\$([\d,]+\.\d{2}))",
     )
     .expect("valid pattern")
 });
@@ -208,8 +209,8 @@ pub fn parse_trades(text: &str) -> Vec<Trade> {
                 ticker: c[1].replace(['.', '/'], "-"),
                 side: if deleted { 'D' } else { c[2].chars().next()? },
                 traded: us_date(&c[3])?,
-                amount_low: c.get(4).or(c.get(5)).and_then(dollars)?,
-                amount_high: c.get(6).and_then(dollars),
+                amount_low: c.get(4).or(c.get(5)).or(c.get(7)).and_then(dollars)?,
+                amount_high: c.get(6).or(c.get(7)).and_then(dollars),
             })
         })
         .collect()
@@ -360,6 +361,7 @@ mod tests {
             US Treasury Note [GS] P 11/12/2026 12/02/2026 $1,001 - $15,000 F S : New
             Big One (BIG) [ST] P 11/13/2026 12/02/2026 Over $50,000,000 F S : New
             Mistake Co (OOPS) [ST] P 11/13/2026 12/02/2026 $1,001 - $15,000 F S : Deleted
+            Small Co (TINY) [ST] S 10/21/2026 10/21/2026 $344.99 F S : New
             Cut Range (CUT) [ST] P 11/13/2026 12/02/2026 $1,001 - ID Owner Asset";
         let t = |ticker: &str, side, day, low, high| Trade { ticker: ticker.into(), side, traded: d(day), amount_low: low, amount_high: high };
         assert_eq!(
@@ -369,6 +371,7 @@ mod tests {
                 t("BRK-B", 'S', "2026-11-12", 50001.0, Some(100000.0)),
                 t("BIG", 'P', "2026-11-13", 50000000.0, None),
                 t("OOPS", 'D', "2026-11-13", 1001.0, Some(15000.0)),
+                t("TINY", 'S', "2026-10-21", 344.99, Some(344.99)),
             ]
         );
     }

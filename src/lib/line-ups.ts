@@ -13,6 +13,7 @@ export function dollars(amount: number): string {
 
 /** The range on a House report: "$1k to $15k", "more than $50M". */
 export function amountRange(low: number, high: number | null): string {
+	if (high === low) return dollars(low);
 	return high == null ? `more than ${dollars(low)}` : `${dollars(low)} to ${dollars(high)}`;
 }
 

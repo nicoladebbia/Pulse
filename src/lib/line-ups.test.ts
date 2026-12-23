@@ -8,6 +8,7 @@ describe('line-ups', () => {
 			'$84.1M', '$715k', '$1k', '$2M', '$1B', '$1M', '$0', '$0'
 		]);
 		expect(amountRange(1001, 15000)).toBe('$1k to $15k');
+		expect(amountRange(344.99, 344.99)).toBe('$345');
 		expect(amountRange(50_000_000, null)).toBe('more than $50M');
 	});
 
