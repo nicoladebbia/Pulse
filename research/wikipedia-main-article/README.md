@@ -32,8 +32,11 @@ The first run measured 0 of its episodes: the method asked for $10M+ traded, and
 
 Marks 1, 2 and 4 hold (98.8% and 100% reproduced, 49 measured, fewer episodes). Mark 3 does not: the corrected set is 1.71 points lower, and 0.5 was allowed. Full output: `result.txt`.
 
-What it does and does not say (looked at afterwards, it changes nothing above):
-- The gap comes from few signals: 16 measured ones found only with the current pages (+0.61% on average) and 7 found only with the corrected ones (-10.21%). One of the 7, a warrant (`GRABW`), lost 47.9%. Without it the corrected mean is about +1.6%, still 0.7 points below the current set, and 0.5 was allowed.
+## Checked after the result (the verdict stands)
+- **The two sets were not built the same way.** The current one uses the stored flags, the corrected one values rebuilt from daily views. A current set rebuilt from the stored stories gives 70 episodes, 59 measured, +1.91%. The gap is then 1.29 points instead of 1.71, still above 0.5. `PATH` (-22.8%) disappears as a difference: it was the rebuild, not the page.
+- **Where the sets differ** (stored against corrected, by ticker and start date, so a shifted start counts twice): 27 episodes only in the current set, 18 only in the corrected one. The article really changed in 13 and 9 of them; 3 and 4 have the same article and differ by the rebuild or by a day; 11 of the 27 vanish because the new rule proves no article; 5 of the 18 had no page-view story before.
+- **The new rule loses some right pages.** Among those 11 are pages that look right by their title (`Flywire`, `Snowflake`, `Weatherford International`) but are not proven by the identifiers it asks for. That is worth improving before another test.
+- One episode weighs a lot: `GRABW`, a warrant, lost 47.9%. Without it the corrected mean is about +1.6%, 0.7 points below the stored set and 0.3 below the rebuilt one. It is not taken out: that would be moving the mark after the result.
 - Neither set's result is statistically different from zero, and it covers four months. This does not show that wrong pages predict better; it shows that the correction could not be cleared as harmless.
 - The pages read today are still wrong for some companies, so the figures on the cards stay wrong until the search signal is corrected or switched off.
 
