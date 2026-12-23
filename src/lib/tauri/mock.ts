@@ -1,4 +1,4 @@
-import type { BriefingWithStories, Story, Briefing, BriefingConnection, FreedomsBriefing, FreedomStory, ProjectIdea, Prediction, PredictionStats, CalibrationStats, UsageStats, IdeaStreamEvent, TavilyQuota, TrendThread, TrendDossier, ResearchPaperRow, ResearchStats, ResearchPaperDetail, ProposalBacktest, BacktestRun, BacktestRange, CalendarData, RiskReport, PredictionMarkets } from './types';
+import type { BriefingWithStories, Story, Briefing, BriefingConnection, FreedomsBriefing, FreedomStory, ProjectIdea, Prediction, PredictionStats, CalibrationStats, UsageStats, IdeaStreamEvent, TavilyQuota, TrendThread, TrendDossier, ResearchPaperRow, ResearchStats, ResearchPaperDetail, ProposalBacktest, BacktestRun, BacktestRange, CalendarData, RiskReport, PredictionMarkets, LineUps } from './types';
 
 const today = new Date().toISOString().slice(0, 10);
 
@@ -735,6 +735,26 @@ export function buildMockPredictionMarkets(): PredictionMarkets {
 			mockMarket('a2', 'geopolitics', 'Israel x Iran ceasefire continues through December 31?', 0.655, -0.02, 187267, 'active', 'israel-x-iran-ceasefire'),
 			mockMarket('a3', 'politics', 'Will Marine Le Pen win the 2027 French presidential election?', 0.458, -0.036, 171666, 'active', 'next-french-presidential-election'),
 			mockMarket('a4', 'tech', 'Will the chip maker name a new CEO by December 31?', 0.085, null, 1196452, 'active', null)
+		]
+	};
+}
+// === Line-ups fixture ===
+export function buildMockLineUps(): LineUps {
+	return {
+		read_at: `${mockDay(0)}T08:04:00`,
+		items: [
+			{
+				ticker: 'NWND', company: 'Northwind Systems, Inc.', latest: mockDay(-4),
+				insiders: { buyers: 2, sellers: 1, dollars: 714571, name: 'Doe Jane', role: 'Chair and CEO', filed: mockDay(-30) },
+				politicians: {
+					buyers: 1, sellers: 2, name: 'Alex Example', district: 'CA99', filed: mockDay(-4), traded: mockDay(-28),
+					amount_low: 1001, amount_high: 15000, url: 'https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/2026/10000001.pdf'
+				},
+				contracts: {
+					count: 13, more: false, dollars: 84066254, agency: 'Department of Education', recipient: 'NORTHWIND FEDERAL SERVICES LLC',
+					signed: mockDay(-60), url: 'https://www.usaspending.gov/award/CONT_AWD_EXAMPLE_1'
+				}
+			}
 		]
 	};
 }

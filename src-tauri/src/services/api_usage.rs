@@ -25,6 +25,7 @@ pub const FINANCIAL_RATE_LIMITS: &[(&str, i64, i64, i64, &str)] = &[
     ("biorxiv",            -1,   -1,   -1,     "bioRxiv"),
     ("rss_feeds",          -1,   -1,   -1,     "RSS Feeds"),
     ("wikipedia",          -1,   -1,   -1,     "Wikipedia"),
+    ("house_clerk",        -1,   -1,   -1,     "US House trade reports"),
     ("polymarket",         -1,   -1,   -1,     "Polymarket (prediction markets)"),
 ];
 

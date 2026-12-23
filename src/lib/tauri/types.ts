@@ -1224,6 +1224,30 @@ export interface PredictionMarkets {
 	markets: PredictionMarket[];
 }
 
+// === Line-ups (briefing page) ===
+
+/** A stock insiders and House members both bought and that signed a new federal contract. */
+export interface LineUp {
+	ticker: string;
+	company: string;
+	/** Day the last of the three became public (contract: was signed), YYYY-MM-DD. */
+	latest: string;
+	insiders: { buyers: number; sellers: number; dollars: number; name: string; role: string; filed: string };
+	politicians: {
+		buyers: number; sellers: number; name: string; district: string; filed: string; traded: string;
+		amount_low: number; amount_high: number | null; url: string;
+	};
+	/** `more`: there may be others, not every search result was read. */
+	contracts: { count: number; more: boolean; dollars: number; agency: string; recipient: string; signed: string; url: string };
+}
+
+export interface LineUps {
+	/** Local time of the reading, YYYY-MM-DDTHH:MM:SS. */
+	read_at: string;
+	/** Newest first. */
+	items: LineUp[];
+}
+
 // === Risk dashboard ===
 
 export interface PositionRisk {

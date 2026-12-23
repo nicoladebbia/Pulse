@@ -98,6 +98,32 @@ fn name_words(name: &str) -> Vec<String> {
     words
 }
 
+/// The name without its legal ending or the SEC's brackets, for a search field:
+/// "AT&T INC.  (T)" -> "AT&T", "Palantir Technologies Inc." -> "Palantir Technologies".
+pub fn short_name(name: &str) -> String {
+    let base = plain_name(name);
+    let mut words: Vec<&str> = base.split_whitespace().collect();
+    while words.len() > 1
+        && words.last().is_some_and(|w| {
+            let bare: String = w.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+            bare.is_empty() || LEGAL_WORDS.contains(&bare.as_str())
+        })
+    {
+        words.pop();
+    }
+    words.join(" ").trim_end_matches([',', '.', '&', ' ']).to_string()
+}
+
+/// The name as filed, without the SEC's brackets and state marker:
+/// "Rivian Automotive, Inc. / DE  (RIVN)" -> "Rivian Automotive, Inc.".
+pub fn plain_name(name: &str) -> String {
+    let base = name.split('(').next().unwrap_or(name).trim().trim_end_matches('/').trim_end();
+    match base.rsplit_once('/') {
+        Some((head, tail)) if tail.trim().len() <= 3 && !head.trim().is_empty() => head.trim().to_string(),
+        _ => base.to_string(),
+    }
+}
+
 /// Two spellings of one company's name: "Ares Management Corp" and "ARES MANAGEMENT LLC".
 pub fn same_name(a: &str, b: &str) -> bool {
     let a = name_words(a);
@@ -306,6 +332,18 @@ mod tests {
         assert!(!same_name("HERSHEY CO", "HERSHEY TRUST CO TRUSTEE IN TRUST FOR MILTON HERSHEY SCHOOL"));
         assert!(!same_name("SCHWAB CHARLES CORP", "Schwab Charles R."));
         assert!(!same_name("Trust Co", "Holdings Inc"), "nothing left to compare");
+    }
+
+    #[test]
+    fn a_name_is_cut_to_what_a_search_needs() {
+        assert_eq!(short_name("AT&T INC.  (T)"), "AT&T");
+        assert_eq!(short_name("Palantir Technologies Inc."), "Palantir Technologies");
+        assert_eq!(short_name("Eaton Corp plc  (CIK 0001551182)"), "Eaton");
+        assert_eq!(short_name("Rivian Automotive, Inc. / DE  (RIVN)"), "Rivian Automotive");
+        assert_eq!(short_name("DEERE & CO"), "DEERE");
+        assert_eq!(short_name("Trust Co"), "Trust", "never cut to nothing");
+        assert_eq!(plain_name("Rivian Automotive, Inc. / DE  (RIVN)"), "Rivian Automotive, Inc.");
+        assert_eq!(plain_name("Accenture plc  (ACN)  (CIK 0001467373)"), "Accenture plc");
     }
 
     #[test]

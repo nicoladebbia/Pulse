@@ -17,6 +17,8 @@ pub(crate) mod decisions;
 pub(crate) mod entry_filters;
 pub(crate) mod scorecard;
 pub(crate) mod calendar;
+pub(crate) mod house_trades;
+pub(crate) mod line_ups;
 pub(crate) mod prediction_markets;
 pub(crate) mod snapshot;
 pub(crate) mod learning;
@@ -326,6 +328,7 @@ async fn main() -> anyhow::Result<()> {
             // Every wake of this mode, briefing or not, so the odds on the briefing
             // page are a few hours old at most. A few requests when it is due.
             refresh_prediction_markets(&db_path).await;
+            refresh_line_ups(&db_path).await;
 
             // Idempotent skip: a day is "done" only if today's daily briefing already
             // has NEWS stories. This is deliberately NOT `status='complete'` — a run
@@ -630,6 +633,14 @@ async fn main() -> anyhow::Result<()> {
                 None => tracing::info!("Prediction markets: nothing done (PULSE_PREDICTION_MARKETS=off, or no database yet)"),
             }
         }
+        "line-ups" => {
+            // Find the stocks where insider, House and contract records line up now:
+            // no AI, no orders, only the tables of migration 051.
+            match line_ups::refresh(&db_path, true).await? {
+                Some(n) => tracing::info!("Line-ups: {n} stored"),
+                None => tracing::info!("Line-ups: nothing done (PULSE_LINE_UPS=off, or no database yet)"),
+            }
+        }
         "edge-report" => {
             // Step 6: re-measure the paper-trading edge on REAL fills placed after
             // the 2026-07-15 ticker fix + arming. Reads ONLY paper_trades, applies an
@@ -683,6 +694,13 @@ async fn protect_new_positions(db_path: &std::path::Path, new_buys: usize) {
 async fn refresh_prediction_markets(db_path: &std::path::Path) {
     if let Err(e) = prediction_markets::refresh_if_stale(db_path).await {
         tracing::warn!("Prediction markets refresh failed: {e:#}");
+    }
+}
+
+/// Never fails the run it is part of, for the same reason.
+async fn refresh_line_ups(db_path: &std::path::Path) {
+    if let Err(e) = line_ups::refresh_if_stale(db_path).await {
+        tracing::warn!("Line-ups refresh failed: {e:#}");
     }
 }
 
