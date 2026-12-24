@@ -626,7 +626,7 @@ mod tests {
         s.article.url = "https://www.ansa.it/politica/2026/12/20/manovra-183-milioni-in-3-anni_ab.html".into();
         assert!(unsupported(&s).is_empty());
         s.article.url = "https://www.ansa.it/politica/2026/12/20/183.html".into();
-        assert_eq!(unsupported(&s), ["183 Million in the headline"]);
+        assert_eq!(unsupported(&s), ["183 million in the headline"]);
     }
 
     #[test]
