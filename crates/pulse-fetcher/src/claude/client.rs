@@ -489,10 +489,9 @@ async fn summarize_twice(
 /// Of two answers for one story, the better one. When the first was cut: the one
 /// with fewer cut fields, then fewer unsupported figures, then more text kept. When
 /// only its figures were wrong: the one with fewer of those, then fewer cut fields,
-/// else the first. A second answer that lost its headline or most of its
-/// summary never wins on figures alone. The first
-/// answer's scores then stay: the second was asked to correct the text, not to
-/// rate the story again.
+/// else the first; a second answer that lost its headline or most of its summary
+/// never wins on figures alone, and the first answer's scores stay, since the
+/// second was asked to correct the text, not to rate the story again.
 fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory {
     let (cut_a, cut_b) = (cutoff::cut_fields(&first).len(), cutoff::cut_fields(&second).len());
     let (a, mut b) = (cutoff::mend(first), cutoff::mend(second));
