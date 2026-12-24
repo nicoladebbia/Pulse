@@ -100,6 +100,7 @@ pub const MIGRATION_048: &str = include_str!("../../../migrations/048_feed_runs.
 pub const MIGRATION_049: &str = include_str!("../../../migrations/049_prediction_markets.sql");
 pub const MIGRATION_050: &str = include_str!("../../../migrations/050_folded_stories.sql");
 pub const MIGRATION_051: &str = include_str!("../../../migrations/051_line_ups.sql");
+pub const MIGRATION_052: &str = include_str!("../../../migrations/052_house_corrections.sql");
 
 pub fn initialize(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open(db_path)?;
@@ -864,6 +865,12 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         let tx = conn.unchecked_transaction()?;
         tx.execute_batch(MIGRATION_051)?;
         tx.execute("INSERT INTO schema_migrations (version) VALUES (51)", [])?;
+        tx.commit()?;
+    }
+    if !applied.contains(&52) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_052)?;
+        tx.execute("INSERT INTO schema_migrations (version) VALUES (52)", [])?;
         tx.commit()?;
     }
 

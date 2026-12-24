@@ -19,7 +19,7 @@
 //! every `REFRESH_HOURS`. `PULSE_LINE_UPS=off` switches it off. When the House or a
 //! contract search does not answer, what was read before is used in its place.
 
-use crate::house_trades;
+use crate::house_trades::{self, Mark};
 use chrono::{NaiveDate, NaiveDateTime};
 use pulse_snapshot::company::{Companies, plain_name, same_name, short_name};
 use pulse_snapshot::line_up::{InsiderBuys, LineUp, NewContracts, PoliticianBuys};
@@ -146,42 +146,104 @@ fn insider_buys(forms: &[Form4]) -> HashMap<String, (InsiderBuys, String)> {
         .collect()
 }
 
-/// House purchases per ticker. A corrected report repeats its trades, so of one
-/// member's trades in a stock on one day only the newest report's count.
-fn politician_buys(conn: &Connection, since: NaiveDate, today: NaiveDate) -> rusqlite::Result<HashMap<String, PoliticianBuys>> {
+struct HouseTrade {
+    ticker: String,
+    side: String,
+    mark: Mark,
+    traded: String,
+    amount_low: f64,
+    amount_high: Option<f64>,
+    doc_id: String,
+    member: String,
+    district: String,
+    filed: String,
+    url: String,
+    /// Reported within `REPORT_DAYS` of the trade.
+    on_time: bool,
+}
+
+/// The House trades made since `oldest` as they stand after the members' own
+/// corrections. A later report on the same stock and day is a trade of its own (a
+/// spouse's, another account's) unless its row is marked as a correction. That one
+/// takes the place of one trade in the member's earlier reports: the report does not
+/// say which, so it is the one most like it, by side and then by amount.
+fn standing_trades(conn: &Connection, oldest: NaiveDate, today: NaiveDate) -> rusqlite::Result<Vec<HouseTrade>> {
     let mut stmt = conn.prepare(
-        "SELECT t.ticker, t.side, t.traded, t.amount_low, t.amount_high, f.member, f.district, f.filed, f.url
+        "SELECT t.ticker, t.side, t.mark, t.traded, t.amount_low, t.amount_high, t.doc_id, f.member, f.district, f.filed, f.url,
+                julianday(f.filed) - julianday(t.traded) <= ?3
          FROM house_trades t JOIN house_filings f ON f.doc_id = t.doc_id
-         WHERE f.filed BETWEEN ?1 AND ?3 AND t.traded BETWEEN ?2 AND ?3 AND t.side IN ('P', 'S')
-           AND julianday(f.filed) - julianday(t.traded) <= ?4
-           AND NOT EXISTS (
-               SELECT 1 FROM house_trades t2 JOIN house_filings f2 ON f2.doc_id = t2.doc_id
-               WHERE f2.member = f.member AND f2.district = f.district AND t2.ticker = t.ticker AND t2.traded = t.traded
-                 AND (f2.filed > f.filed OR (f2.filed = f.filed AND f2.doc_id > f.doc_id)))
-         ORDER BY f.filed DESC, t.traded DESC, t.amount_low DESC, t.doc_id, t.seq",
+         WHERE t.traded BETWEEN ?1 AND ?2 AND f.filed <= ?2
+         ORDER BY f.filed, t.doc_id, t.seq",
     )?;
-    let oldest_trade = since - chrono::Duration::days(REPORT_DAYS);
-    let mut rows = stmt.query(params![since.to_string(), oldest_trade.to_string(), today.to_string(), REPORT_DAYS])?;
+    let rows = stmt.query_map(params![oldest.to_string(), today.to_string(), REPORT_DAYS], |r| {
+        let side: String = r.get(1)?;
+        Ok(HouseTrade {
+            ticker: r.get(0)?,
+            mark: Mark::stored(r.get::<_, Option<String>>(2)?.as_deref(), &side),
+            side,
+            traded: r.get(3)?,
+            amount_low: r.get(4)?,
+            amount_high: r.get(5)?,
+            doc_id: r.get(6)?,
+            member: r.get(7)?,
+            district: r.get(8)?,
+            filed: r.get(9)?,
+            url: r.get(10)?,
+            on_time: r.get(11)?,
+        })
+    })?;
+    let mut standing: Vec<HouseTrade> = Vec::new();
+    for row in rows {
+        let new = row?;
+        if new.mark != Mark::New {
+            let corrected = standing
+                .iter()
+                .enumerate()
+                .filter(|(_, old)| {
+                    old.doc_id != new.doc_id
+                        && (&old.member, &old.district, &old.ticker, &old.traded)
+                            == (&new.member, &new.district, &new.ticker, &new.traded)
+                })
+                .max_by_key(|(_, old)| (old.side == new.side, old.amount_low == new.amount_low))
+                .map(|(i, _)| i);
+            if let Some(i) = corrected {
+                standing.remove(i);
+            }
+        }
+        if new.mark != Mark::Deleted {
+            standing.push(new);
+        }
+    }
+    Ok(standing)
+}
+
+/// House purchases per ticker, from the reports filed since `since`.
+fn politician_buys(conn: &Connection, since: NaiveDate, today: NaiveDate) -> rusqlite::Result<HashMap<String, PoliticianBuys>> {
+    let mut trades = standing_trades(conn, since - chrono::Duration::days(REPORT_DAYS), today)?;
+    trades.retain(|t| t.on_time && t.filed >= since.to_string());
+    // The newest report first, then its newest and largest trade.
+    trades.sort_by(|a, b| {
+        (&b.filed, &b.traded)
+            .cmp(&(&a.filed, &a.traded))
+            .then(b.amount_low.partial_cmp(&a.amount_low).unwrap_or(std::cmp::Ordering::Equal))
+    });
     let mut newest: HashMap<String, PoliticianBuys> = HashMap::new();
     let mut people: HashMap<(String, String), HashSet<(String, String)>> = HashMap::new();
-    while let Some(r) = rows.next()? {
-        let ticker: String = r.get(0)?;
-        let side: String = r.get(1)?;
-        let (member, district): (String, String) = (r.get(5)?, r.get(6)?);
-        people.entry((ticker.clone(), side.clone())).or_default().insert((member.clone(), district.clone()));
-        if side == "P" && !newest.contains_key(&ticker) {
+    for t in trades {
+        people.entry((t.ticker.clone(), t.side.clone())).or_default().insert((t.member.clone(), t.district.clone()));
+        if t.side == "P" && !newest.contains_key(&t.ticker) {
             let buy = PoliticianBuys {
                 buyers: 0,
                 sellers: 0,
-                name: member,
-                district,
-                filed: r.get(7)?,
-                traded: r.get(2)?,
-                amount_low: r.get(3)?,
-                amount_high: r.get(4)?,
-                url: r.get(8)?,
+                name: t.member,
+                district: t.district,
+                filed: t.filed,
+                traded: t.traded,
+                amount_low: t.amount_low,
+                amount_high: t.amount_high,
+                url: t.url,
             };
-            newest.insert(ticker, buy);
+            newest.insert(t.ticker, buy);
         }
     }
     for (ticker, buy) in &mut newest {
@@ -540,15 +602,65 @@ mod tests {
         assert_eq!((acme.name.as_str(), acme.traded.as_str(), acme.amount_low, acme.amount_high), ("Bob B", "2026-12-01", 15001.0, None));
     }
 
+    fn mark(conn: &Connection, doc: &str, mark: &str) {
+        conn.execute("UPDATE house_trades SET mark = ?2 WHERE doc_id = ?1", params![doc, mark]).unwrap();
+    }
+
+    /// (buyers, sellers, smallest amount of the purchase shown) of ACME.
+    fn acme(conn: &Connection) -> Option<(usize, usize, f64)> {
+        politician_buys(conn, d(SINCE), d(TODAY)).unwrap().get("ACME").map(|b| (b.buyers, b.sellers, b.amount_low))
+    }
+
     #[test]
     fn a_corrected_report_replaces_the_first_one() {
         let conn = db();
         house(&conn, "1", "Ann A", "2026-10-10", &[("ACME", "P", "2026-10-01", 1001.0)]);
         house(&conn, "2", "Ann A", "2026-10-20", &[("ACME", "S", "2026-10-01", 1001.0)]);
-        assert!(politician_buys(&conn, d(SINCE), d(TODAY)).unwrap().is_empty(), "it was a sale after all");
-        house(&conn, "3", "Bob B", "2026-10-10", &[("TOOK", "P", "2026-10-01", 1001.0)]);
-        house(&conn, "4", "Bob B", "2026-10-20", &[("TOOK", "D", "2026-10-01", 1001.0)]);
-        assert!(politician_buys(&conn, d(SINCE), d(TODAY)).unwrap().is_empty(), "the member took it back");
+        mark(&conn, "2", "A");
+        assert_eq!(acme(&conn), None, "it was a sale after all");
+        house(&conn, "3", "Ann A", "2026-10-21", &[("ACME", "P", "2026-10-01", 15001.0)]);
+        mark(&conn, "3", "A");
+        assert_eq!(acme(&conn), Some((1, 0, 15001.0)), "corrected twice");
+        house(&conn, "4", "Ann A", "2026-10-22", &[("ACME", "P", "2026-10-01", 15001.0)]);
+        mark(&conn, "4", "D");
+        assert_eq!(acme(&conn), None, "the member took it back");
+        // Taken back in a report read before marks were kept.
+        house(&conn, "5", "Bob B", "2026-10-10", &[("ACME", "P", "2026-10-01", 1001.0)]);
+        house(&conn, "6", "Bob B", "2026-10-20", &[("ACME", "D", "2026-10-01", 1001.0)]);
+        assert_eq!(acme(&conn), None);
+    }
+
+    #[test]
+    fn a_second_trade_on_the_same_day_does_not_hide_the_first() {
+        let conn = db();
+        house(&conn, "1", "Ann A", "2026-10-10", &[("ACME", "P", "2026-10-01", 1001.0)]);
+        house(&conn, "2", "Ann A", "2026-10-20", &[("ACME", "S", "2026-10-01", 1001.0)]);
+        mark(&conn, "1", "N");
+        mark(&conn, "2", "N");
+        assert_eq!(acme(&conn), Some((1, 1, 1001.0)), "the spouse's sale is not a correction");
+        // Two purchases by one member are still one buyer.
+        house(&conn, "3", "Ann A", "2026-10-20", &[("ACME", "P", "2026-10-01", 15001.0)]);
+        mark(&conn, "3", "N");
+        assert_eq!(acme(&conn), Some((1, 1, 15001.0)));
+    }
+
+    #[test]
+    fn a_correction_takes_the_place_of_one_trade_only() {
+        let conn = db();
+        house(&conn, "1", "Ann A", "2026-10-10", &[("ACME", "P", "2026-10-01", 1001.0), ("ACME", "S", "2026-10-01", 1001.0)]);
+        house(&conn, "2", "Bob B", "2026-10-11", &[("ACME", "S", "2026-10-01", 1001.0)]);
+        // The sale is corrected: the purchase stands. So does another member's trade.
+        house(&conn, "3", "Ann A", "2026-10-20", &[("ACME", "S", "2026-10-01", 50001.0)]);
+        mark(&conn, "3", "A");
+        assert_eq!(acme(&conn), Some((1, 2, 1001.0)));
+        house(&conn, "4", "Ann A", "2026-10-21", &[("ACME", "S", "2026-10-01", 50001.0)]);
+        mark(&conn, "4", "D");
+        assert_eq!(acme(&conn), Some((1, 1, 1001.0)));
+        // Of two purchases the one with the same amount is taken back.
+        house(&conn, "5", "Ann A", "2026-10-22", &[("ACME", "P", "2026-10-01", 15001.0)]);
+        house(&conn, "6", "Ann A", "2026-10-23", &[("ACME", "P", "2026-10-01", 1001.0)]);
+        mark(&conn, "6", "D");
+        assert_eq!(acme(&conn), Some((1, 1, 15001.0)));
     }
 
     #[test]
