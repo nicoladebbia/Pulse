@@ -1179,56 +1179,115 @@ fn build_form4_text(entity: &str, f4: &Form4Data) -> (String, String) {
     (title, snippet)
 }
 
+/// The part of EDGAR's `file_description` worth showing a reader, if any.
+///
+/// EDGAR's full-text search puts the matched attachment's label in that
+/// field: "PRIMARY DOCUMENT", "FORM 4", "EX-24.1", the bare form code ("4"),
+/// or the form's official title ("STATEMENT OF CHANGES IN BENEFICIAL
+/// OWNERSHIP OF SECURITIES"). None of those tell the reader anything, so they
+/// are dropped. For insider ownership forms (3/4/5) and 13F holdings reports
+/// the field is never more than such a label or a filer's own file name
+/// ("INFORMATION TABLE", "TWM 13F Q2 2026"), so it is always dropped. A real
+/// description (an 8-K's "Press release dated …") is kept.
+fn useful_description<'a>(form_type: &str, desc: Option<&'a str>) -> Option<&'a str> {
+    let desc = desc?.trim().trim_end_matches('.').trim();
+    let form_upper = form_type.trim().to_ascii_uppercase();
+    let base_form = form_upper.strip_suffix("/A").unwrap_or(&form_upper);
+    if desc.is_empty() || matches!(base_form, "3" | "4" | "5" | "13F" | "13F-HR" | "13F-NT") {
+        return None;
+    }
+    let upper = desc.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    let is_form_code = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 8
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '/')
+            && s.chars().any(|c| c.is_ascii_digit())
+    };
+    let is_exhibit = upper
+        .strip_prefix("EX-")
+        .or_else(|| upper.strip_prefix("EXHIBIT "))
+        .is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        });
+    let is_label = upper == form_upper
+        || upper == format!("FORM {}", form_upper)
+        || upper.strip_prefix("FORM ").is_some_and(is_form_code)
+        || is_form_code(&upper)
+        || is_exhibit
+        || matches!(
+            upper.as_str(),
+            "PRIMARY DOCUMENT"
+                | "DOCUMENT"
+                | "OWNERSHIP DOCUMENT"
+                | "COMPLETE SUBMISSION TEXT FILE"
+                | "CURRENT REPORT"
+                | "FORM FILING"
+                | "HOLDINGS"
+                | "INFOTABLE"
+                | "XML"
+                | "GRAPHIC"
+        )
+        || upper.starts_with("POWER OF ATTORNEY")
+        || upper == "POA"
+        || upper.starts_with("POA ")
+        || upper.starts_with("INFORMATION TABLE")
+        || upper.starts_with("STATEMENT OF CHANGES IN BENEFICIAL OWNERSHIP")
+        || upper.starts_with("INITIAL STATEMENT OF BENEFICIAL OWNERSHIP")
+        || upper.starts_with("ANNUAL STATEMENT OF CHANGES IN BENEFICIAL OWNERSHIP");
+    if is_label {
+        None
+    } else {
+        Some(desc)
+    }
+}
+
+/// `sentence` followed by the filing's description when it says something.
+fn with_description(sentence: String, form_type: &str, src: &EdgarSource) -> String {
+    match useful_description(form_type, src.file_description.as_deref()) {
+        Some(desc) => format!("{} {}.", sentence, desc),
+        None => sentence,
+    }
+}
+
 fn build_filing_text(form_type: &str, entity: &str, src: &EdgarSource) -> (String, String) {
-    let desc = src.file_description.as_deref().unwrap_or("");
     let date = src
         .period_of_report
         .as_deref()
         .or(src.file_date.as_deref())
         .unwrap_or("unknown date");
 
-    match form_type {
-        "4" => {
-            let title = format!("{} filed insider transaction report (Form 4)", entity);
-            let snippet = format!(
-                "Insider trade filing: {} reported insider transactions on {}. {}",
-                entity, date, desc
-            );
-            (title, snippet)
-        }
-        "8-K" => {
-            let title = format!("{} reports material event (8-K)", entity);
-            let snippet = format!(
-                "Material event: {} filed an 8-K on {} reporting a material event. {}",
-                entity, date, desc
-            );
-            (title, snippet)
-        }
-        "D" => {
-            let title = format!("{} files private placement offering (Form D)", entity);
-            let snippet = format!(
-                "Private placement: {} filed a Form D on {} for a securities offering. {}",
-                entity, date, desc
-            );
-            (title, snippet)
-        }
-        "13F-HR" | "13F" => {
-            let title = format!("{} reports institutional holdings (13F)", entity);
-            let snippet = format!(
-                "Institutional holdings: {} filed a 13F on {} reporting portfolio positions. {}",
-                entity, date, desc
-            );
-            (title, snippet)
-        }
-        _ => {
-            let title = format!("{} filed {} with SEC", entity, form_type);
-            let snippet = format!(
-                "SEC filing: {} filed a {} on {}. {}",
-                entity, form_type, date, desc
-            );
-            (title, snippet)
-        }
-    }
+    let (title, sentence) = match form_type {
+        "4" => (
+            format!("{} filed insider transaction report (Form 4)", entity),
+            format!("Insider trade filing: {} reported insider transactions on {}.", entity, date),
+        ),
+        "8-K" => (
+            format!("{} reports material event (8-K)", entity),
+            format!(
+                "Material event: {} filed an 8-K on {} reporting a material event.",
+                entity, date
+            ),
+        ),
+        "D" => (
+            format!("{} files private placement offering (Form D)", entity),
+            format!(
+                "Private placement: {} filed a Form D on {} for a securities offering.",
+                entity, date
+            ),
+        ),
+        "13F-HR" | "13F" => (
+            format!("{} reports institutional holdings (13F)", entity),
+            format!(
+                "Institutional holdings: {} filed a 13F on {} reporting portfolio positions.",
+                entity, date
+            ),
+        ),
+        _ => (
+            format!("{} filed {} with SEC", entity, form_type),
+            format!("SEC filing: {} filed a {} on {}.", entity, form_type, date),
+        ),
+    };
+    (title, with_description(sentence, form_type, src))
 }
 
 /// Extract text content between XML tags.
@@ -1267,4 +1326,92 @@ fn clean_html(s: &str) -> String {
         }
     }
     result.trim().to_string()
+}
+
+#[cfg(test)]
+mod filing_text_tests {
+    use super::*;
+
+    fn src(desc: Option<&str>) -> EdgarSource {
+        EdgarSource {
+            display_names: None,
+            file_date: Some("2026-12-10".to_string()),
+            period_of_report: None,
+            form: None,
+            adsh: None,
+            ciks: None,
+            file_description: desc.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn form4_summary_never_ends_in_an_attachment_label() {
+        for label in [
+            Some("PRIMARY DOCUMENT"),
+            Some("FORM 4"),
+            Some("EX-24.1"),
+            Some("4"),
+            Some("STATEMENT OF CHANGES IN BENEFICIAL OWNERSHIP OF SECURITIES"),
+            Some("anything else"),
+            Some("   "),
+            None,
+        ] {
+            let (_, snippet) = build_filing_text("4", "Creekmuir William S.", &src(label));
+            assert_eq!(
+                snippet,
+                "Insider trade filing: Creekmuir William S. reported insider transactions on 2026-12-10.",
+                "label {:?}",
+                label
+            );
+        }
+    }
+
+    #[test]
+    fn other_forms_drop_labels() {
+        for (form, label) in [
+            ("8-K", "8-K"),
+            ("8-K", "FORM 8-K"),
+            ("8-K", "EX-99.1"),
+            ("8-K", "ex-10.2"),
+            ("8-K", "PRIMARY DOCUMENT"),
+            ("D", "PRIMARY DOCUMENT"),
+            ("D", "D"),
+            ("13F-HR", "FORM 13F-HR"),
+            ("SC 13G", "SC 13G"),
+            ("SC 13G", "EXHIBIT 99.1"),
+            ("8-K", "CURRENT REPORT"),
+            ("8-K/A", "8-K/A"),
+            ("8-K", "FORM  FILING"),
+            ("4/A", "OWNERSHIP DOCUMENT"),
+            ("4/A", "POWER OF ATTORNEY (PUBLIC): 2020 POA"),
+            ("4/A", "FORM 4/A"),
+            ("13F-HR", "TWM 13F Q2 2026"),
+            ("13F-HR/A", "INFORMATION TABLE"),
+            ("D", "POWER OF ATTORNEY"),
+            ("D", "POA - FRAN EDWARDSON"),
+        ] {
+            let (_, snippet) = build_filing_text(form, "Acme Corp", &src(Some(label)));
+            let (_, bare) = build_filing_text(form, "Acme Corp", &src(None));
+            assert_eq!(snippet, bare, "{} / {:?}", form, label);
+        }
+    }
+
+    #[test]
+    fn a_real_description_is_kept_once() {
+        let (_, snippet) =
+            build_filing_text("8-K", "Acme Corp", &src(Some("Press release dated December 10, 2026.")));
+        assert_eq!(
+            snippet,
+            "Material event: Acme Corp filed an 8-K on 2026-12-10 reporting a material event. Press release dated December 10, 2026."
+        );
+    }
+
+    #[test]
+    fn no_trailing_space_without_description() {
+        let (_, snippet) = build_filing_text("D", "Acme Corp", &src(None));
+        assert_eq!(
+            snippet,
+            "Private placement: Acme Corp filed a Form D on 2026-12-10 for a securities offering."
+        );
+    }
 }
