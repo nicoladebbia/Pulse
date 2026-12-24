@@ -1,0 +1,848 @@
+diff --git a/crates/pulse-fetcher/src/sources/wikipedia.rs b/crates/pulse-fetcher/src/sources/wikipedia.rs
+index 3869426..64fd96f 100644
+--- a/crates/pulse-fetcher/src/sources/wikipedia.rs
++++ b/crates/pulse-fetcher/src/sources/wikipedia.rs
+@@ -1,4 +1,10 @@
++use std::collections::HashSet;
++use std::time::Duration;
++
++use serde_json::Value;
++
+ use super::RawArticle;
++use super::wikipedia_article::{Company, Facts, Titles, main_article, was_moved};
+ 
+ /// Wikipedia Pageviews API — free proxy for search interest.
+ /// API: https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/{project}/{access}/{agent}/{article}/{granularity}/{start}/{end}
+@@ -7,6 +13,9 @@ use super::RawArticle;
+ /// Strategy: For entities with tickers (public companies), fetch their Wikipedia page views.
+ /// Compare last 7 days vs prior 30-day average. A spike in page views correlates with
+ /// search interest and often precedes price moves.
++///
++/// The views are those of the company's own article, proven in
++/// `wikipedia_article`; a company without a proven one gets no story.
+ pub async fn fetch(db_path: &std::path::Path) -> anyhow::Result<Vec<RawArticle>> {
+     let conn = rusqlite::Connection::open(db_path)?;
+ 
+@@ -19,8 +28,8 @@ pub async fn fetch(db_path: &std::path::Path) -> anyhow::Result<Vec<RawArticle>>
+     // orders by most-recent entity_mentions activity (indexed) and raises
+     // the cap — Wikipedia's pageviews API is ~100 req/s and this fetch runs
+     // at ~150ms/entity, so 300 entities is ~45s, well within budget.
+-    let entities: Vec<(String, String)> = {
+-        let mut stmt = conn.prepare(
++    let entities = companies(
++        &conn,
+             // GROUP BY the company, NOT (company, ticker). Grouping by ticker
+             // returns one row per share class — GOOG and GOOGL, T and T-PA — and
+             // both rows carry the SAME canonical_name, so they produce identical
+@@ -30,7 +39,7 @@ pub async fn fetch(db_path: &std::path::Path) -> anyhow::Result<Vec<RawArticle>>
+             // Measured 2026-08-22: 9 of 300 slots were duplicates.
+             // MIN(ticker) picks the common share class in practice (suffixed
+             // variants sort after the base symbol) and is at worst deterministic.
+-            "SELECT ec.canonical_name, MIN(et.ticker)
++            "SELECT ec.canonical_name, MIN(et.ticker), GROUP_CONCAT(DISTINCT et.ticker), GROUP_CONCAT(DISTINCT et.cik)
+              FROM entity_canonical ec
+              JOIN entities e ON e.canonical_id = ec.id
+              JOIN entity_tickers et ON et.entity_id = e.id
+@@ -38,29 +47,22 @@ pub async fn fetch(db_path: &std::path::Path) -> anyhow::Result<Vec<RawArticle>>
+              WHERE et.ticker IS NOT NULL
+              GROUP BY ec.canonical_name
+              ORDER BY MAX(em.mentioned_at) DESC
+-             LIMIT 300"
+-        )?;
+-        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+-            .filter_map(|r| r.ok())
+-            .collect()
+-    };
++             LIMIT 300",
++    )?;
+ 
+     if entities.is_empty() {
+         // Fallback: try entities table directly (same recency ordering as above)
+-        let mut stmt = conn.prepare(
+-            "SELECT e.name, MIN(et.ticker)
++        let fallback = companies(
++            &conn,
++            "SELECT e.name, MIN(et.ticker), GROUP_CONCAT(DISTINCT et.ticker), GROUP_CONCAT(DISTINCT et.cik)
+              FROM entities e
+              JOIN entity_tickers et ON et.entity_id = e.id
+              LEFT JOIN entity_mentions em ON em.entity_id = e.id
+              WHERE et.ticker IS NOT NULL
+              GROUP BY e.name
+              ORDER BY MAX(em.mentioned_at) DESC
+-             LIMIT 300"
++             LIMIT 300",
+         )?;
+-        let fallback: Vec<(String, String)> = stmt
+-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+-            .filter_map(|r| r.ok())
+-            .collect();
+         if fallback.is_empty() {
+             tracing::info!("Wikipedia Pageviews: no entities with tickers found, skipping");
+             return Ok(Vec::new());
+@@ -71,6 +73,15 @@ pub async fn fetch(db_path: &std::path::Path) -> anyhow::Result<Vec<RawArticle>>
+     fetch_pageviews(&entities).await
+ }
+ 
++/// The companies a query names, as (name, shown ticker, all tickers, all CIKs).
++fn companies(conn: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Vec<Company>> {
++    let mut stmt = conn.prepare(sql)?;
++    let rows = stmt.query_map([], |row| {
++        let ciks: Option<String> = row.get(3)?;
++        Ok(Company::new(row.get(0)?, row.get(1)?, &row.get::<_, String>(2)?, &ciks.unwrap_or_default()))
++    })?;
++    Ok(rows.filter_map(|r| r.ok()).collect())
++}
+ 
+ /// Legal-form suffixes stripped from the tail of an SEC entity name, longest
+ /// phrase first so `SAB DE CV` is consumed before `SA` can bite off half of it.
+@@ -85,7 +96,7 @@ const LEGAL_SUFFIXES: &[&str] = &[
+ /// name without its trailing bracketed codes (`(CIK 0001047127)`, `(KMT)`,
+ /// `(BKKT, BKKT-WT)`), without a trailing state qualifier (`/NY`), and with
+ /// runs of spaces collapsed to one. Unlike
+-/// [`title_candidates`] it keeps the legal form and the original case, so
++/// [`title_guesses`] it keeps the legal form and the original case, so
+ /// `AMKOR TECHNOLOGY, INC.  (CIK 0001047127)` reads `AMKOR TECHNOLOGY, INC.`.
+ /// Only brackets at the END are dropped, so a name with a bracket in the
+ /// middle keeps it; a name that would end up empty is returned trimmed as is.
+@@ -123,8 +134,19 @@ fn pageview_headline(entity_name: &str, delta_pct: f64, prior_daily: f64, recent
+     )
+ }
+ 
++/// One title worth looking up.
++#[derive(Debug, Clone, PartialEq)]
++pub(crate) struct TitleGuess {
++    pub title: String,
++    /// A `(company)` guess for a name without a legal form (`Edison`): the
++    /// page it finds may be any company of that name, so it needs an
++    /// identifier to be believed.
++    pub needs_legal_form: bool,
++}
++
+ /// Turn one SEC-derived entity name into the ordered, de-duplicated list of
+-/// Wikipedia article titles worth trying, URL-path ready.
++/// Wikipedia titles worth looking up. `wikipedia_article` decides which of the
++/// pages they lead to is the company's.
+ ///
+ /// This exists because the old code did `name.replace(' ', "_")` on the raw
+ /// canonical name, and those names carry SEC boilerplate: `Cloudflare, Inc.
+@@ -134,10 +156,9 @@ fn pageview_headline(entity_name: &str, delta_pct: f64, prior_daily: f64, recent
+ /// silently, which is why `search_trend_delta` is non-zero in 2 of 26,721
+ /// `signals` rows and `search_trend` in 1 of ~400 daily `cross_signals` rows.
+ ///
+-/// Note this should REDUCE total HTTP calls despite considering more forms: a
+-/// miss currently burns all three variants, and the normalised title usually
+-/// hits on the first.
+-pub(crate) fn title_candidates(entity_name: &str) -> Vec<String> {
++/// The last guess is the full legal name, because the short one is often
++/// another subject: `Popular` is a list of meanings, `Popular, Inc.` the bank.
++pub(crate) fn title_guesses(entity_name: &str) -> Vec<TitleGuess> {
+     // 1. Drop the trailing parenthetical — `(CIK 0001477333)`, `(BKKT, BKKT-WT)`.
+     let mut name = match entity_name.find(" (") {
+         Some(i) => &entity_name[..i],
+@@ -156,6 +177,7 @@ pub(crate) fn title_candidates(entity_name: &str) -> Vec<String> {
+ 
+     // 3. Peel legal suffixes off the tail, repeatedly — `Bakkt, Inc.` and
+     //    `CEMEX SAB DE CV` both need more than one pass.
++    let mut has_legal_form = false;
+     loop {
+         let trimmed = name.trim().trim_end_matches([',', '.', ' ']).to_string();
+         let lower = trimmed.to_ascii_lowercase();
+@@ -175,7 +197,10 @@ pub(crate) fn title_candidates(entity_name: &str) -> Vec<String> {
+                 name = trimmed;
+                 break;
+             }
+-            Some(i) => name = trimmed[..i].to_string(),
++            Some(i) => {
++                name = trimmed[..i].to_string();
++                has_legal_form = true;
++            }
+         }
+     }
+ 
+@@ -192,14 +217,18 @@ pub(crate) fn title_candidates(entity_name: &str) -> Vec<String> {
+         forms.push(name.clone());
+     }
+ 
+-    let mut out: Vec<String> = Vec::new();
+-    for form in &forms {
+-        for candidate in [form.clone(), format!("{form} (company)")] {
+-            let encoded = candidate.replace(' ', "_").replace('&', "%26");
+-            if !out.contains(&encoded) {
+-                out.push(encoded);
+-            }
++    let mut out: Vec<TitleGuess> = Vec::new();
++    let mut add = |title: String, needs_legal_form: bool| {
++        if !out.iter().any(|g| g.title == title) {
++            out.push(TitleGuess { title, needs_legal_form });
+         }
++    };
++    for form in &forms {
++        add(form.clone(), false);
++        add(format!("{form} (company)"), !has_legal_form);
++    }
++    if !forms.is_empty() {
++        add(display_name(entity_name), false);
+     }
+     out
+ }
+@@ -225,68 +254,156 @@ fn title_case(s: &str) -> String {
+         .join(" ")
+ }
+ 
+-async fn fetch_pageviews(entities: &[(String, String)]) -> anyhow::Result<Vec<RawArticle>> {
+-    let client = reqwest::Client::builder()
+-        .timeout(std::time::Duration::from_secs(15))
+-        .build()?;
++const WIKIPEDIA_API: &str = "https://en.wikipedia.org/w/api.php";
++const VIEWS_API: &str =
++    "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/all-agents";
++const WIKIDATA_SPARQL: &str = "https://query.wikidata.org/sparql";
++
++/// Wikimedia counts requests by the minute (200 for a client that says who it
++/// is) and answers 429 with the seconds to wait. A refusal used to read as "no
++/// such article", which skipped companies in silence.
++struct Wikimedia {
++    client: reqwest::Client,
++    pause: Duration,
++    /// How much longer this run may spend waiting after refusals.
++    patience: Duration,
++}
++
++impl Wikimedia {
++    /// The JSON at `url`, or None when there is none (404) or no answer came.
++    async fn get(&mut self, url: &str, query: &[(&str, &str)]) -> Option<Value> {
++        for _ in 0..3 {
++            super::API_CALLS.wikipedia.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            let answer = self
++                .client
++                .get(url)
++                .query(query)
++                .header("User-Agent", "Pulse/1.0 (pulse-app@example.com)")
++                .send()
++                .await;
++            tokio::time::sleep(self.pause).await;
++            let refused = match answer {
++                Ok(r) if r.status().is_success() => return r.json().await.ok(),
++                Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => r,
++                _ => return None,
++            };
++            let asked = refused.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
++            let wait = Duration::from_secs(asked.unwrap_or(5));
++            if wait > self.patience {
++                tracing::warn!("Wikipedia: refused ({}), not waiting {}s more", refused.status(), wait.as_secs());
++                return None;
++            }
++            self.patience -= wait;
++            tokio::time::sleep(wait).await;
++        }
++        None
++    }
++
++    /// Everything Wikipedia and Wikidata say about the companies' guessed titles.
++    async fn look_up(&mut self, companies: &[Company]) -> anyhow::Result<(Titles, Facts)> {
++        let mut seen = HashSet::new();
++        let guesses: Vec<String> = companies
++            .iter()
++            .flat_map(|c| title_guesses(&c.name))
++            .map(|g| g.title)
++            .filter(|t| !t.contains('|') && seen.insert(t.clone()))
++            .collect();
++        let mut titles = Titles::default();
++        // 50 titles is the most the API takes at once. A batch that fails
++        // leaves its companies without a story.
++        for batch in guesses.chunks(50) {
++            let query = [
++                ("action", "query"),
++                ("format", "json"),
++                ("formatversion", "2"),
++                ("redirects", "1"),
++                ("prop", "pageprops|description"),
++                ("ppprop", "disambiguation|wikibase_item"),
++                ("titles", &batch.join("|")),
++            ];
++            match self.get(WIKIPEDIA_API, &query).await {
++                Some(answer) => titles.add(&answer),
++                None => tracing::warn!("Wikipedia: {} titles could not be looked up", batch.len()),
++            }
++        }
++        let mut facts = Facts::default();
++        for items in titles.items().chunks(200) {
++            // Without Wikidata an unproven page would look like one without
++            // identifiers, so the run stops here instead of guessing.
++            let query = [("format", "json"), ("query", &Facts::query(items))];
++            let answer = self.get(WIKIDATA_SPARQL, &query).await;
++            facts.add(&answer.ok_or_else(|| anyhow::anyhow!("Wikidata did not answer"))?);
++        }
++        Ok((titles, facts))
++    }
++
++    /// Whether the article was renamed since `day` (`YYYY-MM-DD`). No answer
++    /// counts as a yes: the change cannot be trusted.
++    async fn moved_since(&mut self, article: &str, day: &str) -> bool {
++        let query = [
++            ("action", "query"),
++            ("format", "json"),
++            ("formatversion", "2"),
++            ("prop", "revisions"),
++            ("rvprop", "timestamp|comment"),
++            ("rvlimit", "500"),
++            ("rvend", &format!("{day}T00:00:00Z")),
++            ("titles", article),
++        ];
++        self.get(WIKIPEDIA_API, &query).await.is_none_or(|answer| was_moved(&answer))
++    }
++}
++
++/// `base` with the article's title as its last path segment, encoded.
++fn page_url(base: &str, article: &str) -> anyhow::Result<url::Url> {
++    let mut url = url::Url::parse(base)?;
++    url.path_segments_mut()
++        .map_err(|()| anyhow::anyhow!("{base} takes no path"))?
++        .push(&article.replace(' ', "_"));
++    Ok(url)
++}
++
++async fn fetch_pageviews(entities: &[Company]) -> anyhow::Result<Vec<RawArticle>> {
++    let mut wikimedia = Wikimedia {
++        client: reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?,
++        pause: Duration::from_millis(300),
++        patience: Duration::from_secs(300),
++    };
+ 
+     let today = chrono::Local::now();
+     let end = today.format("%Y%m%d").to_string();
+     // Pull 37 days; the recent-7d vs prior-30d split is done in-code below by
+     // slicing the returned daily series (no separate 7d query window needed).
+-    let start_37d = (today - chrono::Duration::days(37)).format("%Y%m%d").to_string();
++    let start = today - chrono::Duration::days(37);
++    let start_37d = start.format("%Y%m%d").to_string();
++    let start_day = start.format("%Y-%m-%d").to_string();
+     let today_str = today.format("%Y-%m-%d").to_string();
+ 
+-    let mut articles = Vec::new();
+-    let mut seen_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
+-
+-    for (entity_name, ticker) in entities {
+-        let title_variants = title_candidates(entity_name);
+-
+-        let mut found_resp = None;
+-        for wiki_title in &title_variants {
+-            let url = format!(
+-                "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/all-agents/{}/daily/{}/{}",
+-                wiki_title, start_37d, end
+-            );
+-
+-            super::API_CALLS.wikipedia.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-            let resp = match client
+-                .get(&url)
+-                .header("User-Agent", "Pulse/1.0 (pulse-app@example.com)")
+-                .send()
+-                .await
+-            {
+-                Ok(r) if r.status().is_success() => r,
+-                _ => {
+-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+-                    continue;
+-                }
+-            };
++    let (titles, facts) = wikimedia.look_up(entities).await?;
+ 
+-            found_resp = Some((resp, wiki_title.clone()));
+-            break;
+-        }
++    let mut articles = Vec::new();
++    let mut seen_pages: HashSet<String> = HashSet::new();
+ 
+-        let Some((resp, wiki_title)) = found_resp else {
+-            continue;
+-        };
++    for company in entities {
++        let (entity_name, ticker) = (&company.name, &company.ticker);
++        let Some(article) = main_article(company, &titles, &facts) else { continue };
+ 
+         // Residual collision: two distinct company names resolving to one page
+         // (a rename, an acquisition, a subsidiary). The query fix above cannot
+         // see this because the names differ; only the resolved title reveals it.
+-        if already_emitted(&mut seen_pages, &wiki_title) {
++        if already_emitted(&mut seen_pages, &article) {
+             tracing::debug!(
+                 "Wikipedia: {} resolves to {}, already emitted this run — skipping duplicate",
+-                entity_name, wiki_title
++                entity_name, article
+             );
+             continue;
+         }
+ 
+-        let body: serde_json::Value = match resp.json().await {
+-            Ok(b) => b,
+-            Err(_) => continue,
+-        };
++        let mut views_url = page_url(VIEWS_API, &article)?;
++        if let Ok(mut path) = views_url.path_segments_mut() {
++            path.extend(["daily", &start_37d, &end]);
++        }
++        let Some(body) = wikimedia.get(views_url.as_str(), &[]).await else { continue };
+ 
+         let items = body.get("items").and_then(|v| v.as_array());
+         let Some(items) = items else { continue };
+@@ -327,6 +444,12 @@ async fn fetch_pageviews(entities: &[(String, String)]) -> anyhow::Result<Vec<Ra
+             continue;
+         }
+ 
++        // A renamed article starts its count again under the new title.
++        if wikimedia.moved_since(&article, &start_day).await {
++            tracing::info!("Wikipedia: {} was renamed (or could not be checked), its change is left out", article);
++            continue;
++        }
++
+         let direction = if views_delta_pct > 0.0 { "spike" } else { "drop" };
+         // The reader sees the cleaned name; `metadata.entity_name` below keeps
+         // the raw SEC name, because entity extraction and the search-trend
+@@ -346,7 +469,7 @@ async fn fetch_pageviews(entities: &[(String, String)]) -> anyhow::Result<Vec<Ra
+ 
+         articles.push(RawArticle {
+             title,
+-            url: format!("https://en.wikipedia.org/wiki/{}", wiki_title),
++            url: page_url("https://en.wikipedia.org/wiki", &article)?.to_string(),
+             source_name: "Wikipedia Pageviews".to_string(),
+             source_url: "https://wikimedia.org".to_string(),
+             published_at: Some(today_str.clone()),
+@@ -360,9 +483,6 @@ async fn fetch_pageviews(entities: &[(String, String)]) -> anyhow::Result<Vec<Ra
+             source_type: "financial".to_string(),
+             financial_metadata: Some(serde_json::to_string(&metadata).unwrap_or_default()),
+         });
+-
+-        // Rate limit: 120ms between requests (well within 100 req/s)
+-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+     }
+ 
+     tracing::info!("Wikipedia Pageviews: {} significant changes detected", articles.len());
+@@ -406,7 +526,11 @@ fn already_emitted(seen: &mut std::collections::HashSet<String>, title: &str) ->
+ 
+ #[cfg(test)]
+ mod title_tests {
+-    use super::title_candidates;
++    use super::{page_url, title_guesses};
++
++    fn title_candidates(name: &str) -> Vec<String> {
++        title_guesses(name).into_iter().map(|g| g.title).collect()
++    }
+ 
+     /// Every expectation below was confirmed against the live Pageviews API on
+     /// 2026-08-22 before this function was written: the raw name 404s and the
+@@ -417,12 +541,12 @@ mod title_tests {
+         for (raw, want) in [
+             ("Cloudflare, Inc.  (CIK 0001477333)", "Cloudflare"),
+             ("KENNAMETAL INC  (KMT)", "Kennametal"),
+-            ("CITIZENS FINANCIAL GROUP INC/RI  (CIK 0000759944)", "Citizens_Financial_Group"),
++            ("CITIZENS FINANCIAL GROUP INC/RI  (CIK 0000759944)", "Citizens Financial Group"),
+             ("BIO-TECHNE Corp  (CIK 0000842023)", "Bio-Techne"),
+             ("CEMEX SAB DE CV  (CIK 0001076378)", "Cemex"),
+-            ("Lifeway Foods, Inc.  (CIK 0000814586)", "Lifeway_Foods"),
++            ("Lifeway Foods, Inc.  (CIK 0000814586)", "Lifeway Foods"),
+             ("Bakkt, Inc.  (BKKT, BKKT-WT)", "Bakkt"),
+-            ("Hims & Hers Health, Inc.  (CIK 0001773751)", "Hims_%26_Hers_Health"),
++            ("Hims & Hers Health, Inc.  (CIK 0001773751)", "Hims & Hers Health"),
+         ] {
+             let got = title_candidates(raw);
+             assert!(
+@@ -436,8 +560,8 @@ mod title_tests {
+     /// into Cis — the classic suffix-matcher bug.
+     #[test]
+     fn a_name_ending_in_a_suffix_substring_is_left_alone() {
+-        assert_eq!(title_candidates("Cisco Systems, Inc.")[0], "Cisco_Systems");
+-        assert_eq!(title_candidates("Sage Therapeutics")[0], "Sage_Therapeutics");
++        assert_eq!(title_candidates("Cisco Systems, Inc.")[0], "Cisco Systems");
++        assert_eq!(title_candidates("Sage Therapeutics")[0], "Sage Therapeutics");
+     }
+ 
+     /// An acronym must survive: title-casing BTCS to Btcs would be wrong, so
+@@ -450,11 +574,36 @@ mod title_tests {
+     }
+ 
+     /// Ampersand names are one company, not two — they must not be split, and
+-    /// the ampersand must be percent-encoded for the URL path.
++    /// a title must survive as one piece of an address.
+     #[test]
+-    fn an_ampersand_name_stays_whole_and_encoded() {
++    fn an_ampersand_name_stays_whole() {
+         let got = title_candidates("Hims & Hers Health, Inc.");
+-        assert_eq!(got[0], "Hims_%26_Hers_Health");
++        assert_eq!(got[0], "Hims & Hers Health");
++    }
++
++    #[test]
++    fn a_title_is_one_encoded_piece_of_the_address() {
++        let url = |t: &str| page_url("https://en.wikipedia.org/wiki", t).unwrap().to_string();
++        assert_eq!(url("JPMorgan Chase"), "https://en.wikipedia.org/wiki/JPMorgan_Chase");
++        assert_eq!(url("AC/DC"), "https://en.wikipedia.org/wiki/AC%2FDC");
++        assert_eq!(url("Who? Inc."), "https://en.wikipedia.org/wiki/Who%3F_Inc.");
++    }
++
++    /// The short name is often another subject, so the legal name is asked too.
++    #[test]
++    fn the_full_legal_name_is_the_last_guess() {
++        assert_eq!(
++            title_candidates("POPULAR, INC.  (CIK 0000763901)"),
++            ["Popular", "Popular (company)", "POPULAR", "POPULAR (company)", "POPULAR, INC."]
++        );
++        assert_eq!(title_candidates("Adobe"), ["Adobe", "Adobe (company)"]);
++    }
++
++    #[test]
++    fn a_company_guess_needs_proof_unless_the_name_has_a_legal_form() {
++        let needs = |name: &str| title_guesses(name).iter().any(|g| g.needs_legal_form);
++        assert!(needs("Edison"));
++        assert!(!needs("DANA Inc  (DAN)"));
+     }
+ 
+     /// Candidates are de-duplicated: a mixed-case name must not produce the
+@@ -475,7 +624,7 @@ mod title_tests {
+         for raw in ["", "   ", "Inc.", "CORP", " (CIK 0001)"] {
+             let got = title_candidates(raw);
+             assert!(
+-                got.iter().all(|t| !t.is_empty() && t != "_(company)"),
++                got.iter().all(|t| !t.is_empty() && t != " (company)"),
+                 "{raw} -> {got:?}"
+             );
+         }
+diff --git a/crates/pulse-fetcher/src/sources/mod.rs b/crates/pulse-fetcher/src/sources/mod.rs
+index e495a3a..d9c6470 100644
+--- a/crates/pulse-fetcher/src/sources/mod.rs
++++ b/crates/pulse-fetcher/src/sources/mod.rs
+@@ -14,6 +14,7 @@ pub mod eia;
+ pub mod lobbying;
+ pub mod patents;
+ pub mod wikipedia;
++mod wikipedia_article;
+ pub mod sponsored;
+ 
+ use serde::{Deserialize, Serialize};
+diff --git a/crates/pulse-fetcher/src/sources/wikipedia_article.rs b/crates/pulse-fetcher/src/sources/wikipedia_article.rs
+new file mode 100644
+index 0000000..6681833
+--- /dev/null
++++ b/crates/pulse-fetcher/src/sources/wikipedia_article.rs
+@@ -0,0 +1,322 @@
++//! Which Wikipedia article is a company's own.
++//!
++//! The Pageviews API counts each title by itself: a redirect (`Amd`,
++//! `JPMorgan`) has its own tiny count, and it answers just as happily for a
++//! disambiguation page (`Popular`) or another subject (`Adobe`, the building
++//! material). So the first guessed title that answers proves nothing. Here
++//! every guess is followed to the page it lands on, and the page is taken only
++//! when it is shown to be about the company: Wikidata gives it the company's
++//! CIK or ticker, or it is a company's page that carries no identifier at all.
++//! No proof means no article, never a guess.
++
++use std::collections::{HashMap, HashSet};
++
++use serde_json::Value;
++
++use super::wikipedia::{TitleGuess, title_guesses};
++
++/// Wikidata classes that say "this is a company": business, enterprise,
++/// public company, company.
++const COMPANY_CLASSES: &[&str] = &["Q4830453", "Q6881511", "Q891723", "Q783794"];
++
++/// One company as Pulse knows it: its stored name and every identifier.
++#[derive(Debug, Clone, Default)]
++pub(crate) struct Company {
++    pub name: String,
++    /// The share class shown and stored with the story.
++    pub ticker: String,
++    pub tickers: HashSet<String>,
++    pub ciks: HashSet<String>,
++}
++
++impl Company {
++    /// `tickers` and `ciks` are comma-separated, as `GROUP_CONCAT` gives them.
++    pub fn new(name: String, ticker: String, tickers: &str, ciks: &str) -> Self {
++        let parts = |s: &str, clean: fn(&str) -> String| -> HashSet<String> {
++            s.split(',').map(clean).filter(|x| !x.is_empty()).collect()
++        };
++        Self { name, ticker, tickers: parts(tickers, plain_ticker), ciks: parts(ciks, plain_cik) }
++    }
++}
++
++/// `BRK.A` (Wikidata) and `BRK-A` (SEC) are one ticker.
++fn plain_ticker(t: &str) -> String {
++    t.trim().to_uppercase().replace('.', "-")
++}
++
++/// CIKs are padded with zeros in some places and not in others.
++fn plain_cik(c: &str) -> String {
++    c.trim().trim_start_matches('0').to_string()
++}
++
++#[derive(Debug, Default)]
++struct Page {
++    /// The page's Wikidata item.
++    item: String,
++    description: String,
++}
++
++/// What Wikipedia said about the titles it was asked for.
++#[derive(Debug, Default)]
++pub(crate) struct Titles {
++    /// title -> (where it leads, whether that is only a section of a page)
++    leads_to: HashMap<String, (String, bool)>,
++    /// Real articles only: no missing titles, no disambiguation pages.
++    pages: HashMap<String, Page>,
++}
++
++impl Titles {
++    /// Add one answer of the action API (`redirects=1`, `prop=pageprops|description`).
++    pub fn add(&mut self, answer: &Value) {
++        let list = |key: &str| answer["query"][key].as_array().cloned().unwrap_or_default();
++        for step in list("normalized").iter().chain(&list("redirects")) {
++            if let (Some(from), Some(to)) = (step["from"].as_str(), step["to"].as_str()) {
++                self.leads_to.insert(from.to_string(), (to.to_string(), step.get("tofragment").is_some()));
++            }
++        }
++        for page in list("pages") {
++            let props = &page["pageprops"];
++            let (Some(title), Some(item)) = (page["title"].as_str(), props["wikibase_item"].as_str()) else {
++                continue;
++            };
++            if props.get("disambiguation").is_some() {
++                continue;
++            }
++            let description = page["description"].as_str().unwrap_or("").to_lowercase();
++            self.pages.insert(title.to_string(), Page { item: item.to_string(), description });
++        }
++    }
++
++    /// The Wikidata items of every article found, sorted.
++    pub fn items(&self) -> Vec<String> {
++        let items: HashSet<&String> = self.pages.values().map(|p| &p.item).collect();
++        let mut items: Vec<String> = items.into_iter().cloned().collect();
++        items.sort();
++        items
++    }
++
++    /// The article a title ends up on, or None when there is no such article.
++    /// A redirect into a section is a page about something wider.
++    fn land(&self, title: &str) -> Option<(&str, &Page)> {
++        let mut title = title;
++        for _ in 0..4 {
++            match self.leads_to.get(title) {
++                Some((_, true)) => return None,
++                Some((to, false)) => title = to,
++                None => break,
++            }
++        }
++        self.pages.get_key_value(title).map(|(t, p)| (t.as_str(), p))
++    }
++}
++
++/// What Wikidata knows about each item that can tie it to a company.
++#[derive(Debug, Default)]
++pub(crate) struct Facts(HashMap<String, Fact>);
++
++#[derive(Debug, Default)]
++struct Fact {
++    ciks: HashSet<String>,
++    tickers: HashSet<String>,
++    is_company: bool,
++}
++
++impl Facts {
++    /// The question for a set of items, in SPARQL.
++    pub fn query(items: &[String]) -> String {
++        let values = items.iter().map(|i| format!("wd:{i}")).collect::<Vec<_>>().join(" ");
++        format!(
++            "SELECT ?i ?cik ?ticker ?class WHERE {{ VALUES ?i {{ {values} }} \
++             {{ ?i wdt:P5531 ?cik }} UNION {{ ?i p:P414/pq:P249 ?ticker }} \
++             UNION {{ ?i wdt:P249 ?ticker }} UNION {{ ?i wdt:P31 ?class }} }}"
++        )
++    }
++
++    pub fn add(&mut self, answer: &Value) {
++        let last = |v: &Value| v["value"].as_str().and_then(|s| s.rsplit('/').next()).unwrap_or("").to_string();
++        for row in answer["results"]["bindings"].as_array().into_iter().flatten() {
++            let fact = self.0.entry(last(&row["i"])).or_default();
++            if let Some(cik) = row["cik"]["value"].as_str() {
++                fact.ciks.insert(plain_cik(cik));
++            }
++            if let Some(ticker) = row["ticker"]["value"].as_str() {
++                fact.tickers.insert(plain_ticker(ticker));
++            }
++            fact.is_company |= COMPANY_CLASSES.contains(&last(&row["class"]).as_str());
++        }
++    }
++}
++
++/// The title of the company's own article, or None when none is proven.
++///
++/// A page with the company's CIK or ticker wins over every other guess. A page
++/// with someone else's is never taken. One with neither is taken when it is a
++/// company's, and then a `(company)` guess counts only for a name that carries
++/// a legal form: "Edison (company)" is an Italian utility, not SCE's Edison.
++pub(crate) fn main_article(company: &Company, titles: &Titles, facts: &Facts) -> Option<String> {
++    let nothing = Fact::default();
++    let mut likely = None;
++    for TitleGuess { title, needs_legal_form } in title_guesses(&company.name) {
++        let Some((article, page)) = titles.land(&title) else { continue };
++        let fact = facts.0.get(&page.item).unwrap_or(&nothing);
++        if !fact.ciks.is_disjoint(&company.ciks) || !fact.tickers.is_disjoint(&company.tickers) {
++            return Some(article.to_string());
++        }
++        let unidentified = fact.ciks.is_empty() && fact.tickers.is_empty();
++        let is_company = fact.is_company
++            || page.description.contains("company")
++            || page.description.contains("corporation");
++        if likely.is_none() && unidentified && is_company && !needs_legal_form {
++            likely = Some(article.to_string());
++        }
++    }
++    likely
++}
++
++/// True when an answer of `prop=revisions` shows the article was renamed in
++/// the period asked for. Views before a move were counted under the old title,
++/// so the new one would show a rise that never happened.
++pub(crate) fn was_moved(answer: &Value) -> bool {
++    answer["query"]["pages"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .flat_map(|p| p["revisions"].as_array().into_iter().flatten())
++        .any(|r| r["comment"].as_str().is_some_and(|c| c.contains("moved page [[")))
++}
++
++#[cfg(test)]
++mod tests {
++    use serde_json::json;
++
++    use super::*;
++
++    /// Answers cut down from the live APIs on 2026-12-23.
++    fn titles() -> Titles {
++        let mut t = Titles::default();
++        t.add(&json!({"query": {
++            "normalized": [{"from": "ebay", "to": "Ebay"}],
++            "redirects": [
++                {"from": "Amd", "to": "AMD"},
++                {"from": "Advanced Micro Devices", "to": "AMD"},
++                {"from": "Ebay", "to": "EBay"},
++                {"from": "JPMorgan", "to": "JPMorgan Chase"},
++                {"from": "Adobe (company)", "to": "Adobe Inc."},
++                {"from": "POPULAR, INC.", "to": "Banco Popular de Puerto Rico"},
++                {"from": "Popular (company)", "to": "Popular Holdings"},
++                {"from": "Edison", "to": "Thomas Edison"},
++                {"from": "Leonardo (company)", "to": "Leonardo S.p.A."},
++                {"from": "Shell (company)", "to": "Shell plc", "tofragment": "History"}
++            ],
++            "pages": [
++                {"title": "AMD", "pageprops": {"wikibase_item": "Q128896"}, "description": "American multinational semiconductor company"},
++                {"title": "EBay", "pageprops": {"wikibase_item": "Q58024"}},
++                {"title": "JPMorgan Chase", "pageprops": {"wikibase_item": "Q192314"}},
++                {"title": "Adobe", "pageprops": {"wikibase_item": "Q183496"}, "description": "Building material of earth and organic materials"},
++                {"title": "Adobe Inc.", "pageprops": {"wikibase_item": "Q11463"}},
++                {"title": "Popular", "pageprops": {"disambiguation": "", "wikibase_item": "Q400146"}},
++                {"title": "Popular Holdings", "pageprops": {"wikibase_item": "Q7229648"}, "description": "Singaporean bookstore company"},
++                {"title": "Banco Popular de Puerto Rico", "pageprops": {"wikibase_item": "Q123481906"}},
++                {"title": "Thomas Edison", "pageprops": {"wikibase_item": "Q8743"}, "description": "American inventor and businessman"},
++                {"title": "Edison (company)", "pageprops": {"wikibase_item": "Q1"}, "description": "Italian electric utility company"},
++                {"title": "Leonardo", "pageprops": {"disambiguation": "", "wikibase_item": "Q224122"}},
++                {"title": "Leonardo S.p.A.", "pageprops": {"wikibase_item": "Q2"}, "description": "Italian defence company"},
++                {"title": "Shell plc", "pageprops": {"wikibase_item": "Q154950"}},
++                {"title": "Ferrari", "pageprops": {"wikibase_item": "Q27586"}, "description": "Italian luxury sports car manufacturer"},
++                {"title": "China", "pageprops": {"wikibase_item": "Q148"}, "description": "Country in East Asia"},
++                {"title": "Kennametal", "missing": true}
++            ]
++        }}));
++        t
++    }
++
++    fn facts() -> Facts {
++        let row = |item: &str, key: &str, value: &str| {
++            json!({"i": {"value": format!("http://www.wikidata.org/entity/{item}")}, key: {"value": value}})
++        };
++        let mut f = Facts::default();
++        f.add(&json!({"results": {"bindings": [
++            row("Q128896", "cik", "0000002488"),
++            row("Q58024", "cik", "0001065088"),
++            row("Q192314", "ticker", "JPM"),
++            row("Q11463", "cik", "0000796343"),
++            row("Q123481906", "ticker", "BPOP"),
++            row("Q2", "ticker", "LDO"),
++            row("Q154950", "ticker", "SHEL"),
++            row("Q27586", "class", "http://www.wikidata.org/entity/Q4830453"),
++            row("Q148", "class", "http://www.wikidata.org/entity/Q3624078")
++        ]}}));
++        f
++    }
++
++    fn article(name: &str, tickers: &str, ciks: &str) -> Option<String> {
++        let company = Company::new(name.into(), String::new(), tickers, ciks);
++        main_article(&company, &titles(), &facts())
++    }
++
++    #[test]
++    fn two_names_of_one_company_lead_to_one_article() {
++        assert_eq!(article("AMD", "AMD", "2488").as_deref(), Some("AMD"));
++        assert_eq!(article("Advanced Micro Devices", "AMD", "0000002488").as_deref(), Some("AMD"));
++    }
++
++    #[test]
++    fn a_redirect_is_followed_to_the_article_behind_it() {
++        assert_eq!(article("JPMorgan", "AMJB,JPM", "").as_deref(), Some("JPMorgan Chase"));
++        assert_eq!(article("ebay", "EBAY", "1065088").as_deref(), Some("EBay"));
++    }
++
++    #[test]
++    fn another_subject_with_the_same_name_is_not_the_company() {
++        assert_eq!(article("Adobe", "ADBE", "796343").as_deref(), Some("Adobe Inc."));
++        assert_eq!(article("China", "CYD", "1673358"), None);
++        assert_eq!(article("Leonardo", "DRS", "1833756"), None, "another firm's ticker");
++        assert_eq!(article("Edison", "SCE-PG", "92103"), None, "neither the inventor nor the Italian utility");
++    }
++
++    /// The bank's page comes last among the guesses and still wins: it carries
++    /// the ticker, the Singaporean bookshop before it carries nothing.
++    #[test]
++    fn an_identifier_beats_an_earlier_guess() {
++        assert_eq!(
++            article("POPULAR, INC.  (CIK 0000763901)", "BPOP", "763901").as_deref(),
++            Some("Banco Popular de Puerto Rico")
++        );
++    }
++
++    #[test]
++    fn a_company_page_without_identifiers_is_taken() {
++        assert_eq!(article("Ferrari", "RACE", "1648416").as_deref(), Some("Ferrari"));
++    }
++
++    #[test]
++    fn a_missing_page_or_a_section_is_no_article() {
++        assert_eq!(article("KENNAMETAL INC  (KMT)", "KMT", "55242"), None);
++        assert_eq!(article("Shell", "SHEL", ""), None);
++    }
++
++    #[test]
++    fn empty_identifiers_prove_nothing() {
++        let c = Company::new("X".into(), "X".into(), "", "0000000000,");
++        assert!(c.tickers.is_empty() && c.ciks.is_empty());
++        assert_eq!(Company::new("B".into(), "B".into(), "brk.a", "").tickers, HashSet::from(["BRK-A".to_string()]));
++    }
++
++    #[test]
++    fn a_rename_is_seen_in_the_edit_comments() {
++        let answer = |c: &str| json!({"query": {"pages": [{"revisions": [{"comment": "typo"}, {"comment": c}]}]}});
++        assert!(was_moved(&answer("Someone moved page [[Amazon.com]] to [[Amazon (company)]]")));
++        assert!(!was_moved(&answer("moved a paragraph")));
++        assert!(!was_moved(&json!({"query": {"pages": [{"title": "Quiet"}]}})));
++    }
++
++    #[test]
++    fn odd_answers_are_no_articles() {
++        let mut t = Titles::default();
++        t.add(&json!({"error": "x"}));
++        let mut f = Facts::default();
++        f.add(&json!([]));
++        assert!(t.items().is_empty());
++        assert_eq!(main_article(&Company::new("AMD".into(), "AMD".into(), "AMD", ""), &t, &f), None);
++    }
++}
