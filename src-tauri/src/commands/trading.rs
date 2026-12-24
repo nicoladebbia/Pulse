@@ -1076,7 +1076,8 @@ struct RationaleFacts {
     ticker: String,
     /// "long" or "short".
     direction: String,
-    entity_name: Option<String>,
+    /// The company's name only when it is proven to be the ticker's, else the ticker.
+    company: String,
     entry_date: String,
     entry_price: f64,
     position_size: f64,
@@ -1084,6 +1085,75 @@ struct RationaleFacts {
     pnl_pct: Option<f64>,
     signals: Vec<(String, f64)>,
     stories: Vec<(String, Option<String>)>,
+    /// Set when one event opened the trade. Signals and stories are then empty: they were
+    /// only on file, and the model used to name them as the cause.
+    event: Option<EventReason>,
+}
+
+/// The event behind a trade that did not come from signal convergence.
+struct EventReason {
+    trigger: String,
+    /// What happened, from `pulse_snapshot::explain::event_reason`.
+    text: String,
+}
+
+fn event_of(t: &pulse_snapshot::explain::TradeFacts) -> Option<EventReason> {
+    pulse_snapshot::explain::event_reason(t).map(|text| EventReason { trigger: t.entry_trigger.clone(), text })
+}
+
+fn rationale_facts(t: &pulse_snapshot::explain::TradeFacts) -> RationaleFacts {
+    let event = event_of(t);
+    let (signals, stories) = if event.is_some() {
+        (Vec::new(), Vec::new())
+    } else {
+        parse_signal_profile_facts(t.signal_profile.as_deref().unwrap_or("{}"))
+    };
+    RationaleFacts {
+        ticker: t.ticker.clone(),
+        direction: t.direction.clone(),
+        company: pulse_snapshot::explain::company_or_ticker(t),
+        entry_date: t.entry_date.clone(),
+        entry_price: t.entry_price,
+        position_size: t.position_size,
+        status: t.status.clone(),
+        pnl_pct: t.pnl_pct,
+        signals,
+        stories,
+        event,
+    }
+}
+
+/// Whether an AI take tells the event that opened the trade. Takes saved before the model was
+/// told the trigger blamed page views or a manual entry; they fail here and are written again.
+fn take_fits_event(text: &str, event: &EventReason) -> bool {
+    let text = text.to_lowercase();
+    let reason = event.text.to_lowercase();
+    let names_event = match event.trigger.as_str() {
+        "insider_director_buy" => text.contains("director"),
+        "news_surprise" => text.contains("tone"),
+        _ => text.contains("insiders"),
+    };
+    names_event
+        && !["manual", "wikipedia", "page view", "pageview", "imported"]
+            .iter()
+            .any(|w| text.contains(w) && !reason.contains(w))
+}
+
+/// The closing caveat of an event trade's take, written here and not by the model. One sentence
+/// with no full stop inside: the Signals card cuts the last sentence off (`cardTake`).
+/// Figures: `research/event-backtest/README.md`.
+fn event_caveat(trigger: &str) -> &'static str {
+    match trigger {
+        "insider_director_buy" => "In backtests this kind of buy had only a small edge, about half a percent per trade, which was not reliable in recent years, so it runs as a paper test with fake money and is not investment advice.",
+        _ => "Backtests of this kind of trade showed no measured edge, so it runs only as a paper test with fake money and is not investment advice.",
+    }
+}
+
+/// The take to show for an event trade: the model's words when they tell the event, otherwise
+/// the recorded reason itself.
+fn finish_event_take(text: &str, event: &EventReason) -> String {
+    let body = if take_fits_event(text, event) { text.trim() } else { event.text.as_str() };
+    format!("{body} {}", event_caveat(&event.trigger))
 }
 
 /// `load_calibrated_weights` (pipeline.rs) hardcodes institutional_flow and
@@ -1144,7 +1214,7 @@ fn build_rationale_prompt(f: &RationaleFacts) -> String {
             "Direction: {}",
             if f.direction == "short" { "short (sold short: it gains if the price falls)" } else { "long (bought)" }
         ),
-        format!("Entity: {}", f.entity_name.as_deref().unwrap_or(&f.ticker)),
+        format!("Entity: {}", f.company),
         format!("Entry date: {}", f.entry_date.split('T').next().unwrap_or(&f.entry_date)),
         format!("Entry price: ${:.2}", f.entry_price),
         format!("Position size: ${:.0}", f.position_size),
@@ -1153,8 +1223,12 @@ fn build_rationale_prompt(f: &RationaleFacts) -> String {
     if let Some(pct) = f.pnl_pct {
         lines.push(format!("P&L so far: {:+.1}%", pct));
     }
+    if let Some(event) = &f.event {
+        lines.push(format!("What triggered this trade (the only reason Pulse opened it, automatically): {}", event.text));
+        return lines.join("\n");
+    }
     if f.signals.is_empty() {
-        lines.push("Signals: none recorded (manual or imported trade).".to_string());
+        lines.push("Signals: their strength was not saved for this trade.".to_string());
     } else {
         let s = f.signals.iter().map(|(k, v)| format!("{} {:.0}%", k, v * 100.0)).collect::<Vec<_>>().join(", ");
         lines.push(format!("Signals that fired at entry (share of max strength): {}", s));
@@ -1176,7 +1250,8 @@ fn build_rationale_prompt(f: &RationaleFacts) -> String {
 /// Get (or lazily generate + cache) a plain-English rationale for why an auto-trade
 /// fired. Generated ONCE per trade via Claude Haiku, grounded ONLY in the facts
 /// above — no invented catalysts. Cached in `paper_trades.ai_rationale` so a
-/// re-view never re-calls the API; pass `regenerate: true` to force a fresh call.
+/// re-view never re-calls the API (except a saved take that misses the event behind
+/// the trade, `take_fits_event`); pass `regenerate: true` to force a fresh call.
 #[tauri::command]
 pub async fn get_trade_rationale(
     db: State<'_, DbState>,
@@ -1186,6 +1261,10 @@ pub async fn get_trade_rationale(
     let facts = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
 
+        let trade = pulse_snapshot::explain::load_one(&conn, trade_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("No trade with id {}", trade_id))?;
+
         if !regenerate {
             let cached: Option<(String, String)> = conn
                 .query_row(
@@ -1194,39 +1273,25 @@ pub async fn get_trade_rationale(
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .ok();
-            if let Some((text, generated_at)) = cached {
+            if let Some((text, generated_at)) = cached
+                && event_of(&trade).is_none_or(|e| take_fits_event(&text, &e))
+            {
                 return Ok(TradeRationale { text, generated_at, cached: true });
             }
         }
 
-        // entity_id is NULL on event trades with no matched entity.
-        #[allow(clippy::type_complexity)]
-        let (ticker, entity_id, entry_date, entry_price, position_size, status, pnl_pct, signal_profile, direction): (
-            String, Option<i64>, String, f64, f64, String, Option<f64>, String, String,
-        ) = conn
-            .query_row(
-                "SELECT ticker, entity_id, entry_date, entry_price, position_size, status, pnl_pct,
-                        COALESCE(signal_profile, '{}'), COALESCE(direction, 'long')
-                 FROM paper_trades WHERE id = ?1",
-                [trade_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
-            )
-            .map_err(|_| format!("No trade with id {}", trade_id))?;
-        let entity_name: Option<String> = conn
-            .query_row("SELECT name FROM entities WHERE id = ?1", [entity_id], |row| row.get(0))
-            .ok();
-        let (signals, stories) = parse_signal_profile_facts(&signal_profile);
-
-        RationaleFacts {
-            ticker, direction, entity_name, entry_date, entry_price, position_size, status, pnl_pct, signals, stories,
-        }
+        rationale_facts(&trade)
     };
     // Lock dropped above — safe to await from here.
 
     let api_key = pulse_llm::api_key("ANTHROPIC_API_KEY")
         .map_err(|_| "ANTHROPIC_API_KEY not set. Add it to .env".to_string())?;
     let prompt = build_rationale_prompt(&facts);
-    let text = call_haiku_for_rationale(&api_key, &prompt).await?;
+    let system = if facts.event.is_some() { EVENT_RATIONALE_SYSTEM } else { RATIONALE_SYSTEM };
+    let mut text = call_haiku_for_rationale(&api_key, system, &prompt).await?;
+    if let Some(event) = &facts.event {
+        text = finish_event_take(&text, event);
+    }
     let generated_at = chrono::Utc::now().to_rfc3339();
 
     {
@@ -1245,13 +1310,7 @@ pub async fn get_trade_rationale(
     Ok(TradeRationale { text, generated_at, cached: false })
 }
 
-async fn call_haiku_for_rationale(api_key: &str, facts: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(pulse_llm::interactive_timeout(std::time::Duration::from_secs(20)))
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    let system = "You explain a paper-trading system's past automated decisions to the \
+const RATIONALE_SYSTEM: &str = "You explain a paper-trading system's past automated decisions to the \
         person reviewing their own portfolio. Write 3-4 plain-English sentences: \
         (1) why THIS trade fired — the specific signal categories and their strength; \
         (2) the algorithmic thesis — why the system treats that signal combination as \
@@ -1266,6 +1325,25 @@ async fn call_haiku_for_rationale(api_key: &str, facts: &str) -> Result<String, 
         running live only as an unproven forward paper-test with fake money, not vetted \
         investment advice. Do not soften or omit this caveat. No markdown, no preamble, \
         no quotes around the output, no disclaimers about being an AI.";
+
+/// For a trade opened by one event. The caveat is added by `finish_event_take`.
+const EVENT_RATIONALE_SYSTEM: &str = "You explain a paper-trading system's past automated \
+    decisions to the person reviewing their own portfolio. One event opened this trade; the \
+    facts say which. Write 2-3 plain-English sentences: (1) that Pulse opened the trade \
+    because of that event, naming who did what and the amounts given (for a director's \
+    purchase use the word director, for news use the word tone); (2) why the system treats such an event as a reason to \
+    bet this way. Use ONLY the facts given: never invent news, catalysts, financials or \
+    company details, never suggest any other cause, and never claim this company will go up. \
+    The trade was placed automatically. Refer to the company by its ticker. Do not add a \
+    caveat or disclaimer; one is added after your text. No markdown, no preamble, no quotes \
+    around the output.";
+
+async fn call_haiku_for_rationale(api_key: &str, system: &str, facts: &str) -> Result<String, String> {
+    let client = reqwest::Client::builder()
+        .timeout(pulse_llm::interactive_timeout(std::time::Duration::from_secs(20)))
+        .build()
+        .map_err(|e| e.to_string())?;
+
     let body = serde_json::json!({
         "model": crate::services::conversation::CONVERSATION_MODEL_FAST,
         "max_tokens": 280,
@@ -1750,6 +1828,89 @@ mod tests {
         assert_eq!(exit_rules("insider_director_buy"), (6.0, 0.30, 0.20, false));
         assert_eq!(exit_rules("convergence"), (3.0, 0.15, 0.10, true));
         assert_eq!(max_hold_trading_days("convergence"), 60);
+    }
+}
+
+#[cfg(test)]
+mod rationale_tests {
+    use super::*;
+    use pulse_snapshot::explain::TradeFacts;
+
+    /// ETN, 2026-11-19: the saved take said "manually entered" and quoted page views.
+    fn director_buy() -> TradeFacts {
+        TradeFacts {
+            id: 124,
+            ticker: "ETN".into(),
+            name: Some("Some Other Plc".into()),
+            entity_unproven: true,
+            direction: "long".into(),
+            entry_price: 350.0,
+            entry_date: "2026-11-19T10:05:00".into(),
+            position_size: 1200.0,
+            status: "open".into(),
+            signal_profile: Some(r#"{"news":0.0,"trigger":"insider_director_buy","stories":[
+                {"headline":"Doe Jane filed insider transaction report (Form 4)","source":"SEC EDGAR 4"},
+                {"headline":"Eaton Wikipedia views spike 30%","source":"Wikipedia Pageviews"}]}"#.into()),
+            entry_context: Some(r#"{"event":{"directors":1,"dollars":101645.7,"names":"Johnson Gerald"}}"#.into()),
+            entry_trigger: "insider_director_buy".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_model_is_told_about_the_director_and_nothing_else() {
+        let p = build_rationale_prompt(&rationale_facts(&director_buy()));
+        assert!(p.contains("Johnson Gerald, a director of ETN, recently bought about $101,646"), "{p}");
+        for wrong in ["anual", "Wikipedia", "Doe Jane", "Signals", "Headlines", "Some Other"] {
+            assert!(!p.contains(wrong), "{wrong}: {p}");
+        }
+    }
+
+    #[test]
+    fn a_convergence_trade_still_lists_its_signals_and_headlines() {
+        let t = TradeFacts {
+            entry_trigger: "convergence".into(),
+            signal_profile: Some(r#"{"news":0.8,"stories":[{"headline":"Big order","source":"Reuters"}]}"#.into()),
+            ..director_buy()
+        };
+        let p = build_rationale_prompt(&rationale_facts(&t));
+        assert!(p.contains("news 80%") && p.contains("\"Big order\" (Reuters)") && !p.contains("triggered"), "{p}");
+        let none = TradeFacts { signal_profile: None, ..t };
+        assert!(!build_rationale_prompt(&rationale_facts(&none)).contains("manual"));
+    }
+
+    #[test]
+    fn false_takes_are_replaced_and_what_is_saved_is_accepted_next_time() {
+        let event = event_of(&director_buy()).unwrap();
+        for old in [
+            "This trade appears to have been manually entered.",
+            "The trade was triggered by a cluster of Wikipedia pageview spikes.",
+            "The system detected a Form 4 filing from an officer.",
+            "A director bought, but the entry looks manual.",
+        ] {
+            assert!(!take_fits_event(old, &event), "{old}");
+            let saved = finish_event_take(old, &event);
+            assert!(saved.starts_with("Johnson Gerald, a director of ETN"), "{saved}");
+            assert!(take_fits_event(&saved, &event), "{saved}");
+        }
+        let good = finish_event_take("Pulse bought ETN because director Johnson Gerald did.", &event);
+        assert!(good.starts_with("Pulse bought ETN because") && take_fits_event(&good, &event));
+    }
+
+    #[test]
+    fn every_event_kind_accepts_its_own_recorded_reason() {
+        for trigger in ["insider_director_buy", "news_surprise", "insider_cluster"] {
+            let t = TradeFacts {
+                entry_trigger: trigger.into(),
+                entity_unproven: false,
+                entry_context: Some(r#"{"event":{"headline":"Wikipedia signs a deal"}}"#.into()),
+                ..director_buy()
+            };
+            let event = event_of(&t).unwrap();
+            assert!(take_fits_event(&finish_event_take("", &event), &event), "{trigger}");
+            let caveat = event_caveat(trigger);
+            assert_eq!(caveat.matches(['.', '!', '?']).count(), 1, "the card cuts one sentence off");
+        }
     }
 }
 

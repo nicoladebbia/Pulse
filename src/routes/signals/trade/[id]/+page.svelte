@@ -188,7 +188,9 @@
 				{/if}
 			</div>
 			<p class="mt-3 text-xs text-text-secondary leading-relaxed">
-				{#if reason?.kind === 'auto'}
+				{#if reason?.kind === 'auto' && reason.event}
+					Placed automatically by Pulse because {reason.event.because}.
+				{:else if reason?.kind === 'auto'}
 					Placed automatically by the daily fetcher pipeline (Phase 13.5).
 					{#if detail.entry_signals?.computed_at}
 						Convergence was computed on <span class="font-mono">{detail.entry_signals.computed_at.slice(0, 10)}</span>
@@ -241,6 +243,9 @@
 					{/if}
 				</div>
 
+				{#if reason.event && (detail.entry_signals || reason.signals.length > 0)}
+					<p class="text-[11px] text-text-muted mb-1.5">Other signals on file at entry (not the reason for the trade):</p>
+				{/if}
 				{#if detail.entry_signals}
 					{@const es = detail.entry_signals}
 					<div class="space-y-1.5">
@@ -273,7 +278,7 @@
 						{/each}
 					</div>
 				{/if}
-				{#if reason.stories.length > 0}
+				{#if reason.stories.length > 0 && !reason.event}
 					<div class="mt-4">
 						<p class="text-[11px] text-text-muted mb-1.5">Headlines captured at entry:</p>
 						<ul class="space-y-1">
@@ -284,16 +289,20 @@
 							{/each}
 						</ul>
 					</div>
-				{:else}
+				{:else if !reason.event}
 					<p class="mt-4 text-[11px] text-text-muted">
 						No specific headlines were captured at entry — the drivers above came from structured data
 						(lobbying filings, government contracts, filings) rather than news stories.
 					</p>
 				{/if}
 				<p class="mt-4 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
-					Entry rule: convergence (2+ signals above 0.30 with source diversity ≥ 2, or compound ≥ 0.40),
-					compound score &gt; 0.30, no existing open position in the ticker, and no heavy insider selling
-					(net insider sales beyond −$1M veto the trade).
+					{#if reason.event}
+						Entry rule: {reason.event.rule}.
+					{:else}
+						Entry rule: convergence (2+ signals above 0.30 with source diversity ≥ 2, or compound ≥ 0.40),
+						compound score &gt; 0.30, no existing open position in the ticker, and no heavy insider selling
+						(net insider sales beyond −$1M veto the trade).
+					{/if}
 				</p>
 			</div>
 
