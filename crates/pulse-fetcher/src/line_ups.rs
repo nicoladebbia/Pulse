@@ -16,8 +16,11 @@
 //! House trades stay out of `stories`, which the signals are computed from.
 //!
 //! Every wake of the `daily` mode calls `refresh_if_stale`, which works at most
-//! every `REFRESH_HOURS`. `PULSE_LINE_UPS=off` switches it off. When the House or a
-//! contract search does not answer, what was read before is used in its place.
+//! every `REFRESH_HOURS`, and so does the end of a finished briefing.
+//! `PULSE_LINE_UPS=off` switches it off. When the House or a contract search does
+//! not answer, what was read before is used in its place. A stock whose search failed
+//! with nothing read before is left out and counted (`unanswered`, migration 052):
+//! that reading is stored but not complete, so the next call reads again.
 
 use crate::house_trades;
 use chrono::{NaiveDate, NaiveDateTime};
@@ -237,6 +240,12 @@ fn summarize(awards: &[Award], more: bool) -> Option<NewContracts> {
     })
 }
 
+/// Where contracts are asked: USASpending, or a stand-in in the tests.
+struct AwardSearch<'a> {
+    client: &'a reqwest::Client,
+    url: &'a str,
+}
+
 async fn answer(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
     let resp = request.send().await?;
     if !resp.status().is_success() {
@@ -249,7 +258,7 @@ async fn answer(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
 /// words, so each recipient must be proven to be the company, by its own name or by
 /// the parent the government has on file ("Accenture Federal Services" -> "Accenture plc").
 async fn new_contracts(
-    client: &reqwest::Client,
+    search: &AwardSearch<'_>,
     companies: &mut Companies<'_>,
     ticker: &str,
     name: &str,
@@ -272,7 +281,7 @@ async fn new_contracts(
         "limit": PAGE, "page": 1, "sort": "Award Amount", "order": "desc",
     });
     *calls += 1;
-    let body = answer(client.post(format!("{AWARDS}/search/spending_by_award/")).json(&query)).await?;
+    let body = answer(search.client.post(format!("{}/search/spending_by_award/", search.url)).json(&query)).await?;
     let mut awards = parse_awards(&body, since, today)?;
 
     let mut ours: HashMap<String, bool> = HashMap::new();
@@ -289,7 +298,7 @@ async fn new_contracts(
             lookups += 1;
             tokio::time::sleep(CALL_GAP).await;
             *calls += 1;
-            let detail = answer(client.get(format!("{AWARDS}/awards/{}/", a.id))).await?;
+            let detail = answer(search.client.get(format!("{}/awards/{}/", search.url, a.id))).await?;
             let parent = detail["recipient"]["parent_recipient_name"].as_str().unwrap_or_default();
             proven = !parent.is_empty() && companies.belongs(-1, parent, ticker);
         }
@@ -317,12 +326,63 @@ fn company_name(conn: &Connection, companies: &mut Companies<'_>, ticker: &str, 
         .filter(|n| !n.is_empty())
 }
 
-pub fn store(conn: &Connection, items: &[LineUp], now: NaiveDateTime) -> anyhow::Result<()> {
+/// A stock that both insiders and House members bought, before its contracts are
+/// known: ticker, insiders, the company's name on their forms, House members.
+type Candidate = (String, InsiderBuys, String, PoliticianBuys);
+
+/// The candidates that also signed a new contract, and how many are left out only
+/// because their search failed with no earlier contract known.
+async fn with_contracts(
+    conn: &Connection,
+    search: &AwardSearch<'_>,
+    candidates: Vec<Candidate>,
+    since: NaiveDate,
+    today: NaiveDate,
+    calls: &mut u32,
+) -> (Vec<LineUp>, usize) {
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let known = known_contracts(conn, since);
+    let mut companies = Companies::new(conn);
+    let mut items = Vec::new();
+    let mut unanswered = 0;
+    for (ticker, insiders, on_forms, politicians) in candidates {
+        let Some(company) = company_name(conn, &mut companies, &ticker, &on_forms) else { continue };
+        if *calls > 0 {
+            tokio::time::sleep(CALL_GAP).await;
+        }
+        let asked = new_contracts(search, &mut companies, &ticker, &company, since, today, calls);
+        let answer = match tokio::time::timeout_at(deadline, asked).await {
+            Ok(answer) => answer,
+            Err(_) => Err(anyhow::anyhow!("no time left ({} seconds for all)", BUDGET.as_secs())),
+        };
+        // One company that cannot be asked must not cost the others.
+        let contracts = match (answer, known.get(&ticker)) {
+            (Ok(contracts), _) => contracts,
+            (Err(e), Some(last)) => {
+                tracing::warn!("Line-ups: contracts of {ticker} not read, using the last known: {e:#}");
+                Some(last.clone())
+            }
+            (Err(e), None) => {
+                tracing::warn!("Line-ups: contracts of {ticker} not read and none known, asked again next time: {e:#}");
+                unanswered += 1;
+                None
+            }
+        };
+        if let Some(contracts) = contracts {
+            let latest = [&insiders.filed, &politicians.filed, &contracts.signed].into_iter().max().cloned().unwrap_or_default();
+            items.push(LineUp { ticker, company, latest, insiders, politicians, contracts });
+        }
+    }
+    (items, unanswered)
+}
+
+/// `unanswered`: stocks missing from `items` because their contract search failed.
+pub fn store(conn: &Connection, items: &[LineUp], unanswered: usize, now: NaiveDateTime) -> anyhow::Result<()> {
     let day = now.date();
     conn.execute("DELETE FROM stock_line_ups WHERE day < ?1", [(day - chrono::Duration::days(KEEP_DAYS)).to_string()])?;
     conn.execute(
-        "INSERT OR REPLACE INTO stock_line_ups (day, read_at, items) VALUES (?1, ?2, ?3)",
-        params![day.to_string(), now.format(STAMP).to_string(), serde_json::to_string(items)?],
+        "INSERT OR REPLACE INTO stock_line_ups (day, read_at, items, unanswered) VALUES (?1, ?2, ?3, ?4)",
+        params![day.to_string(), now.format(STAMP).to_string(), serde_json::to_string(items)?, unanswered as i64],
     )?;
     Ok(())
 }
@@ -335,12 +395,15 @@ fn known_contracts(conn: &Connection, since: NaiveDate) -> HashMap<String, NewCo
     items.into_iter().filter(|i| i.contracts.signed >= since.to_string()).map(|i| (i.ticker, i.contracts)).collect()
 }
 
+/// Whether the newest reading is recent and complete.
 fn fresh(conn: &Connection, now: NaiveDateTime) -> bool {
-    conn.query_row("SELECT MAX(read_at) FROM stock_line_ups", [], |r| r.get::<_, Option<String>>(0))
-        .ok()
-        .flatten()
-        .and_then(|s| NaiveDateTime::parse_from_str(&s, STAMP).ok())
-        .is_some_and(|at| at <= now && now - at < chrono::Duration::hours(REFRESH_HOURS))
+    conn.query_row("SELECT read_at, unanswered FROM stock_line_ups ORDER BY read_at DESC LIMIT 1", [], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })
+    .ok()
+    .filter(|(_, unanswered)| *unanswered == 0)
+    .and_then(|(at, _)| NaiveDateTime::parse_from_str(&at, STAMP).ok())
+    .is_some_and(|at| at <= now && now - at < chrono::Duration::hours(REFRESH_HOURS))
 }
 
 fn switched_off(value: Option<&str>) -> bool {
@@ -392,7 +455,7 @@ pub async fn refresh(db_path: &std::path::Path, force: bool) -> anyhow::Result<O
     };
 
     let politicians = politician_buys(&conn, since, today)?;
-    let mut both: Vec<(String, InsiderBuys, String, PoliticianBuys)> = insider_buys(&form4s(&conn, since, today)?)
+    let mut both: Vec<Candidate> = insider_buys(&form4s(&conn, since, today)?)
         .into_iter()
         .filter_map(|(ticker, (insiders, name))| {
             let politicians = politicians.get(&ticker)?.clone();
@@ -402,36 +465,14 @@ pub async fn refresh(db_path: &std::path::Path, force: bool) -> anyhow::Result<O
     both.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut calls = 0;
-    let deadline = tokio::time::Instant::now() + BUDGET;
     let checked = both.len();
-    let known = known_contracts(&conn, since);
-    let mut companies = Companies::new(&conn);
-    let mut items = Vec::new();
-    for (ticker, insiders, on_forms, politicians) in both {
-        let Some(company) = company_name(&conn, &mut companies, &ticker, &on_forms) else { continue };
-        if calls > 0 {
-            tokio::time::sleep(CALL_GAP).await;
-        }
-        let search = new_contracts(&client, &mut companies, &ticker, &company, since, today, &mut calls);
-        let answer = match tokio::time::timeout_at(deadline, search).await {
-            Ok(answer) => answer,
-            Err(_) => Err(anyhow::anyhow!("no time left ({} seconds for all)", BUDGET.as_secs())),
-        };
-        // One company that cannot be asked must not cost the others.
-        let contracts = answer.unwrap_or_else(|e| {
-            tracing::warn!("Line-ups: contracts of {ticker} not read, using the last known: {e:#}");
-            known.get(&ticker).cloned()
-        });
-        if let Some(contracts) = contracts {
-            let latest = [&insiders.filed, &politicians.filed, &contracts.signed].into_iter().max().cloned().unwrap_or_default();
-            items.push(LineUp { ticker, company, latest, insiders, politicians, contracts });
-        }
-    }
+    let search = AwardSearch { client: &client, url: AWARDS };
+    let (mut items, unanswered) = with_contracts(&conn, &search, both, since, today, &mut calls).await;
     crate::db::log_fetch_calls(&conn, "usaspending", "line_ups", calls);
     sort(&mut items);
-    store(&conn, &items, now)?;
+    store(&conn, &items, unanswered, now)?;
     tracing::info!(
-        "Line-ups: {} of {checked} stocks bought by both insiders and House members also signed a contract [{}]; House reports: {} read, {} unreadable, {} left for the next run",
+        "Line-ups: {} of {checked} stocks bought by both insiders and House members also signed a contract [{}], {unanswered} could not be asked; House reports: {} read, {} unreadable, {} left for the next run",
         items.len(),
         items.iter().map(|i| i.ticker.as_str()).collect::<Vec<_>>().join(", "),
         house.read,
@@ -586,12 +627,12 @@ mod tests {
             "contracts": { "count": 1, "more": false, "dollars": 2e6, "agency": "Energy", "recipient": "ACME", "signed": "2026-10-01", "url": "u" },
         }))
         .unwrap();
-        store(&conn, std::slice::from_ref(&item), at("2026-12-22T08:00:00")).unwrap();
+        store(&conn, std::slice::from_ref(&item), 0, at("2026-12-22T08:00:00")).unwrap();
         assert!(fresh(&conn, at("2026-12-22T10:59:00")));
         assert!(!fresh(&conn, at("2026-12-22T11:00:00")));
         assert_eq!(known_contracts(&conn, d(SINCE)).get("ACME"), Some(&item.contracts));
         assert!(known_contracts(&conn, d("2026-10-02")).is_empty(), "signed too long ago by now");
-        store(&conn, &[], at("2026-12-22T11:00:00")).unwrap();
+        store(&conn, &[], 0, at("2026-12-22T11:00:00")).unwrap();
         let items: String = conn.query_row("SELECT items FROM stock_line_ups", [], |r| r.get(0)).unwrap();
         assert_eq!(items, "[]");
 
@@ -599,6 +640,92 @@ mod tests {
         list[2].ticker = "A".into();
         sort(&mut list);
         assert_eq!(list.each_ref().map(|i| i.ticker.as_str()), ["ACME", "A", "B"]);
+    }
+
+    /// A stand-in for USASpending on this machine: each connection gets the next of
+    /// `replies` (status, body). A client that asks once more gets no connection.
+    async fn stand_in(replies: Vec<(u16, Value)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // Head and body: closing with unread bytes would reset the connection.
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_lowercase();
+                    let whole = text.split_once("\r\n\r\n").is_some_and(|(head, sent)| {
+                        let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+                        sent.len() >= length
+                    });
+                    if n == 0 || whole {
+                        break;
+                    }
+                }
+                let body = body.to_string();
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.shutdown().await.ok();
+            }
+        });
+        base
+    }
+
+    /// Reads the contracts of everything in `conn` from a stand-in, stores the list
+    /// as of `now` and returns its tickers and how many stocks were not answered.
+    async fn read(conn: &Connection, now: &str, replies: Vec<(u16, Value)>) -> (Vec<String>, usize) {
+        let base = stand_in(replies).await;
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let politicians = politician_buys(conn, d(SINCE), d(TODAY)).unwrap();
+        let mut both: Vec<Candidate> =
+            buys(conn).into_iter().map(|(t, (insiders, name))| (t.clone(), insiders, name, politicians[&t].clone())).collect();
+        both.sort_by(|a, b| a.0.cmp(&b.0));
+        let (items, unanswered) = with_contracts(conn, &AwardSearch { client: &client, url: &base }, both, d(SINCE), d(TODAY), &mut 0).await;
+        store(conn, &items, unanswered, NaiveDateTime::parse_from_str(now, STAMP).unwrap()).unwrap();
+        (items.into_iter().map(|i| i.ticker).collect(), unanswered)
+    }
+
+    #[tokio::test]
+    async fn a_failed_contract_search_leaves_the_reading_incomplete() {
+        let conn = db();
+        for (ticker, name) in [("ACME", "Acme Rockets Corp"), ("ZETA", "Zeta Turbines Inc")] {
+            form4(&conn, name, (ticker, "Doe Jane", "P", 50_000.0, "2026-11-02", ticker));
+            house(&conn, ticker, "Ann A", "2026-10-10", &[(ticker, "P", "2026-10-01", 1001.0)]);
+            conn.execute("INSERT INTO entities (name, name_normalized, entity_type, first_seen, last_seen) VALUES (?1, LOWER(?1), 'company', 'x', 'x')", [name]).unwrap();
+            conn.execute(
+                "INSERT INTO entity_tickers (entity_id, ticker, confidence) VALUES (last_insert_rowid(), ?1, 1.0)",
+                [ticker],
+            )
+            .unwrap();
+        }
+        let at = |s: &str| NaiveDateTime::parse_from_str(s, STAMP).unwrap();
+        let down = || (503, json!({ "detail": "down" }));
+        let none = || (200, json!({ "results": [] }));
+        let signed = |recipient: &str| {
+            (200, json!({ "results": [{ "generated_internal_id": "CONT_AWD_1", "Recipient Name": recipient, "Award Amount": 2e6,
+                "Awarding Agency": "Department of Energy", "Base Obligation Date": "2026-10-01" }] }))
+        };
+        let list = |tickers: &[&str]| tickers.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+
+        // An outage on the first reading: nothing is known, so nothing is settled.
+        assert_eq!(read(&conn, "2026-12-22T08:00:00", vec![down(), down()]).await, (list(&[]), 2));
+        assert!(!fresh(&conn, at("2026-12-22T08:01:00")));
+
+        // One answers: it is listed, and the other is still asked again.
+        assert_eq!(read(&conn, "2026-12-22T08:10:00", vec![signed("ACME ROCKETS CORP"), down()]).await, (list(&["ACME"]), 1));
+        assert!(!fresh(&conn, at("2026-12-22T08:11:00")));
+
+        // "No contracts" is an answer; a failure covered by the last list is not a gap.
+        assert_eq!(read(&conn, "2026-12-22T08:20:00", vec![down(), none()]).await, (list(&["ACME"]), 0));
+        assert!(fresh(&conn, at("2026-12-22T08:21:00")));
+
+        // The next day's incomplete reading counts, not the complete one before it.
+        assert_eq!(read(&conn, "2026-12-23T08:00:00", vec![none(), down()]).await, (list(&[]), 1));
+        assert!(!fresh(&conn, at("2026-12-23T08:01:00")));
     }
 
     /// The House trades must never reach what the trading signals are computed from.
