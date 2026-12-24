@@ -3,7 +3,7 @@
 	import { isTauri } from '$lib/tauri/mock';
 	import { getTradeDetail, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
 	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, WholeTrade } from '$lib/tauri/types';
-	import { parseTradeReason } from '$lib/trade-reason';
+	import { entryReason, entryTiming } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 	import { brokerStopBasis, brokerStopNote } from '$lib/broker-stop';
 
@@ -50,7 +50,7 @@
 				.then(w => { if (loadedId === id) whole = w[id]; })
 				.catch(() => {});
 		}
-		if (detail && parseTradeReason(detail.trade.signal_profile)?.kind === 'auto') {
+		if (detail && entryReason(detail.entry_trigger, detail.trade.signal_profile)?.kind === 'auto') {
 			loadRationale(id, false);
 		}
 	}
@@ -84,7 +84,7 @@
 	// they never influenced this or any trade's entry decision.
 	const ZERO_WEIGHT_DIMS = new Set<keyof TradeSignalSnapshot>(['institutional', 'supply_chain']);
 
-	let reason = $derived(detail ? parseTradeReason(detail.trade.signal_profile) : null);
+	let reason = $derived(detail ? entryReason(detail.entry_trigger, detail.trade.signal_profile) : null);
 	let isOpen = $derived(detail?.trade.status === 'open');
 	// position_size is dollar notional; unrealized P&L scales it by price move.
 	let livePnlPct = $derived(
@@ -140,7 +140,7 @@
 						t.status === 'stopped_out' ? 'bg-rose-500/15 text-rose-400' :
 						'bg-zinc-500/15 text-zinc-400'
 					}">{t.status}</span>
-					{#if reason?.kind === 'auto'}
+					{#if reason?.kind === 'auto' || reason?.kind === 'event'}
 						<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400">auto</span>
 					{:else if reason?.kind === 'manual'}
 						<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-zinc-500/15 text-zinc-400">manual</span>
@@ -189,14 +189,16 @@
 			</div>
 			<p class="mt-3 text-xs text-text-secondary leading-relaxed">
 				{#if reason?.kind === 'auto'}
-					Placed automatically by the daily fetcher pipeline (Phase 13.5).
+					Placed automatically by Pulse.
 					{#if detail.entry_signals?.computed_at}
 						Convergence was computed on <span class="font-mono">{detail.entry_signals.computed_at.slice(0, 10)}</span>
 						with {detail.entry_signals.source_diversity} independent source type{detail.entry_signals.source_diversity === 1 ? '' : 's'} aligned
 						and compound score <span class="font-mono">{detail.entry_signals.compound_score.toFixed(2)}</span> above the 0.30 entry gate.
 					{/if}
-					The buy fired on the first scheduled pipeline run after detection (slots at 7:00, 12:00, 18:00, 22:00) —
-					the fill time is run start plus pipeline duration, not a chosen market timing.
+					{entryTiming(t.entry_date)}
+				{:else if reason?.kind === 'event'}
+					Placed automatically by Pulse: {detail.explanation.headline.charAt(0).toLowerCase() + detail.explanation.headline.slice(1)}.
+					{entryTiming(t.entry_date)}
 				{:else if reason?.kind === 'manual'}
 					Opened manually from the Signals page.
 				{:else if reason?.kind === 'reconciled'}
@@ -209,10 +211,12 @@
 		</div>
 
 		<!-- Why this trade -->
-		{#if reason?.kind === 'auto'}
-			{@const sz = detail.sizing}
-			{@const sizedAt = money.invested}
-			{@const sizingBase = sz.implied_sizing_base !== null && sz.tier_pct > 0 ? sizedAt / sz.tier_pct : null}
+		{#if reason?.kind === 'event'}
+			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
+				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this trade</h2>
+				<p class="text-xs text-text-secondary leading-relaxed">{detail.explanation.why}</p>
+			</div>
+		{:else if reason?.kind === 'auto'}
 			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
 				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this trade</h2>
 
@@ -296,12 +300,20 @@
 					(net insider sales beyond −$1M veto the trade).
 				</p>
 			</div>
+		{/if}
 
+		{#if reason?.kind === 'event' || reason?.kind === 'auto'}
+			{@const sz = detail.sizing}
+			{@const sizedAt = money.invested}
+			{@const sizingBase = sz.implied_sizing_base !== null && sz.tier_pct > 0 ? sizedAt / sz.tier_pct : null}
 			<!-- Why this amount -->
 			<!-- Sized by the whole trade: a trade sold in parts keeps only what was left. -->
 			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
 				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this amount</h2>
 				<p class="text-xs text-text-secondary leading-relaxed">
+					{#if sz.by_risk}
+					{detail.explanation.size ?? 'The size of this trade was not recorded.'}
+					{:else}
 					Compound score <span class="font-mono">{sz.score.toFixed(2)}</span> lands in the
 					<span class="font-mono">{(sz.tier_pct * 100).toFixed(0)}%</span> tier
 					(&gt;0.60 &rarr; 10%, &gt;0.40 &rarr; 5%, otherwise 2% of the portfolio).
@@ -314,6 +326,7 @@
 					Bounds: floor {fmt$(sz.entry_floor, 0)}, cap {fmt$(sz.entry_cap, 0)} per entry.
 					{#if sz.scale_in_count > 0}
 						Includes {sz.scale_in_count} scale-in{sz.scale_in_count === 1 ? '' : 's'} (1% of buying power each, added when the signal strengthened ≥ 1.2× while the position was green).
+					{/if}
 					{/if}
 				</p>
 			</div>
@@ -417,8 +430,9 @@
 				</div>
 
 				<p class="mt-3 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
-					Exits are evaluated once per pipeline run (4 scheduled slots/day), not tick-by-tick — a level can be
-					crossed intraday before the engine reacts. TP/SL is a price condition, not a scheduled time.
+					Pulse checks these levels once an hour while the US market is open, from 10:00 New York time, so a
+					price can cross one before Pulse reacts. The stop at Alpaca does not wait for that check: it works
+					whenever the market is open.
 				</p>
 			</div>
 		{/if}

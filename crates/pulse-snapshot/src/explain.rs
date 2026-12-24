@@ -606,6 +606,13 @@ fn now(f: &TradeFacts) -> Option<String> {
     )
 }
 
+/// The size came from the risk rules (how much the stock swings), not from the older score
+/// tiers: every event buy, and convergence buys since the sizing was recorded with the trade.
+pub fn sized_by_risk(f: &TradeFacts) -> bool {
+    f.entry_trigger != "convergence"
+        || parse(&f.entry_context).get("sizing").is_some_and(Value::is_object)
+}
+
 pub fn explain(f: &TradeFacts) -> Explanation {
     let profile = parse(&f.signal_profile);
     let ctx = parse(&f.entry_context);
@@ -688,16 +695,33 @@ pub fn load_closed(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Trad
          ORDER BY pt.exit_date DESC, pt.id DESC LIMIT ?1"
     );
     let mut trades = load(conn, &sql, [limit as i64])?;
-    // A trade sold in parts kept only what was left after the earlier sales and the last
-    // sale's price; tell the whole trade instead.
     for t in &mut trades {
-        if let Some(w) = crate::whole_trade::whole_trade(conn, t.id) {
-            t.position_size = w.invested;
-            t.exit_price = Some(w.exit_price);
-            t.exit_sales = w.sales;
-        }
+        tell_whole_trade(conn, t);
     }
     Ok(trades)
+}
+
+/// One trade by id, open or closed (the trade detail page); `None` when there is no such trade.
+pub fn load_one(conn: &Connection, id: i64) -> rusqlite::Result<Option<TradeFacts>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM paper_trades pt LEFT JOIN entities e ON e.id = pt.entity_id
+         WHERE pt.id = ?1"
+    );
+    let mut trade = load(conn, &sql, [id])?.pop();
+    if let Some(t) = trade.as_mut().filter(|t| t.status != "open") {
+        tell_whole_trade(conn, t);
+    }
+    Ok(trade)
+}
+
+/// A closed trade sold in parts kept only what was left after the earlier sales and the last
+/// sale's price; tell the whole trade instead.
+fn tell_whole_trade(conn: &Connection, t: &mut TradeFacts) {
+    if let Some(w) = crate::whole_trade::whole_trade(conn, t.id) {
+        t.position_size = w.invested;
+        t.exit_price = Some(w.exit_price);
+        t.exit_sales = w.sales;
+    }
 }
 
 #[cfg(test)]

@@ -727,10 +727,16 @@ export interface TradeSizing {
 	clamped: boolean;
 	implied_sizing_base: number | null;
 	scale_in_count: number;
+	/** Sized by the risk rules: the score tiers do not explain this trade. */
+	by_risk: boolean;
 }
 
 export interface TradeDetail {
 	trade: PaperTrade;
+	/** What opened the trade: 'convergence', 'insider_director_buy', 'news_surprise'... */
+	entry_trigger: string;
+	explanation: TradeExplanation;
+	/** The company's name, only when it is proven to be the ticker's. */
 	entity_name: string | null;
 	created_at: string | null;
 	alpaca_order_id: string | null;
