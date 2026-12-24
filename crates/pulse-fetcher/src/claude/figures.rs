@@ -216,6 +216,23 @@ fn shares(tokens: &[Token]) -> Vec<f64> {
     out
 }
 
+/// "the third page" for "page 3".
+fn ordinal_word(word: &str) -> Option<f64> {
+    Some(match word {
+        "first" | "primo" | "prima" => 1.0,
+        "second" | "secondo" | "seconda" => 2.0,
+        "third" | "terzo" | "terza" => 3.0,
+        "fourth" | "quarto" | "quarta" => 4.0,
+        "fifth" | "quinto" | "quinta" => 5.0,
+        "sixth" | "sesto" | "sesta" => 6.0,
+        "seventh" | "settimo" | "settima" => 7.0,
+        "eighth" | "ottavo" | "ottava" => 8.0,
+        "ninth" | "nono" | "nona" => 9.0,
+        "tenth" | "decimo" | "decima" => 10.0,
+        _ => return None,
+    })
+}
+
 /// What a word after a number multiplies it by in the source: also "five hundred",
 /// "two decades".
 fn source_scale(word: &str) -> Option<f64> {
@@ -232,6 +249,7 @@ fn source_values(text: &str) -> Vec<f64> {
     let text = text.replace(['é', 'è'], "e").replace("{,}", ",");
     let tokens = tokens(&text);
     let mut values = shares(&tokens);
+    values.extend(tokens.iter().filter_map(|t| ordinal_word(&t.text)));
     // The last amount with a scale word and where it was: "10 milioni e 840 mila".
     let mut larger: (usize, f64, Vec<f64>) = (0, 1.0, Vec::new());
     // The readings of the number being built and how many words ago it was.
@@ -447,7 +465,7 @@ fn claims(text: &str, is_headline: bool) -> Vec<Claim> {
 /// The words in a link, which the model is given too: ".../manovra-183-milioni-in-3-anni".
 /// Only parts written as a phrase, not dates, numbers of an article or coded links.
 fn link_words(url: &str) -> String {
-    let phrases: Vec<String> = url.split(['/', '?']).filter(|part| part.matches('-').count() >= 3 && part.len() < 200)
+    let phrases: Vec<String> = url.split(['/', '?']).filter(|part| part.matches(['-', '_']).count() >= 3 && part.len() < 200)
         .map(|part| part.replace(['-', '_'], " ")).collect();
     phrases.join("\n\n")
 }
@@ -625,6 +643,9 @@ mod tests {
         let mut s = story("Manovra, le ultime correzioni", "", "Budget: \u{20ac}183 Million Left", "");
         s.article.url = "https://www.ansa.it/politica/2026/12/20/manovra-183-milioni-in-3-anni_ab.html".into();
         assert!(unsupported(&s).is_empty());
+        // Repubblica joins the words with underscores.
+        s.article.url = "https://www.repubblica.it/en/news/2026/12/20/news/budget_correction_183_million_left-425797229/".into();
+        assert!(unsupported(&s).is_empty());
         s.article.url = "https://www.ansa.it/politica/2026/12/20/183.html".into();
         assert_eq!(unsupported(&s), ["183 million in the headline"]);
     }
@@ -634,6 +655,8 @@ mod tests {
         let s = |headline: &str| unsupported(&story("2 hospitalized, 2 in custody", "", headline, ""));
         assert_eq!(s("Crash Leaves 2 Hospitalized, 5 in Custody"), ["5 in the headline"]);
         assert!(s("Crash Leaves 2 Hospitalized").is_empty());
+        let google = story("", "log in after the third page of results", "Google Mandates Login After Page 3", "");
+        assert!(unsupported(&google).is_empty());
     }
 
     #[test]
