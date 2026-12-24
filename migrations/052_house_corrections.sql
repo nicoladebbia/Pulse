@@ -1,0 +1,14 @@
+-- Migration 052: how a House member marked each reported trade.
+--
+-- A member may report the same stock and day in two reports: a second trade (their
+-- spouse's, another account's) or a correction of the first. The report says which
+-- on every row ("Filing Status"), so a later report no longer hides an earlier one
+-- unless it is marked as a correction (`crates/pulse-fetcher/src/line_ups.rs`).
+--
+--   mark  'N' a trade of its own, 'A' amended (replaces one reported earlier),
+--         'D' deleted (takes back one reported earlier). NULL: read before this
+--         migration; the fetcher opens such a report again.
+--
+-- `side` keeps what the row says, also on a deleted one. The side 'D' that
+-- migration 051 describes is only on rows with a NULL mark.
+ALTER TABLE house_trades ADD COLUMN mark TEXT;

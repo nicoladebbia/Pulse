@@ -41,10 +41,42 @@ pub struct Filing {
     pub url: String,
 }
 
+/// What the member says a reported row is (its "Filing Status").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mark {
+    New,
+    /// Replaces a trade in an earlier report.
+    Amended,
+    /// Takes back a trade in an earlier report.
+    Deleted,
+}
+
+impl Mark {
+    /// As stored in `house_trades.mark`. A row read before marks were kept has none,
+    /// and a taken-back trade the side 'D'.
+    pub fn stored(mark: Option<&str>, side: &str) -> Self {
+        match mark {
+            Some("A") => Self::Amended,
+            Some("D") => Self::Deleted,
+            None if side == "D" => Self::Deleted,
+            _ => Self::New,
+        }
+    }
+
+    fn letter(self) -> &'static str {
+        match self {
+            Self::New => "N",
+            Self::Amended => "A",
+            Self::Deleted => "D",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trade {
     pub ticker: String,
     pub side: char,
+    pub mark: Mark,
     pub traded: NaiveDate,
     pub amount_low: f64,
     pub amount_high: Option<f64>,
@@ -195,19 +227,29 @@ static ROW: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid pattern")
 });
-/// The report's own note under a trade ("Filing Status: Deleted"). Such a row is kept
-/// as side 'D', so that it takes back the same trade in the member's earlier report.
-static DELETED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^.{0,40}?F\s*S\s*:\s*Delet").expect("valid pattern"));
+/// The report's own note under a trade ("Filing Status: Amended"). After the end of a
+/// page the heading of the next one (about 100 characters) comes in between. The first
+/// note is the trade's own, and no '[' keeps it from being the next trade's.
+static STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[^\[]{0,200}?F\s*S\s*:\s*(\w+)").expect("valid pattern"));
+
+/// `after` is the text behind a trade's amount.
+fn mark(after: &str) -> Mark {
+    match STATUS.captures(after) {
+        Some(c) if c[1].starts_with("Amend") => Mark::Amended,
+        Some(c) if c[1].starts_with("Delet") => Mark::Deleted,
+        _ => Mark::New,
+    }
+}
 
 pub fn parse_trades(text: &str) -> Vec<Trade> {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let dollars = |m: regex::Match| m.as_str().replace(',', "").parse::<f64>().ok();
     ROW.captures_iter(&text)
         .filter_map(|c| {
-            let deleted = DELETED.is_match(&text[c.get(0).map_or(0, |m| m.end())..]);
             Some(Trade {
                 ticker: c[1].replace(['.', '/'], "-"),
-                side: if deleted { 'D' } else { c[2].chars().next()? },
+                side: c[2].chars().next()?,
+                mark: mark(&text[c.get(0)?.end()..]),
                 traded: us_date(&c[3])?,
                 amount_low: c.get(4).or(c.get(5)).or(c.get(7)).and_then(dollars)?,
                 amount_high: c.get(6).or(c.get(7)).and_then(dollars),
@@ -227,8 +269,8 @@ fn store(conn: &Connection, f: &Filing, trades: Option<&[Trade]>) -> rusqlite::R
     )?;
     for (i, t) in trades.unwrap_or_default().iter().enumerate() {
         tx.execute(
-            "INSERT INTO house_trades (doc_id, seq, ticker, side, traded, amount_low, amount_high) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![f.doc_id, i as i64, t.ticker, t.side.to_string(), t.traded.to_string(), t.amount_low, t.amount_high],
+            "INSERT INTO house_trades (doc_id, seq, ticker, side, traded, amount_low, amount_high, mark) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![f.doc_id, i as i64, t.ticker, t.side.to_string(), t.traded.to_string(), t.amount_low, t.amount_high, t.mark.letter()],
         )?;
     }
     tx.commit()
@@ -274,6 +316,14 @@ pub struct Update {
     pub left: usize,
 }
 
+/// The reports that need no opening: all in the database except those read before
+/// each trade's mark was kept.
+fn known(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
+    conn.prepare("SELECT doc_id FROM house_filings WHERE doc_id NOT IN (SELECT doc_id FROM house_trades WHERE mark IS NULL)")?
+        .query_map([], |r| r.get(0))?
+        .collect()
+}
+
 /// Read the reports filed since `since` that are not in the database yet, until
 /// `deadline`. Returns what was done; `calls` counts the requests.
 pub async fn update(
@@ -294,8 +344,7 @@ pub async fn update(
             None => anyhow::bail!("the House has no list of filings for {year}"),
         }
     }
-    let known: HashSet<String> =
-        conn.prepare("SELECT doc_id FROM house_filings")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let known = known(conn)?;
     filings.retain(|f| f.filed >= since && f.filed <= today && !known.contains(&f.doc_id));
     filings.sort_by(|a, b| (b.filed, &b.doc_id).cmp(&(a.filed, &a.doc_id)));
     filings.dedup_by(|a, b| a.doc_id == b.doc_id);
@@ -362,16 +411,24 @@ mod tests {
             Big One (BIG) [ST] P 11/13/2026 12/02/2026 Over $50,000,000 F S : New
             Mistake Co (OOPS) [ST] P 11/13/2026 12/02/2026 $1,001 - $15,000 F S : Deleted
             Small Co (TINY) [ST] S 10/21/2026 10/21/2026 $344.99 F S : New
+            Fixed Co (FIXD) [ST] S 10/21/2026 10/21/2026 $1,001 - $15,000 ID Owner Asset Transaction Type Date Notification Date Amount Cap. Gains > $200? F S: Amended
+            Plain Co (PLN) [ST] S 10/21/2026 10/21/2026 $1,001 - $15,000 F S: New 2000154444 Next Co (NEXT) [ST] P 10/21/2026 10/21/2026 $1,001 - $15,000 F S: Amended
+            No Note (NONE) [ST] S 10/21/2026 10/21/2026 $1,001 - $15,000 Last Co (LAST) [ST] S 10/21/2026 10/21/2026 $1,001 - $15,000 F S: Deleted
             Cut Range (CUT) [ST] P 11/13/2026 12/02/2026 $1,001 - ID Owner Asset";
-        let t = |ticker: &str, side, day, low, high| Trade { ticker: ticker.into(), side, traded: d(day), amount_low: low, amount_high: high };
+        let t = |ticker: &str, side, day, low, high| Trade { ticker: ticker.into(), side, mark: Mark::New, traded: d(day), amount_low: low, amount_high: high };
         assert_eq!(
             parse_trades(text),
             vec![
                 t("AKAM", 'P', "2026-11-25", 1001.0, Some(15000.0)),
                 t("BRK-B", 'S', "2026-11-12", 50001.0, Some(100000.0)),
                 t("BIG", 'P', "2026-11-13", 50000000.0, None),
-                t("OOPS", 'D', "2026-11-13", 1001.0, Some(15000.0)),
+                Trade { mark: Mark::Deleted, ..t("OOPS", 'P', "2026-11-13", 1001.0, Some(15000.0)) },
                 t("TINY", 'S', "2026-10-21", 344.99, Some(344.99)),
+                Trade { mark: Mark::Amended, ..t("FIXD", 'S', "2026-10-21", 1001.0, Some(15000.0)) },
+                t("PLN", 'S', "2026-10-21", 1001.0, Some(15000.0)),
+                Trade { mark: Mark::Amended, ..t("NEXT", 'P', "2026-10-21", 1001.0, Some(15000.0)) },
+                t("NONE", 'S', "2026-10-21", 1001.0, Some(15000.0)),
+                Trade { mark: Mark::Deleted, ..t("LAST", 'S', "2026-10-21", 1001.0, Some(15000.0)) },
             ]
         );
     }
@@ -422,13 +479,19 @@ mod tests {
     fn a_report_is_kept_once_with_its_trades() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(include_str!("../../../migrations/051_line_ups.sql")).unwrap();
+        conn.execute_batch(include_str!("../../../migrations/052_house_corrections.sql")).unwrap();
         let f = &parse_index(INDEX, 2026).unwrap()[0];
         let trades = parse_trades("(AKAM) [ST] P 11/25/2026 12/02/2026 $1,001 - $15,000");
         store(&conn, f, Some(&trades)).unwrap();
         store(&conn, f, Some(&trades)).unwrap();
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(count("SELECT COUNT(*) FROM house_trades"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM house_trades WHERE mark = 'N'"), 1);
+        assert!(known(&conn).unwrap().contains(&f.doc_id));
+        conn.execute("UPDATE house_trades SET mark = NULL", []).unwrap();
+        assert!(known(&conn).unwrap().is_empty(), "read before marks were kept: opened once more");
+        store(&conn, f, Some(&trades)).unwrap();
         store(&conn, f, None).unwrap();
+        assert!(known(&conn).unwrap().contains(&f.doc_id), "a scan is not opened again");
         assert_eq!(count("SELECT COUNT(*) FROM house_trades"), 0);
         assert_eq!(count("SELECT COUNT(*) FROM house_filings WHERE status = 'unreadable'"), 1);
     }
@@ -443,7 +506,7 @@ mod tests {
             let doc = path.file_stem().unwrap().to_string_lossy().into_owned();
             println!("DOC {doc} {} {}", text.matches("[ST]").count(), text.trim().len());
             for t in parse_trades(&text) {
-                println!("ROW {doc} {} {} {} {} {}", t.ticker, t.side, t.traded, t.amount_low, t.amount_high.unwrap_or(0.0));
+                println!("ROW {doc} {} {} {:?} {} {} {}", t.ticker, t.side, t.mark, t.traded, t.amount_low, t.amount_high.unwrap_or(0.0));
             }
         }
     }
