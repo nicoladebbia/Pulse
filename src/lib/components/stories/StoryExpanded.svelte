@@ -207,13 +207,15 @@
 		</ul>
 	</div>
 
-	<!-- Why It Matters -->
-	<div class="mb-6 bg-bg-card border border-border rounded-lg p-4">
-		<h3 class="text-xs font-semibold uppercase tracking-wider text-text-muted mb-2">Why It Matters</h3>
-		<p class="text-sm text-text leading-relaxed">
-			{story.why_it_matters}
-		</p>
-	</div>
+	<!-- Why It Matters; a story known only from a teaser has none -->
+	{#if story.why_it_matters}
+		<div class="mb-6 bg-bg-card border border-border rounded-lg p-4">
+			<h3 class="text-xs font-semibold uppercase tracking-wider text-text-muted mb-2">Why It Matters</h3>
+			<p class="text-sm text-text leading-relaxed">
+				{story.why_it_matters}
+			</p>
+		</div>
+	{/if}
 
 	<!-- Entity Context -->
 	{#if storyEntities.length > 0}
@@ -244,22 +246,24 @@
 		</div>
 	{/if}
 
-	<!-- Watch Next — clickable deep dive -->
-	<div class="mb-6 bg-bg-card border border-border rounded-lg p-4 group">
-		<div class="flex items-center justify-between mb-2">
-			<h3 class="text-xs font-semibold uppercase tracking-wider text-text-muted">Watch Next</h3>
-			<button
-				class="text-xs text-ai opacity-0 group-hover:opacity-100 transition-opacity hover:underline disabled:opacity-30"
-				onclick={deepDiveWatchNext}
-				disabled={isAsking}
-			>
-				Deep dive →
-			</button>
+	<!-- Watch Next — clickable deep dive; a story known only from a teaser may have none -->
+	{#if story.what_to_watch}
+		<div class="mb-6 bg-bg-card border border-border rounded-lg p-4 group">
+			<div class="flex items-center justify-between mb-2">
+				<h3 class="text-xs font-semibold uppercase tracking-wider text-text-muted">Watch Next</h3>
+				<button
+					class="text-xs text-ai opacity-0 group-hover:opacity-100 transition-opacity hover:underline disabled:opacity-30"
+					onclick={deepDiveWatchNext}
+					disabled={isAsking}
+				>
+					Deep dive →
+				</button>
+			</div>
+			<p class="text-sm text-text leading-relaxed">
+				{story.what_to_watch}
+			</p>
 		</div>
-		<p class="text-sm text-text leading-relaxed">
-			{story.what_to_watch}
-		</p>
-	</div>
+	{/if}
 
 	<!-- Source + Ask More row -->
 	<div class="flex items-center justify-between pb-6 border-b border-border">

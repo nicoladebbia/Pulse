@@ -1,4 +1,5 @@
 use super::{cutoff, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
+use crate::article_text;
 use crate::sources::RawArticle;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -428,6 +429,35 @@ fn parse_summary(text: &str) -> serde_json::Result<SummaryResponse> {
             }
         Err(e)
     })
+}
+
+/// The system prompt and message that ask for one story's summary. A story with only
+/// a short text is asked for a short entry from that text, sent once and without markup.
+fn summary_request(article: &RawArticle) -> (&'static str, String) {
+    if article_text::is_teaser(&article.content_snippet) {
+        let text = article_text::text_beyond_title(article);
+        let text = if text.is_empty() { "(none: the title is all there is)" } else { &text };
+        let msg = format!(
+            "Source: {}\nTitle: {}\nText: {}\nSector: {}\n\nReturn valid JSON.",
+            article.source_name, article.title, text, article.sector
+        );
+        return (super::prompts::TEASER_SYSTEM, msg);
+    }
+    let msg = format!(
+        "Source: {}\nTitle: {}\nURL: {}\nSnippet: {}\nSector: {}\n\nReturn valid JSON.",
+        article.source_name, article.title, article.url, article.content_snippet, article.sector
+    );
+    (super::prompts::SUMMARY_SYSTEM, msg)
+}
+
+/// A teaser does not say why it matters, and asked for one line about it the model
+/// writes an opinion of its own ("a strategic shift") whatever the prompt says, so
+/// that field is always left empty; the app hides the box.
+fn without_guesses(mut story: SummarizedStory) -> SummarizedStory {
+    if article_text::is_teaser(&story.article.content_snippet) {
+        story.why_it_matters.clear();
+    }
+    story
 }
 
 /// Asks for a summary and, once, asks again: after an error, an answer that does
@@ -1074,18 +1104,15 @@ impl GroqClient {
     }
 
     pub async fn summarize_story(&self, article: &RawArticle) -> anyhow::Result<SummarizedStory> {
-        let system = super::prompts::SUMMARY_SYSTEM;
-        let user_msg = format!(
-            "Source: {}\nTitle: {}\nURL: {}\nSnippet: {}\nSector: {}\n\nReturn valid JSON.",
-            article.source_name, article.title, article.url, article.content_snippet, article.sector
-        );
+        let (system, user_msg) = summary_request(article);
 
         // The retry skips the cloud: gpt-oss-120b on Cerebras was seen leaving out
         // `why_it_matters` on the same story twice in a row, the local model did not.
-        summarize_twice(article, &user_msg, async |attempt, msg: String| {
+        let story = summarize_twice(article, &user_msg, async |attempt, msg: String| {
             self.call_with(FAST_MODEL, "summarize", system, &msg, 2000, attempt == 0).await
         })
-        .await
+        .await?;
+        Ok(without_guesses(story))
     }
 
     pub async fn analyze(&self, stories: &[SummarizedStory]) -> anyhow::Result<AnalysisResult> {
@@ -1746,6 +1773,51 @@ mod tests {
         })
         .await;
         (story, sent.into_inner().unwrap())
+    }
+
+    #[test]
+    fn a_teaser_is_asked_for_a_short_entry_and_an_article_for_the_analysis() {
+        let teaser = "The ministry says the aim is to streamline prices. Museums fear cuts.";
+        let mut article = bank_of_italy();
+        article.content_snippet = format!("{teaser}\n\nArticle text: {teaser}");
+        let (system, msg) = summary_request(&article);
+        assert_eq!(system, super::super::prompts::TEASER_SYSTEM);
+        assert_eq!(msg.matches(teaser).count(), 1, "{msg}");
+        assert!(msg.contains("Title: Bankitalia"), "{msg}");
+
+        article.content_snippet = "Bankitalia ANSA".into();
+        assert!(summary_request(&article).1.contains("Text: (none: the title is all there is)"));
+
+        article.content_snippet = format!("{teaser}\n\nArticle text: {}", "The ministry said more. ".repeat(40));
+        let (system, msg) = summary_request(&article);
+        assert_eq!(system, super::super::prompts::SUMMARY_SYSTEM);
+        assert!(msg.contains(&article.content_snippet), "{msg}");
+    }
+
+    #[test]
+    fn only_a_teaser_loses_its_why_it_matters() {
+        let story = |content: &str| {
+            let mut article = bank_of_italy();
+            article.content_snippet = content.into();
+            without_guesses(parse_summary(&answer("S.", "A strategic shift.", "Friday.")).unwrap().into_story(&article))
+        };
+        let teaser = story("Museums fear cuts.");
+        assert_eq!((teaser.summary.as_str(), teaser.why_it_matters.as_str(), teaser.what_to_watch.as_str()), ("S.", "", "Friday."));
+        assert_eq!(story(&"The ministry said more. ".repeat(40)).why_it_matters, "A strategic shift.");
+    }
+
+    #[test]
+    fn both_summary_prompts_name_every_field_and_only_one_asks_for_length() {
+        use super::super::prompts::{SUMMARY_SYSTEM, TEASER_SYSTEM};
+        for prompt in [SUMMARY_SYSTEM, TEASER_SYSTEM] {
+            for key in ["headline", "summary", "key_facts", "why_it_matters", "what_to_watch",
+                "importance_score", "sentiment", "novelty", "event_type"] {
+                assert!(prompt.contains(&format!("\"{key}\": ")), "{key}");
+            }
+            assert!(prompt.contains("importance_score guide for AI sector"));
+        }
+        assert!(SUMMARY_SYSTEM.contains("at least 200 words"));
+        assert!(!TEASER_SYSTEM.contains("200 words") && !TEASER_SYSTEM.contains("Shopify"));
     }
 
     #[tokio::test(start_paused = true)]

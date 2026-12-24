@@ -374,6 +374,83 @@ async fn fetch_body(client: &reqwest::Client, url: &str) -> Option<String> {
     if text.len() >= MIN_PARAGRAPH_CHARS { Some(text) } else { None }
 }
 
+/// Longest source text, in characters, that still counts as a teaser. The feeds
+/// reader cuts snippets at 500, so a story with nothing but its snippet is one.
+const TEASER_MAX_CHARS: usize = 500;
+
+/// What stands between a feed snippet and the article's body in `content_snippet`.
+const BODY_MARKER: &str = "\n\nArticle text: ";
+
+/// The text a story really has: snippet and body, tags and entities gone, and only
+/// once when one repeats the other. The page of a paywalled story often gives just
+/// the teaser again, which made two sentences look like four.
+pub fn source_text(content: &str) -> String {
+    let plain = |t: &str| decode_numeric_entities(&decode_entities(t)).split_whitespace().collect::<Vec<_>>().join(" ");
+    let (snippet, body) = content.split_once(BODY_MARKER).unwrap_or((content, ""));
+    // Only a snippet can be HTML (Google News gives a link); a bare "<" is text.
+    let snippet = if snippet.contains("</") { plain(&strip_tags(snippet)) } else { plain(snippet) };
+    let body = plain(body);
+    // Feeds end a shortened snippet in "...", "[…]" or "[...]".
+    let start = snippet.trim_end_matches(['.', '…', '[', ']', ' ']);
+    if body.is_empty() || snippet.contains(body.as_str()) {
+        snippet
+    } else if body.contains(start) {
+        body
+    } else {
+        format!("{snippet} {body}")
+    }
+}
+
+/// `&#8217;` and `&#x2019;` as the characters they stand for; WordPress feeds (WSVN)
+/// encode their text twice, so these are left after the first reading.
+fn decode_numeric_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("&#") {
+        out.push_str(&rest[..at]);
+        let entity = &rest[at + 2..];
+        let decoded = entity.split_once(';').and_then(|(code, after)| {
+            let number = match code.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => code.parse().ok()?,
+            };
+            Some((char::from_u32(number)?, after))
+        });
+        match decoded {
+            Some((c, after)) => {
+                out.push(c);
+                rest = after;
+            }
+            None => {
+                out.push_str("&#");
+                rest = entity;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What a story's text says beyond its title: the text without the title, the
+/// publisher's name (Google News repeats both) and Hacker News' links and counts.
+/// Empty when the title is all there is.
+pub fn text_beyond_title(a: &RawArticle) -> String {
+    let text = source_text(&a.content_snippet);
+    let text = ["Article URL: ", "Comments URL: "].iter().fold(text.as_str(), |t, mark| t.split(mark).next().unwrap_or(""));
+    let title = a.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rest = text.strip_prefix(title.as_str()).unwrap_or(text).trim();
+    let says_nothing = rest.eq_ignore_ascii_case(a.source_name.trim())
+        || rest.strip_suffix(" points").is_some_and(|n| n.parse::<i64>().is_ok())
+        || rest.split_whitespace().all(|w| w.starts_with("http"));
+    if says_nothing { String::new() } else { text.trim().to_string() }
+}
+
+/// Whether all a story has is a short text, too little for the full analysis: it
+/// gets `prompts::TEASER_SYSTEM` and no deep summary.
+pub fn is_teaser(content: &str) -> bool {
+    source_text(content).chars().count() <= TEASER_MAX_CHARS
+}
+
 /// Fetch article bodies concurrently and append them to each article's
 /// content_snippet (which the summarize prompt already sends). Best-effort:
 /// articles whose fetch fails are returned unchanged.
@@ -481,6 +558,58 @@ mod tests {
                     eğitim verisi kaynaklarını açıklamasını zorunlu kılıyor.";
         let html = format!("<div>{}</div><P CLASS=\"x\">{}</P><p>İİİ</p>", "İ".repeat(7), para);
         assert_eq!(extract_paragraphs(&html), para);
+    }
+
+    #[test]
+    fn a_teaser_repeated_by_its_page_counts_once() {
+        let teaser = "The Culture Ministry says the aim is to streamline the pricing system. ".repeat(6);
+        let content = format!("{teaser}\n\nArticle text: {teaser}");
+        assert!(content.len() > 800);
+        assert_eq!(source_text(&content), teaser.trim());
+        assert!(is_teaser(&content));
+        // The feed shortened it; the page has it whole.
+        assert_eq!(source_text("It will raise the...\n\nArticle text: It will raise the bar &#8220;soon&#x201D;."), "It will raise the bar “soon”.");
+        assert_eq!(source_text("It will raise the [&#8230;]\n\nArticle text: It will raise the bar."), "It will raise the bar.");
+        assert_eq!(source_text("AT&#T; &#x; &#99999999999; R&D"), "AT&#T; &#x; &#99999999999; R&D");
+        // The page gave only a piece of the snippet.
+        assert_eq!(source_text("One. Two. Three.\n\nArticle text: Two."), "One. Two. Three.");
+    }
+
+    #[test]
+    fn a_snippet_cut_at_the_feed_limit_is_a_teaser_until_a_body_is_added() {
+        let snippet = "è".repeat(500);
+        assert!(is_teaser(&snippet));
+        assert!(is_teaser(""));
+        let body = "Collaborators can share features on the site. ".repeat(10);
+        assert!(!is_teaser(&format!("{snippet}\n\nArticle text: {body}")));
+        assert!(!is_teaser(&format!("Short.\n\nArticle text: {}", "Long body text. ".repeat(60))));
+    }
+
+    #[test]
+    fn a_google_news_link_is_only_its_title() {
+        let html = format!("<a href=\"https://news.google.com/{}\">Nvidia touts deal</a>&nbsp;<font color=\"#6f6f6f\">Bloomberg</font>", "x".repeat(600));
+        assert_eq!(source_text(&html), "Nvidia touts deal Bloomberg");
+        assert!(is_teaser(&html));
+        // A bare "<" in plain text is not a tag.
+        assert_eq!(source_text("Rates < 5% for now, says the bank"), "Rates < 5% for now, says the bank");
+    }
+
+    #[test]
+    fn a_text_that_only_repeats_the_title_says_nothing_more() {
+        let beyond = |title: &str, source: &str, content: &str| {
+            text_beyond_title(&RawArticle {
+                title: title.into(), source_name: source.into(), ..article("https://x.com/a", content)
+            })
+        };
+        assert_eq!(beyond("Judges call out ICE", "AP News", "Judges call out ICE AP News"), "");
+        assert_eq!(beyond("Judges call out ICE", "r/law", "Judges call out ICE"), "");
+        assert_eq!(beyond("NSA weighs rules", "Hacker News", "Article URL: https://a.b/c Comments URL: https://n.y/i Points: 372 # Comments: 381"), "");
+        assert_eq!(beyond("NSA weighs rules", "Hacker News", "https://archive.ph/a Comments URL: https://n.y/i Points: 38"), "");
+        assert_eq!(beyond("NSA weighs rules", "Hacker News", "186 points"), "");
+        assert_eq!(beyond("NSA weighs rules", "s", ""), "");
+        // Real text stays whole, also when it opens with the title.
+        assert_eq!(beyond("Fire in Miami", "WSVN", "Fire in Miami kills two."), "Fire in Miami kills two.");
+        assert_eq!(beyond("Show HN: X", "Hacker News", "I built X. Comments URL: https://n.y/i Points: 3"), "I built X.");
     }
 
     #[test]

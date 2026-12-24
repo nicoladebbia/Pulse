@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { firstSentence } from '$lib/first-sentence';
 	import { page } from '$app/stores';
 	import type { FreedomsBriefing, FreedomStory } from '$lib/tauri/types';
 	import { FREEDOM_CONFIG, FREEDOM_ORDER } from '$lib/config';
@@ -214,7 +215,7 @@
 										{hero.headline}
 									</h3>
 									<p class="text-xs text-text-secondary leading-relaxed line-clamp-2 mb-2">
-										{hero.summary.split(/[.!?]\s/)[0]}.
+										{firstSentence(hero.summary)}
 									</p>
 									<p class="text-[10px] text-text-muted uppercase tracking-wider">{hero.source_name}</p>
 								</div>
