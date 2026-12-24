@@ -39,8 +39,24 @@ fn plain(c: char) -> char {
     }
 }
 
+/// The text with plain spaces and hyphens, and "1\u{202f}600" (a special space
+/// between thousands) as "1,600".
+fn plain_chars(text: &str) -> Vec<char> {
+    let raw: Vec<char> = text.chars().collect();
+    let digits = |from: usize| raw[from..].iter().take(4).take_while(|c| c.is_ascii_digit()).count();
+    raw.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let thousands = matches!(c, '\u{a0}' | '\u{2009}' | '\u{202f}')
+                && digits(i + 1) == 3
+                && (1..=3).contains(&raw[..i].iter().rev().take(4).take_while(|c| c.is_ascii_digit()).count());
+            if thousands { ',' } else { plain(*c) }
+        })
+        .collect()
+}
+
 fn tokens(text: &str) -> Vec<Token> {
-    let chars: Vec<char> = text.chars().map(plain).collect();
+    let chars = plain_chars(text);
     let mut out = Vec::new();
     let mut gap = String::new();
     let mut i = 0;
@@ -141,8 +157,11 @@ fn number_word(word: &str) -> Option<f64> {
         let rest = if after.is_empty() { 0.0 } else { number_word(after)? };
         return Some(hundreds * 100.0 + rest);
     }
-    ["venti", "trenta", "quaranta", "cinquanta", "sessanta", "settanta", "ottanta", "novanta"]
-        .iter()
+    const TENS: &[&str] = &["venti", "trenta", "quaranta", "cinquanta", "sessanta", "settanta", "ottanta", "novanta"];
+    if let Some(tens) = TENS.iter().find(|t| t[..t.len() - 1] == *word) {
+        return small_number_word(tens); // "vent'anni"
+    }
+    TENS.iter()
         .find_map(|tens| {
             // "vent-uno", "vent-otto" drop the vowel, "venti-due" keeps it.
             let unit = word.strip_prefix(tens).or_else(|| word.strip_prefix(&tens[..tens.len() - 1]))?;
@@ -151,21 +170,71 @@ fn number_word(word: &str) -> Option<f64> {
         })
 }
 
+/// What a fraction word divides by.
+fn fraction_word(word: &str) -> Option<f64> {
+    Some(match word {
+        "third" | "thirds" | "terzo" | "terzi" => 3.0,
+        "quarter" | "quarters" | "fourth" | "fourths" | "quarto" | "quarti" => 4.0,
+        "fifth" | "fifths" | "quinto" | "quinti" => 5.0,
+        "tenth" | "tenths" | "decimo" | "decimi" => 10.0,
+        _ => return None,
+    })
+}
+
+/// Shares and fractions, also as a percentage: "3 in 10", "uno su cinque",
+/// "un quinto", "two thirds", "4 1/2".
+fn shares(tokens: &[Token]) -> Vec<f64> {
+    let value = |i: usize| {
+        let token = tokens.get(i)?;
+        if token.is_number { read_number(&token.text, ',') } else { number_word(&token.text) }
+    };
+    let mut out = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if let Some(by) = fraction_word(&token.text) {
+            let share = i.checked_sub(1).and_then(value).filter(|n| (1.0..by).contains(n)).unwrap_or(1.0) / by;
+            out.extend([share, share * 100.0]);
+        }
+        let Some(part) = value(i).filter(|v| *v >= 1.0) else { continue };
+        let word = |n: usize| tokens.get(i + n).map_or("", |t| t.text.as_str());
+        let slash = tokens.get(i + 1).is_some_and(|t| t.is_number && t.gap == "/");
+        let whole = match (word(1), word(2)) {
+            _ if slash => value(i + 1).filter(|v| *v <= 10.0),
+            ("out", "of") => value(i + 3),
+            ("in" | "su", _) => value(i + 2),
+            _ => None,
+        };
+        if let Some(whole) = whole.filter(|w| *w > part && *w <= 100.0) {
+            out.extend([part / whole, part / whole * 100.0]);
+            if slash && token.gap == " " {
+                out.extend(i.checked_sub(1).and_then(value).map(|n| n + part / whole));
+            }
+        }
+    }
+    out
+}
+
 /// Every value the source text gives, in each way it can be read.
 fn source_values(text: &str) -> Vec<f64> {
     // "100{,}000" is how arXiv abstracts write 100,000.
     let text = text.replace(['é', 'è'], "e").replace("{,}", ",");
-    let mut values = Vec::new();
+    let tokens = tokens(&text);
+    let mut values = shares(&tokens);
+    // The last amount with a scale word and where it was: "10 milioni e 840 mila".
+    let mut larger: (usize, Vec<f64>) = (0, Vec::new());
     // The readings of the number being built and how many words ago it was.
     let mut current: Vec<f64> = Vec::new();
     let mut words_since = 0;
-    for token in tokens(&text) {
+    for (i, token) in tokens.iter().enumerate() {
         if token.is_number {
             current = [',', '.'].iter().filter_map(|g| read_number(&token.text, *g)).collect();
             words_since = 0;
         } else if words_since == 0 && !current.is_empty() && (scale(&token.text).is_some() || token.text == "hundred") {
             let by = scale(&token.text).unwrap_or(100.0);
             current.iter_mut().for_each(|v| *v *= by);
+            if i - larger.0 <= 3 {
+                values.extend(larger.1.iter().flat_map(|l| current.iter().filter(move |c| l > c).map(move |c| l + c)));
+            }
+            larger = (i, current.clone());
         } else if let Some(v) = number_word(&token.text) {
             values.push(v);
             let half = v == 0.5;
@@ -234,6 +303,9 @@ struct Claim {
     /// How far a source value may be from it and still be the same figure rounded.
     step: f64,
     currency: Option<char>,
+    /// The same amount in another currency right beside it, as its place in the
+    /// list: "5,000 yuan (about $690)".
+    other_currency: Option<usize>,
 }
 
 impl Claim {
@@ -253,7 +325,8 @@ impl Claim {
 
 fn claims(text: &str, is_headline: bool) -> Vec<Claim> {
     let tokens = tokens(text);
-    let mut out = Vec::new();
+    let mut out: Vec<Claim> = Vec::new();
+    let mut last = 0; // where the last claim was
     for (i, token) in tokens.iter().enumerate() {
         if !token.is_number {
             continue;
@@ -326,7 +399,17 @@ fn claims(text: &str, is_headline: bool) -> Vec<Claim> {
             written.push_str(&next.gap);
             written.push_str(&if next.text.len() > 2 { next.text.clone() } else { next.text.to_uppercase() });
         }
-        out.push(Claim { written, mantissa, value, step, currency });
+        let in_brackets = i - last <= 4 && tokens[last + 1..=i].iter().any(|t| t.gap.contains('('));
+        let place = out.len();
+        let other_currency = match out.last_mut() {
+            Some(before) if in_brackets && currency.is_some() && before.currency.is_some_and(|c| Some(c) != currency) => {
+                before.other_currency = Some(place);
+                Some(place - 1)
+            }
+            _ => None,
+        };
+        last = i;
+        out.push(Claim { written, mantissa, value, step, currency, other_currency });
     }
     out
 }
@@ -344,7 +427,10 @@ pub(super) fn unsupported(story: &SummarizedStory) -> Vec<String> {
     let (source, source_currencies) = (source_values(&text), currencies(&text));
     let mut out: Vec<String> = Vec::new();
     for (field, claims) in fields {
-        for claim in claims.iter().filter(|c| !c.is_in(&source) && !c.is_converted(&source_currencies)) {
+        let supported = |c: &Claim| {
+            c.is_in(&source) || c.is_converted(&source_currencies) || c.other_currency.is_some_and(|o| claims[o].is_in(&source))
+        };
+        for claim in claims.iter().filter(|c| !supported(c)) {
             let named = format!("{} in the {field}", claim.written);
             if !out.contains(&named) {
                 out.push(named);
@@ -415,6 +501,18 @@ mod tests {
             ("tremila ospiti", "It hosted 3,000 guests."),
             ("in una settantina di Paesi", "It runs in 70 countries."),
             ("con 812 bambini", "It drew over 800 children."),
+            ("more than 1,600 scientists", "It asked 1\u{202f}600 scientists."),
+            ("una somma di 10 milioni e 840 mila euro", "The sum is \u{20ac}10.84 million."),
+            ("roughly 3 in 10 respondents", "It hit 30% of them."),
+            ("uno su cinque", "It hit 20% of them."),
+            ("nine out of ten", "It hit 90% of them."),
+            ("un quinto dei professionisti", "It hit 20% of them."),
+            ("two-thirds of voters", "It won 67% of the vote."),
+            ("a quarter of a century old", "It began 25 years ago."),
+            ("a 4 1/2-hour thriller", "It took 4.5 hours."),
+            ("tra i 18 e i vent&#8217;anni", "One was aged 18 to 20."),
+            ("up to 5,000 yuan a month; Shenzhen offered $1.4 million", "It pays 5,000 yuan (approximately $690 USD) a month."),
+            ("up to 5,000 yuan a month; Shenzhen offered $1.4 million", "It pays $690 (5,000 yuan) a month."),
         ] {
             assert!(found(source, summary).is_empty(), "{source} / {summary}: {:?}", found(source, summary));
         }
@@ -432,6 +530,8 @@ mod tests {
             ("Franco Rossi: fees will rise", "It will cost €25.", "25"),
             ("fees will rise", "Fees rise 4%.", "4"),
             ("a drop", "It fell from nearly $70,000.", "70,000"),
+            ("in 3 of the 10 cities", "It hit 40% of them.", "40"),
+            ("up to 5,000 yuan or $5", "It pays 5,000 yuan, more than the $690 of others.", "690"),
         ] {
             assert_eq!(found(source, summary), [format!("{want} in the summary")], "{summary}");
         }
@@ -474,7 +574,8 @@ mod tests {
 
     #[test]
     fn odd_text_does_not_panic() {
-        for text in ["", "9", "è 1.", "1,2,3.4", "٣ 12.", "$", "99999999999999999999999 mila", "cento", "enne", "ina", "mila"] {
+        for text in ["", "9", "è 1.", "1,2,3.4", "٣ 12.", "$", "99999999999999999999999 mila", "cento", "enne", "ina", "mila",
+            "1/2", "3 in", "out of", "terzo", "$1 (€2) (£3", "1\u{202f}000\u{202f}000", "\u{202f}", "1 mila 2 mila"] {
             let _ = unsupported(&story(text, text, text, text));
         }
     }
