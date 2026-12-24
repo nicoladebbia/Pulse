@@ -163,7 +163,7 @@ Claude Desktop: open `~/Library/Application Support/Claude/claude_desktop_config
 
 Then ask, for example, "What is in today's Pulse briefing?" or "Which insiders bought shares this week, according to Pulse?".
 
-It only reads, opens no network port and holds no keys. It cannot see the trading account, trades or chats, and it leaves out what Pulse writes for you personally (the overview, "why it matters", "what to watch"); a stray sentence that hints at you can remain in an older summary. What the assistant reads does go to the company that runs it, like anything else you show it.
+It only reads, opens no network port and holds no keys. It cannot see the trading account, trades or chats, and it leaves out what Pulse writes for you personally (the overview, "why it matters", "what to watch"); a sentence in a story that mentions something from your profile the article itself did not (your city, your line of work, your football league) is left out too, though a stray hint can still slip through. What the assistant reads does go to the company that runs it, like anything else you show it.
 
 ---
 
