@@ -486,12 +486,13 @@ async fn summarize_twice(
     }
 }
 
-/// Of two answers for one story: the one with fewer unsupported figures, then the
-/// one with fewer cut fields, then (when text was cut) the one that keeps more of
-/// it, else the first. A second answer that lost its headline or most of its
-/// summary never wins on figures alone. When only figures were wrong with the first
-/// answer, its scores stay: the second was asked to correct the text, not to rate
-/// the story again.
+/// Of two answers for one story, the better one. When the first was cut: the one
+/// with fewer cut fields, then fewer unsupported figures, then more text kept. When
+/// only its figures were wrong: the one with fewer of those, then fewer cut fields,
+/// else the first. A second answer that lost its headline or most of its
+/// summary never wins on figures alone. The first
+/// answer's scores then stay: the second was asked to correct the text, not to
+/// rate the story again.
 fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory {
     let (cut_a, cut_b) = (cutoff::cut_fields(&first).len(), cutoff::cut_fields(&second).len());
     let (a, mut b) = (cutoff::mend(first), cutoff::mend(second));
@@ -504,8 +505,13 @@ fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory
         b.novelty = a.novelty;
         b.event_type = a.event_type.clone();
     }
-    let kept = |s: &SummarizedStory| if cut_a == 0 { 0 } else { s.summary.len() + s.why_it_matters.len() + s.what_to_watch.len() };
-    let rank = |s: &SummarizedStory, cut: usize| (figures::unsupported(s).len(), cut, std::cmp::Reverse(kept(s)));
+    let rank = |s: &SummarizedStory, cut: usize| {
+        let figures = figures::unsupported(s).len();
+        if cut_a == 0 {
+            return (figures, cut, std::cmp::Reverse(0));
+        }
+        (cut, figures, std::cmp::Reverse(s.summary.len() + s.why_it_matters.len() + s.what_to_watch.len()))
+    };
     if rank(&b, cut_b) < rank(&a, cut_a) { b } else { a }
 }
 
@@ -1892,6 +1898,15 @@ mod tests {
         ]).await;
         assert_eq!(story.summary, WITHOUT_AGE);
         assert!(sent[1].contains("mid-sentence in: summary.") && sent[1].contains("contain: 94 in the headline."), "{}", sent[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_complete_answer_beats_a_cut_one_even_with_a_figure_to_doubt() {
+        let (story, _) = obituary_from(&[
+            Some(obituary("Clint Eastwood Dies", "Clint Eastwood has died. He was", 7)),
+            Some(obituary("Clint Eastwood Dies", WITH_AGE, 7)),
+        ]).await;
+        assert_eq!(story.summary, WITH_AGE);
     }
 
     #[test]

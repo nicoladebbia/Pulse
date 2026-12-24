@@ -195,6 +195,26 @@ fn source_values(text: &str) -> Vec<f64> {
     values
 }
 
+/// The currency a symbol or a word names.
+fn currency(word: &str) -> Option<char> {
+    Some(match word {
+        "$" | "usd" | "dollar" | "dollars" | "dollaro" | "dollari" => '$',
+        "€" | "eur" | "euro" | "euros" => '€',
+        "£" | "gbp" | "pound" | "pounds" | "sterling" | "sterlina" | "sterline" => '£',
+        "¥" | "yen" | "yuan" | "renminbi" => '¥',
+        "franc" | "francs" | "franco" | "franchi" | "chf" => 'f',
+        _ => return None,
+    })
+}
+
+fn currency_symbol(gap: &str) -> Option<char> {
+    gap.chars().find_map(|c| currency(c.encode_utf8(&mut [0; 4])))
+}
+
+fn currencies(text: &str) -> Vec<char> {
+    tokens(text).iter().flat_map(|t| [currency_symbol(&t.gap), currency(&t.text)]).flatten().collect()
+}
+
 /// A figure stated in the model's text.
 struct Claim {
     /// As written, with its scale word: "94", "38B", "2.9 trillion".
@@ -203,9 +223,17 @@ struct Claim {
     value: f64,
     /// How far a source value may be from it and still be the same figure rounded.
     step: f64,
+    currency: Option<char>,
 }
 
 impl Claim {
+    /// An amount in a currency the source does not use, while it does name another
+    /// one: "$38B" for "30,2 miliardi di sterline". Asked to drop it, the model
+    /// wrote "$30.2B", so conversions are left alone.
+    fn is_converted(&self, source: &[char]) -> bool {
+        self.currency.is_some_and(|c| !source.is_empty() && !source.contains(&c))
+    }
+
     fn is_in(&self, source: &[f64]) -> bool {
         source.iter().any(|s| {
             (s - self.mantissa).abs() < 1e-9 || ((s - self.value).abs() < self.step * 0.999 && *s >= self.value / 2.0)
@@ -240,7 +268,14 @@ fn claims(text: &str, is_headline: bool) -> Vec<Claim> {
             continue;
         }
 
-        let money = token.gap.ends_with(['$', '€', '£']) || next.gap.trim_start().starts_with(['$', '€', '£']);
+        // "$38B", "2.8 B€", "6,000 euros", "38 billion dollars"
+        let unit = if by.is_some() { tokens.get(i + 2) } else { Some(next) };
+        let currency = token.gap.chars().next_back().and_then(|c| currency_symbol(&c.to_string()))
+            .or_else(|| unit.and_then(|u| {
+                let first = u.gap.trim_start().chars().next();
+                first.and_then(|c| currency_symbol(&c.to_string())).or_else(|| if u.gap == " " { currency(&u.text) } else { None })
+            }));
+        let money = currency.is_some();
         let percent = next.gap.starts_with('%') || (next.gap == " " && matches!(next.text.as_str(), "percent" | "percentage"));
         let age = (next.gap == "-" || next.gap == " ") && next.text.starts_with("year")
             && tokens.get(i + 2).is_some_and(|t| t.text == "old")
@@ -281,7 +316,7 @@ fn claims(text: &str, is_headline: bool) -> Vec<Claim> {
             written.push_str(&next.gap);
             written.push_str(&if next.text.len() > 2 { next.text.clone() } else { next.text.to_uppercase() });
         }
-        out.push(Claim { written, mantissa, value, step });
+        out.push(Claim { written, mantissa, value, step, currency });
     }
     out
 }
@@ -295,10 +330,11 @@ pub(super) fn unsupported(story: &SummarizedStory) -> Vec<String> {
         return Vec::new();
     }
     let article = &story.article;
-    let source = source_values(&format!("{}\n\n{}\n\n{}", article.title, article.content_snippet, article.source_name));
+    let text = format!("{}\n\n{}\n\n{}", article.title, article.content_snippet, article.source_name);
+    let (source, source_currencies) = (source_values(&text), currencies(&text));
     let mut out: Vec<String> = Vec::new();
     for (field, claims) in fields {
-        for claim in claims.iter().filter(|c| !c.is_in(&source)) {
+        for claim in claims.iter().filter(|c| !c.is_in(&source) && !c.is_converted(&source_currencies)) {
             let named = format!("{} in the {field}", claim.written);
             if !out.contains(&named) {
                 out.push(named);
@@ -311,7 +347,7 @@ pub(super) fn unsupported(story: &SummarizedStory) -> Vec<String> {
 /// Added to the request when asking again.
 pub(super) fn ask_again_note(figures: &[String]) -> String {
     format!(
-        "\n\nA previous answer gave figures that the title and snippet above do not contain: {}. They came from memory and may be wrong. Write the headline and every other field without them, and never put another age, amount or number from memory in their place: a person's age may appear only if the text above states it. The only exception is a figure that is a plain sum or conversion of numbers in the text above. Keep every amount in the currency the text gives it in (sterline are £, not $). Keep the same length and detail otherwise.",
+        "\n\nA previous answer gave figures that the title and snippet above do not contain: {}. They came from memory and may be wrong. Write the headline and every other field without them, and never put another age, amount or number from memory in their place: a person's age may appear only if the text above states it. The only exception is a figure that is a plain sum or conversion of numbers in the text above. Keep the same length and detail otherwise.",
         figures.join(", ")
     )
 }
@@ -376,13 +412,25 @@ mod tests {
         for (source, summary, want) in [
             ("due 96enni", "The man, aged 94, died.", "94"),
             ("i 96 anni", "A 95-year-old died.", "95"),
-            ("30,2 miliardi di sterline", "It is worth $38 billion.", "38 billion"),
+            ("30,2 miliardi di dollari", "It is worth $38 billion.", "38 billion"),
+            ("due fondi da 50 milioni di euro", "It gets €70M.", "70M"),
             ("costa 1200 euro", "It gets €1M.", "1M"),
             ("fees will rise", "The Last Supper will cost €25.", "25"),
             ("fees will rise", "Fees rise 4%.", "4"),
             ("a drop", "It fell from nearly $70,000.", "70,000"),
         ] {
             assert_eq!(found(source, summary), [format!("{want} in the summary")], "{summary}");
+        }
+    }
+
+    #[test]
+    fn an_amount_converted_to_another_currency_is_left_alone() {
+        for (source, summary) in [
+            ("30,2 miliardi di sterline", "It is worth $38 billion."),
+            ("30,2 miliardi di sterline", "It is worth 38 billion dollars."),
+            ("up to 5,000 yuan a month", "It pays about $690 a month."),
+        ] {
+            assert!(found(source, summary).is_empty(), "{summary}");
         }
     }
 
