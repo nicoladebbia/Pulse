@@ -55,7 +55,7 @@ mod tests {
         "contracts":{"count":1,"more":false,"dollars":2000000.0,"agency":"Energy","recipient":"ACME LLC","signed":"2026-10-01","url":"u"}}]"#;
 
     fn add(conn: &Connection, day: &str, items: &str) {
-        conn.execute("INSERT INTO stock_line_ups VALUES (?1, ?1 || 'T08:00:00', ?2)", [day, items]).unwrap();
+        conn.execute("INSERT INTO stock_line_ups (day, read_at, items) VALUES (?1, ?1 || 'T08:00:00', ?2)", [day, items]).unwrap();
     }
 
     fn d(s: &str) -> NaiveDate {

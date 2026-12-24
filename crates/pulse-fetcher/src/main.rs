@@ -400,6 +400,11 @@ async fn main() -> anyhow::Result<()> {
                 tracing::warn!("Freedoms pipeline failed (non-fatal): {}", e);
             }
 
+            // Once more if the reading at the start of this run was missing or not
+            // complete (does nothing otherwise): after a finished briefing the next
+            // wake of this mode is half a day away.
+            refresh_line_ups(&db_path).await;
+
             // Last thing on a SUCCESSFUL run: a run can finish clean and still
             // have computed every score without one of its inputs. Checked here
             // rather than in the failure path precisely because the failure path
