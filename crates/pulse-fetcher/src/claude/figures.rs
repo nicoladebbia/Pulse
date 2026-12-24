@@ -216,7 +216,13 @@ fn currency_symbol(gap: &str) -> Option<char> {
 }
 
 fn currencies(text: &str) -> Vec<char> {
-    tokens(text).iter().flat_map(|t| [currency_symbol(&t.gap), currency(&t.text)]).flatten().collect()
+    // "Franco Rossi", "Stadio Franchi" and "Raheem Sterling" are names, not money.
+    let is_name = |t: &Token| t.capital && matches!(t.text.as_str(), "franco" | "franchi" | "sterling");
+    tokens(text)
+        .iter()
+        .flat_map(|t| [currency_symbol(&t.gap), currency(&t.text).filter(|_| !is_name(t))])
+        .flatten()
+        .collect()
 }
 
 /// A figure stated in the model's text.
@@ -423,6 +429,7 @@ mod tests {
             ("due fondi da 50 milioni di euro", "It gets €70M.", "70M"),
             ("costa 1200 euro", "It gets €1M.", "1M"),
             ("fees will rise", "The Last Supper will cost €25.", "25"),
+            ("Franco Rossi: fees will rise", "It will cost €25.", "25"),
             ("fees will rise", "Fees rise 4%.", "4"),
             ("a drop", "It fell from nearly $70,000.", "70,000"),
         ] {
