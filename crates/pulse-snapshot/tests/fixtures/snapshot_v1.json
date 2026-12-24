@@ -99,7 +99,7 @@
       "explanation": {
         "headline": "Several signals agreed",
         "now": "Bought on 2026-10-01 at $100.00. It is up 2.5% since, so the reasons are playing out so far.",
-        "plan": "Pulse sells everything if the price moves 10% against it from the purchase price. It closes half the position once it is up at least 10% and the gain reaches 3× the stock’s normal daily swing. After 5 trading days it can also sell early if the signals behind the buy fade. It never holds longer than 60 trading days. A safety order at the broker is set at $190.00 right now.",
+        "plan": "First in line right now is a safety order at the broker: it sells if the price drops to $190.00. Behind it, Pulse sells everything if the price moves 10% against it from the purchase price. It closes half the position once it is up at least 10% and the gain reaches 3× the stock’s normal daily swing. After 5 trading days it can also sell early if the signals behind the buy fade. It never holds longer than 60 trading days.",
         "size": "About $1,000 invested. Pulse sizes each trade as a fixed share of the account.",
         "why": "Several separate kinds of evidence pointed at Apple Inc at the same time: a rise in news coverage and attention (80% strength) and more people searching for it (60% strength). When different signals agree, Pulse treats it as stronger than any one alone."
       },
