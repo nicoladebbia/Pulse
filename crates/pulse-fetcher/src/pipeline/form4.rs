@@ -227,7 +227,7 @@ pub(crate) async fn enrich_form4_stories(db_path: &Path) -> anyhow::Result<usize
 
     // Find Form 4 stories missing transaction_code (not yet enriched)
     let mut stmt = conn.prepare(
-        "SELECT id, financial_metadata FROM stories
+        "SELECT id, financial_metadata, headline FROM stories
          WHERE source_type = 'financial'
            AND source_name LIKE '%EDGAR 4%'
            AND json_valid(financial_metadata)
@@ -237,8 +237,8 @@ pub(crate) async fn enrich_form4_stories(db_path: &Path) -> anyhow::Result<usize
          LIMIT 30"
     )?;
 
-    let candidates: Vec<(i64, String)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    let candidates: Vec<(i64, String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, Option<String>>(2)?.unwrap_or_default())))?
         .filter_map(|r| r.ok())
         .collect();
 
@@ -246,7 +246,7 @@ pub(crate) async fn enrich_form4_stories(db_path: &Path) -> anyhow::Result<usize
 
     let mut enriched = 0;
 
-    for (story_id, metadata_str) in &candidates {
+    for (story_id, metadata_str, headline) in &candidates {
         let meta: serde_json::Value = serde_json::from_str(metadata_str)?;
         let cik = meta.get("cik").and_then(|v| v.as_str()).unwrap_or("");
         let accession = meta.get("accession_number").and_then(|v| v.as_str()).unwrap_or("");
@@ -347,16 +347,38 @@ pub(crate) async fn enrich_form4_stories(db_path: &Path) -> anyhow::Result<usize
         updated["trade_classification"] = serde_json::json!(classification);
         updated["signal_weight"] = serde_json::json!(signal_weight);
 
-        conn.execute(
-            "UPDATE stories SET financial_metadata = ?1 WHERE id = ?2",
-            rusqlite::params![serde_json::to_string(&updated)?, story_id],
-        ).ok();
+        store_enriched(&conn, *story_id, headline, &updated);
 
         enriched += 1;
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
 
     Ok(enriched)
+}
+
+/// Save a filing's parsed details and, while its card still shows the words
+/// written before the filing was read, the card that says which company, who,
+/// and bought or sold how much (`form4_card`).
+fn store_enriched(conn: &rusqlite::Connection, story_id: i64, headline: &str, updated: &serde_json::Value) {
+    let Ok(meta) = serde_json::to_string(updated) else { return };
+    let card = if crate::form4_card::is_bare_headline(headline) {
+        crate::form4_card::card_text(updated, crate::form4_card::company_from_bare_headline(headline))
+    } else {
+        None
+    };
+    let res = match card {
+        Some((title, summary)) => conn.execute(
+            "UPDATE stories SET financial_metadata = ?1, headline = ?2, summary = ?3, content_snippet = ?3 WHERE id = ?4",
+            rusqlite::params![meta, title, summary, story_id],
+        ),
+        None => conn.execute(
+            "UPDATE stories SET financial_metadata = ?1 WHERE id = ?2",
+            rusqlite::params![meta, story_id],
+        ),
+    };
+    if let Err(e) = res {
+        tracing::warn!("Form 4 enrichment: could not save story {}: {}", story_id, e);
+    }
 }
 
 pub(crate) fn extract_xml_value_simple(xml: &str, tag: &str) -> Option<String> {
@@ -506,6 +528,61 @@ pub(crate) async fn classify_ambiguous_8ks(db_path: &Path) -> anyhow::Result<usi
     }
 
     Ok(classified)
+}
+
+#[cfg(test)]
+mod store_enriched_tests {
+    use super::store_enriched;
+    use serde_json::json;
+
+    fn conn() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE stories (id INTEGER PRIMARY KEY, headline TEXT, summary TEXT, content_snippet TEXT, financial_metadata TEXT);
+             INSERT INTO stories VALUES (1, 'LEVI STRAUSS & CO insider filing (Form 4)', 'Form 4 insider transaction filed by LEVI STRAUSS & CO on 2026-12-14', 'x', '{}');
+             INSERT INTO stories VALUES (2, 'Something else entirely', 'keep me', 'keep me', '{}');",
+        )
+        .unwrap();
+        c
+    }
+
+    fn row(c: &rusqlite::Connection, id: i64) -> (String, String, String, String) {
+        c.query_row(
+            "SELECT headline, summary, content_snippet, financial_metadata FROM stories WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    fn sale() -> serde_json::Value {
+        json!({
+            "cik": "94845", "accession_number": "0001999371-26-027570", "ticker": "LEVI", "filing_date": "2026-12-14",
+            "transaction_code": "S", "shares": 5000.0, "price_per_share": 22.0, "total_value": 110000.0,
+            "owner_name": "Hillman Karyn", "is_officer": true, "is_director": false, "is_ten_percent_owner": false,
+            "officer_title": "EVP", "post_transaction_shares": 85000.0
+        })
+    }
+
+    #[test]
+    fn the_parsed_sale_reaches_the_card() {
+        let c = conn();
+        store_enriched(&c, 1, "LEVI STRAUSS & CO insider filing (Form 4)", &sale());
+        let (h, s, snip, meta) = row(&c, 1);
+        assert_eq!(h, "LEVI STRAUSS & CO (LEVI): Hillman Karyn sold 5,000 shares ($110K)");
+        assert!(s.contains("sold 5,000 shares at $22.00 a share"), "{s}");
+        assert_eq!(s, snip);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap(), sale());
+    }
+
+    #[test]
+    fn a_card_with_other_words_keeps_them() {
+        let c = conn();
+        store_enriched(&c, 2, "Something else entirely", &sale());
+        let (h, s, _, meta) = row(&c, 2);
+        assert_eq!((h.as_str(), s.as_str()), ("Something else entirely", "keep me"));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&meta).unwrap(), sale());
+    }
 }
 
 #[cfg(test)]

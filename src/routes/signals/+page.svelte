@@ -944,7 +944,7 @@
 						<span class="text-[10px] font-semibold uppercase w-10 shrink-0 {sourceColor(event.source_name)}">
 							{event.source_name.split(' ')[0].slice(0, 5)}
 						</span>
-						<span class="text-sm text-text flex-1 truncate">{event.headline}</span>
+						<span class="text-sm text-text flex-1 truncate" title={event.headline}>{event.headline}</span>
 						{#if event.published_at}
 							<span class="text-[10px] text-text-muted shrink-0">{event.published_at.slice(0, 10)}</span>
 						{/if}
