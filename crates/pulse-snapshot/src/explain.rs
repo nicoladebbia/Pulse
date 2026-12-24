@@ -86,7 +86,10 @@ pub struct TradeFacts {
     pub signal_profile: Option<String>,
     pub entry_context: Option<String>,
     pub entry_trigger: String,
+    /// The live safety order at the broker, if there is one.
     pub stop_price: Option<f64>,
+    /// Best price since buying: the highest for a long, the lowest for a short.
+    pub high_water_mark: Option<f64>,
     pub scale_in_count: i64,
     /// Half of the position has already been sold at the profit target.
     pub half_closed: bool,
@@ -459,6 +462,35 @@ fn size(f: &TradeFacts, ctx: &Value) -> Option<String> {
     Some(s)
 }
 
+/// Whether the broker's safety order is reached before the exits the plan puts in words. It can
+/// be: it is never loosened, so one placed when the calculated stop was tighter (no daily swing
+/// known yet, or a smaller one) stays there. Compared with the levels as the plan quotes them
+/// (the swing at the buy), because those are the numbers the reader has. Half a percent either
+/// way is the same level (the plan rounds its percentages; `broker-stop.ts` allows the same).
+fn broker_sells_first(f: &TradeFacts, r: &Rules, swing: Option<f64>, stop: f64) -> bool {
+    let entry = f.entry_price;
+    if !entry.is_finite() || entry <= 0.0 {
+        return false;
+    }
+    let short = is_short(f);
+    // The price `pct` percent against the trade from `from`.
+    let against = |from: f64, pct: f64| from * (1.0 + if short { pct } else { -pct } / 100.0);
+    let nearest = match swing {
+        Some(a) => {
+            let best = f.high_water_mark.filter(|h| h.is_finite() && *h > 0.0).unwrap_or(entry);
+            let (trail, hard) = (a * r.atr_mult, against(entry, r.hard_stop_pct));
+            if short {
+                against(best.min(entry), trail).min(hard)
+            } else {
+                against(best.max(entry), trail).max(hard)
+            }
+        }
+        None => against(entry, r.fixed_stop_pct),
+    };
+    let margin = nearest * 0.005;
+    if short { stop < nearest - margin } else { stop > nearest + margin }
+}
+
 fn plan(f: &TradeFacts, ctx: &Value) -> Option<String> {
     if f.status != "open" {
         return None;
@@ -471,7 +503,16 @@ fn plan(f: &TradeFacts, ctx: &Value) -> Option<String> {
     } else {
         ("drops", "highest")
     };
+    let stop = f.stop_price.filter(|p| p.is_finite() && *p > 0.0);
+    let broker_first = stop.filter(|p| broker_sells_first(f, &r, swing, *p));
     let mut s = String::new();
+    if let Some(p) = broker_first {
+        s.push_str(&format!(
+            "First in line right now is a safety order at the broker: it {} if the price {move_word} to {}. Behind it, ",
+            if short { "buys back" } else { "sells" },
+            price(p)
+        ));
+    }
     match swing {
         Some(a) => s.push_str(&format!(
             "Pulse sells {} if the price {move_word} {:.0}% ({}× its normal daily swing of {:.1}%) from the {extreme} price since buying, or {:.0}% {} the {} price, whichever comes first.",
@@ -509,7 +550,7 @@ fn plan(f: &TradeFacts, ctx: &Value) -> Option<String> {
         " It never holds longer than {} trading days.",
         r.max_hold_days
     ));
-    if let Some(p) = f.stop_price.filter(|p| *p > 0.0) {
+    if let Some(p) = stop.filter(|_| broker_first.is_none()) {
         s.push_str(&format!(
             " A safety order at the broker is set at {} right now.",
             price(p)
@@ -621,7 +662,8 @@ pub fn explain(f: &TradeFacts) -> Explanation {
 
 const COLUMNS: &str = "pt.id, pt.ticker, e.name, pt.direction, pt.entry_price, pt.entry_date, pt.position_size, pt.status,
     pt.exit_price, pt.exit_date, pt.exit_reason, pt.pnl_pct, pt.signal_profile, pt.entry_context, pt.entry_trigger,
-    pt.broker_stop_price, COALESCE(pt.scale_in_count, 0), pt.half_closed_at IS NOT NULL, pt.entity_id";
+    CASE WHEN pt.stop_order_id IS NOT NULL THEN pt.broker_stop_price END, COALESCE(pt.scale_in_count, 0),
+    pt.half_closed_at IS NOT NULL, pt.entity_id, pt.high_water_mark";
 
 fn row(r: &rusqlite::Row) -> rusqlite::Result<(TradeFacts, Option<i64>)> {
     let facts = TradeFacts {
@@ -644,6 +686,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<(TradeFacts, Option<i64>)> {
             .get::<_, Option<String>>(14)?
             .unwrap_or_else(|| "convergence".into()),
         stop_price: r.get(15)?,
+        high_water_mark: r.get(19)?,
         scale_in_count: r.get(16)?,
         half_closed: r.get(17)?,
         current_pct: None,
@@ -789,6 +832,94 @@ mod tests {
         assert!(!plan.contains("closes half") && !plan.contains("signals behind the buy fade"));
     }
 
+    /// The plan of an open trade bought (or sold short) at `entry`, with its best price since
+    /// and the broker's stop.
+    fn plan_with_stop(trigger: &str, atr_pct: Option<f64>, short: bool, entry: f64, best: f64, stop: f64) -> String {
+        let ctx = atr_pct.map_or(String::new(), |a| format!(r#"{{"atr_pct":{a}}}"#));
+        let mut f = facts(trigger, "{}", &ctx);
+        if short {
+            f.direction = "short".into();
+        }
+        f.entry_price = entry;
+        f.high_water_mark = Some(best);
+        f.stop_price = Some(stop);
+        explain(&f).plan.unwrap()
+    }
+
+    const FIRST: &str = "First in line right now is a safety order at the broker";
+
+    #[test]
+    fn a_safety_order_closer_than_the_calculated_exits_is_named_first() {
+        // 6 x 6.75% from the high and 30% below the buy are both under $24.72.
+        let plan = plan_with_stop("insider_director_buy", Some(6.75), false, 30.91, 35.445, 24.72);
+        assert!(
+            plan.starts_with(&format!("{FIRST}: it sells if the price drops to $24.72. Behind it, Pulse sells everything if")),
+            "{plan}"
+        );
+        assert_eq!(plan.matches("safety order").count(), 1, "said once: {plan}");
+        // Raised above the hard stop by a run-up, still under the buy price.
+        let plan = plan_with_stop("insider_director_buy", Some(5.97), false, 155.91, 208.8, 139.94);
+        assert!(plan.starts_with(FIRST), "{plan}");
+        // No daily swing known at the buy: the fixed stop is the one to compare with.
+        let plan = plan_with_stop("convergence", None, false, 100.0, 120.0, 105.0);
+        assert!(plan.starts_with(FIRST), "{plan}");
+    }
+
+    #[test]
+    fn a_safety_order_at_or_behind_the_calculated_exits_is_not_called_first() {
+        for (trigger, atr, entry, best, stop) in [
+            // On the 30% limit.
+            ("insider_director_buy", Some(10.41), 11.9, 13.69, 8.33),
+            // The 6 x 1.77% trail is the closer exit.
+            ("insider_director_buy", Some(1.77), 46.02, 46.02, 36.81),
+            // The trail counts from the high ($170); from the buy it would be $85.
+            ("convergence", Some(5.0), 100.0, 200.0, 150.0),
+            // On the fixed stop.
+            ("convergence", None, 100.0, 100.0, 90.0),
+        ] {
+            let plan = plan_with_stop(trigger, atr, false, entry, best, stop);
+            assert!(plan.starts_with("Pulse sells everything"), "{plan}");
+            assert!(plan.ends_with(&format!("A safety order at the broker is set at {} right now.", price(stop))), "{plan}");
+        }
+    }
+
+    #[test]
+    fn a_shorts_safety_order_is_compared_from_above() {
+        // Calculated: 15% above the low of $80 = $92, closer than 15% above the sale.
+        let plan = plan_with_stop("news_surprise", Some(5.0), true, 100.0, 80.0, 88.0);
+        assert!(
+            plan.starts_with(&format!("{FIRST}: it buys back if the price rises to $88.00. Behind it, Pulse sells (buys back)")),
+            "{plan}"
+        );
+        for stop in [92.0, 100.0] {
+            let plan = plan_with_stop("news_surprise", Some(5.0), true, 100.0, 80.0, stop);
+            assert!(!plan.contains(FIRST), "{plan}");
+        }
+    }
+
+    #[test]
+    fn a_safety_order_that_is_gone_is_not_mentioned() {
+        let conn = Connection::open_in_memory().unwrap();
+        // The trader clears only the order's id when the broker no longer has it.
+        conn.execute_batch(
+            "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT, direction TEXT DEFAULT 'long',
+                 entry_price REAL DEFAULT 100, entry_date TEXT DEFAULT '2026-12-01', position_size REAL DEFAULT 1000,
+                 status TEXT DEFAULT 'open', exit_price REAL, exit_date TEXT, exit_reason TEXT, pnl_pct REAL,
+                 signal_profile TEXT, entry_context TEXT DEFAULT '{\"atr_pct\":5.0}', entry_trigger TEXT DEFAULT 'convergence',
+                 broker_stop_price REAL DEFAULT 95, scale_in_count INTEGER, half_closed_at TEXT, stop_order_id TEXT,
+                 high_water_mark REAL);
+             INSERT INTO paper_trades (id, ticker, stop_order_id, high_water_mark) VALUES
+                 (1, 'GONE', NULL, 100), (2, 'LIVE', 'ord-1', 100), (3, 'HIGH', 'ord-2', 120);",
+        )
+        .unwrap();
+        let plans: std::collections::HashMap<i64, String> =
+            load_open(&conn).unwrap().iter().map(|t| (t.id, explain(t).plan.unwrap())).collect();
+        assert!(!plans[&1].contains("safety order"), "{}", plans[&1]);
+        assert!(plans[&2].starts_with(FIRST), "{}", plans[&2]);
+        assert!(!plans[&3].contains(FIRST), "the stored high is read: {}", plans[&3]);
+    }
+
     #[test]
     fn director_names_stored_as_comma_joined_text_are_named() {
         // What the fetcher really stores: one GROUP_CONCAT string, no space after the comma.
@@ -876,12 +1007,13 @@ mod tests {
              CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT, direction TEXT,
                  entry_price REAL, entry_date TEXT, position_size REAL, status TEXT, exit_price REAL, exit_date TEXT,
                  exit_reason TEXT, pnl REAL, pnl_pct REAL, signal_profile TEXT, entry_context TEXT, entry_trigger TEXT,
-                 broker_stop_price REAL, scale_in_count INTEGER, half_closed_at TEXT);
+                 broker_stop_price REAL, scale_in_count INTEGER, half_closed_at TEXT, stop_order_id TEXT,
+                 high_water_mark REAL);
              CREATE TABLE trade_events (id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER, kind TEXT,
                  price REAL, qty REAL, detail TEXT);
              INSERT INTO paper_trades VALUES (65, NULL, 'ACN', 'long', 185.382179, '2026-10-08', 116.99053282446981,
                  'stopped_out', 239.754, '2026-11-17 11:00:06', 'broker_stop', 2142.0843474742424, 22.54092451980171,
-                 '{\"news\":0.7}', NULL, 'convergence', NULL, 0, '2026-10-12');
+                 '{\"news\":0.7}', NULL, 'convergence', NULL, 0, '2026-10-12', NULL, NULL);
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES
                  (65, 'half_close', 213.349243, 25.631077558), (65, 'stop_sale', 241.02, 25.0),
                  (65, 'close', 239.754, 0.631077558);",
@@ -933,7 +1065,8 @@ mod tests {
                  entry_price REAL DEFAULT 50, entry_date TEXT DEFAULT '2026-11-09', position_size REAL DEFAULT 600,
                  status TEXT DEFAULT 'open', exit_price REAL, exit_date TEXT, exit_reason TEXT, pnl_pct REAL,
                  signal_profile TEXT, entry_context TEXT, entry_trigger TEXT DEFAULT 'insider_director_buy',
-                 broker_stop_price REAL, scale_in_count INTEGER, half_closed_at TEXT);
+                 broker_stop_price REAL, scale_in_count INTEGER, half_closed_at TEXT, stop_order_id TEXT,
+                 high_water_mark REAL);
              INSERT INTO entities VALUES (1, '1864 Bancorp, Inc.'), (2, 'Bancorp, Inc.  (TBBK)'), (3, 'Corteva, Inc.  (CTVA)');
              INSERT INTO entity_tickers VALUES (1, 'TBBK', '1295401', 0.6), (3, 'CTVA', '1755672', 0.6);
              INSERT INTO paper_trades (id, entity_id, ticker, entry_context, signal_profile) VALUES
