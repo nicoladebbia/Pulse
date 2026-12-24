@@ -114,7 +114,7 @@ fn small_number_word(word: &str) -> Option<f64> {
         ("sixty", 60.0), ("sessanta", 60.0), ("seventy", 70.0), ("settanta", 70.0), ("eighty", 80.0),
         ("ottanta", 80.0), ("ninety", 90.0), ("novanta", 90.0), ("cento", 100.0), ("centinaio", 100.0),
         ("mille", 1000.0), ("migliaio", 1000.0),
-        ("half", 0.5), ("mezzo", 0.5), ("mezza", 0.5),
+        ("half", 0.5), ("mezzo", 0.5), ("mezza", 0.5), ("metà", 0.5),
     ];
     WORDS.iter().find(|(w, _)| *w == word).map(|(_, v)| *v)
 }
@@ -153,7 +153,8 @@ fn number_word(word: &str) -> Option<f64> {
 
 /// Every value the source text gives, in each way it can be read.
 fn source_values(text: &str) -> Vec<f64> {
-    let text = text.replace(['é', 'è'], "e");
+    // "100{,}000" is how arXiv abstracts write 100,000.
+    let text = text.replace(['é', 'è'], "e").replace("{,}", ",");
     let mut values = Vec::new();
     // The readings of the number being built and how many words ago it was.
     let mut current: Vec<f64> = Vec::new();
@@ -168,6 +169,9 @@ fn source_values(text: &str) -> Vec<f64> {
         } else if let Some(v) = number_word(&token.text) {
             values.push(v);
             let half = v == 0.5;
+            if half {
+                values.push(50.0); // "half of its work" for 50%
+            }
             let joined: Vec<f64> = current
                 .iter()
                 .copied()
@@ -396,6 +400,9 @@ mod tests {
             ("half a million people", "It reached 500,000 people."),
             ("un ventottenne", "A 28\u{2011}year\u{2011}old was hurt."),
             ("una ventenne", "A 20-year-old was hurt."),
+            ("roughly half of its work", "It does 50% of the work."),
+            ("a metà della capacità", "It runs at 50% of capacity."),
+            ("roughly 100{,}000 documents", "It read 100,000 documents."),
             ("ninety-four guests", "It hosted 94 guests."),
             ("two hundred and fifty guests", "It hosted 250 guests."),
             ("duecentocinquanta ospiti", "It hosted 250 guests."),
