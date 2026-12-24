@@ -130,6 +130,7 @@ fn small_number_word(word: &str) -> Option<f64> {
         ("sixty", 60.0), ("sessanta", 60.0), ("seventy", 70.0), ("settanta", 70.0), ("eighty", 80.0),
         ("ottanta", 80.0), ("ninety", 90.0), ("novanta", 90.0), ("cento", 100.0), ("centinaio", 100.0),
         ("mille", 1000.0), ("migliaio", 1000.0),
+        ("couple", 2.0), ("both", 2.0), ("coppia", 2.0), ("entrambi", 2.0), ("entrambe", 2.0),
         ("half", 0.5), ("mezzo", 0.5), ("mezza", 0.5), ("metà", 0.5),
     ];
     WORDS.iter().find(|(w, _)| *w == word).map(|(_, v)| *v)
@@ -149,8 +150,10 @@ fn number_word(word: &str) -> Option<f64> {
         // "una settantina": about seventy
         return ["i", "a"].iter().find_map(|v| small_number_word(&format!("{about}{v}"))).filter(|v| *v >= 15.0);
     }
-    if let Some(thousands) = word.strip_suffix("mila") {
-        return number_word(thousands).map(|v| v * 1e3);
+    if let Some((thousands, after)) = word.split_once("mila").or_else(|| word.strip_prefix("mille").map(|after| ("uno", after))) {
+        // "tremila", "duemilacinquecento", "millecinquecento"
+        let rest = if after.is_empty() { 0.0 } else { number_word(after)? };
+        return number_word(thousands).map(|v| v * 1e3 + rest);
     }
     if let Some((before, after)) = word.split_once("cento") {
         let hundreds = if before.is_empty() { 1.0 } else { small_number_word(before)? };
@@ -213,6 +216,16 @@ fn shares(tokens: &[Token]) -> Vec<f64> {
     out
 }
 
+/// What a word after a number multiplies it by in the source: also "five hundred",
+/// "two decades".
+fn source_scale(word: &str) -> Option<f64> {
+    scale(word).or(match word {
+        "decade" | "decades" | "decennio" | "decenni" => Some(10.0),
+        "hundred" | "century" | "centuries" | "secolo" | "secoli" => Some(100.0),
+        _ => None,
+    })
+}
+
 /// Every value the source text gives, in each way it can be read.
 fn source_values(text: &str) -> Vec<f64> {
     // "100{,}000" is how arXiv abstracts write 100,000.
@@ -220,7 +233,7 @@ fn source_values(text: &str) -> Vec<f64> {
     let tokens = tokens(&text);
     let mut values = shares(&tokens);
     // The last amount with a scale word and where it was: "10 milioni e 840 mila".
-    let mut larger: (usize, Vec<f64>) = (0, Vec::new());
+    let mut larger: (usize, f64, Vec<f64>) = (0, 1.0, Vec::new());
     // The readings of the number being built and how many words ago it was.
     let mut current: Vec<f64> = Vec::new();
     let mut words_since = 0;
@@ -228,26 +241,36 @@ fn source_values(text: &str) -> Vec<f64> {
         if token.is_number {
             current = [',', '.'].iter().filter_map(|g| read_number(&token.text, *g)).collect();
             words_since = 0;
-        } else if words_since == 0 && !current.is_empty() && (scale(&token.text).is_some() || token.text == "hundred") {
-            let by = scale(&token.text).unwrap_or(100.0);
+        } else if words_since == 0 && !current.is_empty() && source_scale(&token.text).is_some() {
+            let by = source_scale(&token.text).unwrap_or(1.0);
             current.iter_mut().for_each(|v| *v *= by);
             if i - larger.0 <= 3 {
-                values.extend(larger.1.iter().flat_map(|l| current.iter().filter(move |c| l > c).map(move |c| l + c)));
+                values.extend(larger.2.iter().flat_map(|l| current.iter().filter(move |c| l > c).map(move |c| l + c)));
             }
-            larger = (i, current.clone());
+            larger = (i, by, current.clone());
+        } else if matches!(token.text.as_str(), "a" | "an" | "un" | "una") && matches!(tokens[i + 1].text.as_str(), "half" | "mezzo" | "mezza") {
+            words_since += 1; // "two and a half": not a new number
+            continue;
         } else if let Some(v) = number_word(&token.text) {
             values.push(v);
             let half = v == 0.5;
             if half {
                 values.push(50.0); // "half of its work" for 50%
             }
+            if i - larger.0 <= 3 {
+                // "un milione e mezzo", "un milione e duecentomila"
+                let more = if half { v * larger.1 } else { v };
+                values.extend(larger.2.iter().filter(|l| **l > more).map(|l| l + more));
+            }
             let joined: Vec<f64> = current
                 .iter()
                 .copied()
                 // "ninety-four", "two hundred and fifty", "9 ore e mezza"
                 .filter(|c| (half && words_since <= 3)
-                    || (words_since <= 1 && ((v < 10.0 && *c >= 20.0 && c % 10.0 == 0.0) || (v < 100.0 && *c >= 100.0 && c % 100.0 == 0.0))))
-                .map(|c| c + v)
+                    || (words_since <= 1 && ((v < 10.0 && *c >= 20.0 && c % 10.0 == 0.0) || (v < 100.0 && *c >= 100.0 && c % 100.0 == 0.0)
+                        || (v < 1000.0 && *c >= 1000.0 && c % 1000.0 == 0.0))))
+                // "two thousand five hundred": the five may start a number of its own
+                .flat_map(|c| if c >= 1000.0 { vec![c + v, v] } else { vec![c + v] })
                 .collect();
             if half && !joined.is_empty() {
                 values.extend(joined);
@@ -394,6 +417,13 @@ fn claims(text: &str, is_headline: bool) -> Vec<Claim> {
             let zeros = token.text.chars().rev().filter(char::is_ascii_digit).take_while(|c| *c == '0').count();
             step = 10f64.powi(zeros as i32).min(value / 10.0);
         }
+        // "nearly 50" for 48, "over 70%" for 72.4%, "over 1,000" for 1,234
+        let about = before.is_some_and(|b| matches!(b.text.as_str(), "over" | "nearly" | "almost" | "about" | "around"
+            | "roughly" | "approximately" | "some" | "than" | "least" | "under" | "exceeding" | "surpassing"));
+        if about && value >= 10.0 && mantissa % 10.0 == 0.0 {
+            let zeros = token.text.split('.').next().unwrap_or("").chars().rev().filter(char::is_ascii_digit).take_while(|c| *c == '0').count();
+            step = step.max((by.unwrap_or(1.0) * 10f64.powi(zeros as i32)).min(value / 4.0));
+        }
         let mut written = token.text.clone();
         if by.is_some() {
             written.push_str(&next.gap);
@@ -414,8 +444,16 @@ fn claims(text: &str, is_headline: bool) -> Vec<Claim> {
     out
 }
 
+/// The words in a link, which the model is given too: ".../manovra-183-milioni-in-3-anni".
+/// Only parts written as a phrase, not dates, numbers of an article or coded links.
+fn link_words(url: &str) -> String {
+    let phrases: Vec<String> = url.split(['/', '?']).filter(|part| part.matches('-').count() >= 3 && part.len() < 200)
+        .map(|part| part.replace(['-', '_'], " ")).collect();
+    phrases.join("\n\n")
+}
+
 /// The figures of the headline and the summary that the text the model was given
-/// (title and snippet, which carries the article text) does not contain, each
+/// (title, link and snippet, which carries the article text) does not contain, each
 /// with its field: "94 in the headline".
 pub(super) fn unsupported(story: &SummarizedStory) -> Vec<String> {
     let fields = [("headline", claims(&story.headline, true)), ("summary", claims(&story.summary, false))];
@@ -423,7 +461,7 @@ pub(super) fn unsupported(story: &SummarizedStory) -> Vec<String> {
         return Vec::new();
     }
     let article = &story.article;
-    let text = format!("{}\n\n{}\n\n{}", article.title, article.content_snippet, article.source_name);
+    let text = format!("{}\n\n{}\n\n{}\n\n{}", article.title, article.content_snippet, article.source_name, link_words(&article.url));
     let (source, source_currencies) = (source_values(&text), currencies(&text));
     let mut out: Vec<String> = Vec::new();
     for (field, claims) in fields {
@@ -495,6 +533,21 @@ mod tests {
             ("roughly half of its work", "It does 50% of the work."),
             ("a metà della capacità", "It runs at 50% of capacity."),
             ("roughly 100{,}000 documents", "It read 100,000 documents."),
+            ("un milione e mezzo di euro", "It gets \u{20ac}1.5 million."),
+            ("due miliardi e mezzo", "It is worth 2.5 billion."),
+            ("a billion and a half people", "It reached 1.5 billion people."),
+            ("two and a half years", "It took 2.5 years."),
+            ("un milione e duecentomila euro", "It gets \u{20ac}1.2 million."),
+            ("duemilacinquecento ospiti", "It hosted 2,500 guests."),
+            ("millecinquecento ospiti", "It hosted 1,500 guests."),
+            ("mille e cinquecento ospiti", "It hosted 1,500 guests."),
+            ("two thousand five hundred guests", "It hosted 2,500 guests."),
+            ("two decades", "It ran for 20 years."),
+            ("un decennio", "It ran for 10 years."),
+            ("more than a century", "It ran for 100 years."),
+            ("1,234 guests", "It hosted over 1,000 guests."),
+            ("48 guests", "It hosted nearly 50 guests."),
+            ("72.4%", "It won over 70% of the vote."),
             ("ninety-four guests", "It hosted 94 guests."),
             ("two hundred and fifty guests", "It hosted 250 guests."),
             ("duecentocinquanta ospiti", "It hosted 250 guests."),
@@ -522,6 +575,8 @@ mod tests {
     fn a_figure_from_nowhere_is_found() {
         for (source, summary, want) in [
             ("due 96enni", "The man, aged 94, died.", "94"),
+            ("48 guests", "It hosted 50 guests.", "50"),
+            ("costa 30 euro", "It costs nearly \u{20ac}50.", "50"),
             ("i 96 anni", "A 95-year-old died.", "95"),
             ("30,2 miliardi di dollari", "It is worth $38 billion.", "38 billion"),
             ("due fondi da 50 milioni di euro", "It gets €70M.", "70M"),
@@ -566,6 +621,15 @@ mod tests {
     }
 
     #[test]
+    fn a_figure_in_the_words_of_the_link_is_supported() {
+        let mut s = story("Manovra, le ultime correzioni", "", "Budget: \u{20ac}183 Million Left", "");
+        s.article.url = "https://www.ansa.it/politica/2026/12/20/manovra-183-milioni-in-3-anni_ab.html".into();
+        assert!(unsupported(&s).is_empty());
+        s.article.url = "https://www.ansa.it/politica/2026/12/20/183.html".into();
+        assert_eq!(unsupported(&s), ["183 Million in the headline"]);
+    }
+
+    #[test]
     fn a_small_count_in_the_headline_is_checked() {
         let s = |headline: &str| unsupported(&story("2 hospitalized, 2 in custody", "", headline, ""));
         assert_eq!(s("Crash Leaves 2 Hospitalized, 5 in Custody"), ["5 in the headline"]);
@@ -575,7 +639,7 @@ mod tests {
     #[test]
     fn odd_text_does_not_panic() {
         for text in ["", "9", "è 1.", "1,2,3.4", "٣ 12.", "$", "99999999999999999999999 mila", "cento", "enne", "ina", "mila",
-            "1/2", "3 in", "out of", "terzo", "$1 (€2) (£3", "1\u{202f}000\u{202f}000", "\u{202f}", "1 mila 2 mila"] {
+            "1/2", "3 in", "out of", "terzo", "$1 (€2) (£3", "1\u{202f}000\u{202f}000", "\u{202f}", "1 mila 2 mila", "millemille", "milamila", "un mezzo", "a", "mille e mezzo"] {
             let _ = unsupported(&story(text, text, text, text));
         }
     }
