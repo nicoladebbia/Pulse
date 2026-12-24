@@ -489,14 +489,20 @@ async fn summarize_twice(
 /// Of two answers for one story, the better one. When the first was cut: the one
 /// with fewer cut fields, then fewer unsupported figures, then more text kept. When
 /// only its figures were wrong: the one with fewer of those, then fewer cut fields,
-/// else the first; a second answer that lost its headline or most of its summary
+/// else the first; a second answer that lost a section or most of its summary
 /// never wins on figures alone, and the first answer's scores stay, since the
 /// second was asked to correct the text, not to rate the story again.
 fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory {
     let (cut_a, cut_b) = (cutoff::cut_fields(&first).len(), cutoff::cut_fields(&second).len());
     let (a, mut b) = (cutoff::mend(first), cutoff::mend(second));
     if cut_a == 0 {
-        if b.headline.trim().is_empty() || b.summary.len() * 2 < a.summary.len() {
+        let lost = |had: &str, has: &str| has.trim().is_empty() && !had.trim().is_empty();
+        if lost(&a.headline, &b.headline)
+            || lost(&a.why_it_matters, &b.why_it_matters)
+            || lost(&a.what_to_watch, &b.what_to_watch)
+            || (b.key_facts.is_empty() && !a.key_facts.is_empty())
+            || b.summary.len() * 2 < a.summary.len()
+        {
             return a;
         }
         b.importance_score = a.importance_score;
@@ -1883,6 +1889,9 @@ mod tests {
             Some(obituary("Clint Eastwood Dies at 95", "Clint Eastwood has died at the age of 95 on his ranch.", 7)),
             Some(obituary("", WITHOUT_AGE, 7)),
             Some(obituary("Clint Eastwood Dies", "He died.", 7)),
+            Some(obituary("Clint Eastwood Dies", WITHOUT_AGE, 7).replace("[\"a\"]", "[]")),
+            Some(obituary("Clint Eastwood Dies", WITHOUT_AGE, 7).replace("It matters.", "")),
+            Some(obituary("Clint Eastwood Dies", WITHOUT_AGE, 7).replace("Watch.", "")),
         ] {
             let (story, _) = obituary_from(&[Some(first.clone()), second]).await;
             assert_eq!((story.headline.as_str(), story.summary.as_str()), ("Clint Eastwood Dies at 94", WITH_AGE));
