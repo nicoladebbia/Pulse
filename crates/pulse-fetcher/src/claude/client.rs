@@ -1,4 +1,4 @@
-use super::{cutoff, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
+use super::{cutoff, figures, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
 use crate::sources::RawArticle;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -431,22 +431,29 @@ fn parse_summary(text: &str) -> serde_json::Result<SummaryResponse> {
 }
 
 /// Asks for a summary and, once, asks again: after an error, an answer that does
-/// not parse, or one whose text stops mid-sentence. A cut answer is never lost to
-/// a failed second try; what is still cut then ends at its last full sentence.
+/// not parse, one whose text stops mid-sentence, or one with an age or figure the
+/// source text does not give. An answer is never lost to a failed second try; what
+/// is still cut then ends at its last full sentence.
 async fn summarize_twice(
     article: &RawArticle,
     user_msg: &str,
     ask: impl AsyncFn(usize, String) -> anyhow::Result<String>,
 ) -> anyhow::Result<SummarizedStory> {
     let mut last_err = None;
-    let mut cut: Option<SummarizedStory> = None;
+    let mut flawed: Option<SummarizedStory> = None;
     for attempt in 0..2 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
         let mut msg = user_msg.to_string();
-        if let Some(story) = &cut {
-            msg.push_str(&cutoff::ask_again_note(&cutoff::cut_fields(story)));
+        if let Some(story) = &flawed {
+            let (cut, unsupported) = (cutoff::cut_fields(story), figures::unsupported(story));
+            if !cut.is_empty() {
+                msg.push_str(&cutoff::ask_again_note(&cut));
+            }
+            if !unsupported.is_empty() {
+                msg.push_str(&figures::ask_again_note(&unsupported));
+            }
         }
         let answer = ask(attempt, msg).await.and_then(|text| Ok(parse_summary(&text)?));
         let story = match answer {
@@ -456,21 +463,50 @@ async fn summarize_twice(
                 continue;
             }
         };
-        let fields = cutoff::cut_fields(&story);
-        if fields.is_empty() {
-            return Ok(cutoff::mend(story));
+        let (cut, unsupported) = (cutoff::cut_fields(&story), figures::unsupported(&story));
+        if !cut.is_empty() {
+            tracing::warn!("Summary of '{}' stops mid-sentence in {} (attempt {})", article.title, cut.join(", "), attempt + 1);
         }
-        tracing::warn!("Summary of '{}' stops mid-sentence in {} (attempt {})", article.title, fields.join(", "), attempt + 1);
-        cut = Some(match cut {
-            Some(first) => cutoff::better_of(first, story),
+        if !unsupported.is_empty() {
+            tracing::warn!("Summary of '{}' gives figures its source does not: {} (attempt {})", article.title, unsupported.join(", "), attempt + 1);
+        }
+        let clean = cut.is_empty() && unsupported.is_empty();
+        flawed = Some(match flawed {
+            Some(first) => better_of(first, story),
             None => story,
         });
+        if clean {
+            break;
+        }
     }
 
-    match cut {
+    match flawed {
         Some(story) => Ok(cutoff::mend(story)),
         None => Err(last_err.unwrap_or_else(|| anyhow::anyhow!("summarize_story failed after retries"))),
     }
+}
+
+/// Of two answers for one story: the one with fewer unsupported figures, then the
+/// one with fewer cut fields, then (when text was cut) the one that keeps more of
+/// it, else the first. A second answer that lost its headline or most of its
+/// summary never wins on figures alone. When only figures were wrong with the first
+/// answer, its scores stay: the second was asked to correct the text, not to rate
+/// the story again.
+fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory {
+    let (cut_a, cut_b) = (cutoff::cut_fields(&first).len(), cutoff::cut_fields(&second).len());
+    let (a, mut b) = (cutoff::mend(first), cutoff::mend(second));
+    if cut_a == 0 {
+        if b.headline.trim().is_empty() || b.summary.len() * 2 < a.summary.len() {
+            return a;
+        }
+        b.importance_score = a.importance_score;
+        b.sentiment = a.sentiment;
+        b.novelty = a.novelty;
+        b.event_type = a.event_type.clone();
+    }
+    let kept = |s: &SummarizedStory| if cut_a == 0 { 0 } else { s.summary.len() + s.why_it_matters.len() + s.what_to_watch.len() };
+    let rank = |s: &SummarizedStory, cut: usize| (figures::unsupported(s).len(), cut, std::cmp::Reverse(kept(s)));
+    if rank(&b, cut_b) < rank(&a, cut_a) { b } else { a }
 }
 
 /// Section names of the summary JSON (and their usual headings) that the model
@@ -1792,6 +1828,70 @@ mod tests {
         assert_eq!(story.unwrap().summary, "Growth holds.");
         assert_eq!(sent[1], "Summarize.");
         assert!(summarize_canned(&[None, None]).await.0.is_err());
+    }
+
+    fn eastwood() -> RawArticle {
+        serde_json::from_value(serde_json::json!({
+            "title": "Addio a Clint Eastwood. Hollywood listata a lutto", "url": "u", "source_name": "ANSA",
+            "source_url": "s", "published_at": null, "sector": "italy", "feed_id": "f", "language": "it",
+            "content_snippet": "Un bilancio di oltre 70 anni di carriera, a poche ore dalla morte nel ranch di Carmel.",
+        })).expect("article")
+    }
+
+    fn obituary(headline: &str, summary: &str, importance: i32) -> String {
+        serde_json::json!({"headline": headline, "summary": summary, "key_facts": ["a"], "why_it_matters": "It matters.",
+            "what_to_watch": "Watch.", "importance_score": importance, "sentiment": -0.2, "novelty": 0.6,
+            "event_type": "other"}).to_string()
+    }
+
+    async fn obituary_from(answers: &[Option<String>]) -> (SummarizedStory, Vec<String>) {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let story = summarize_twice(&eastwood(), "Summarize.", async |attempt, msg: String| {
+            sent.lock().unwrap().push(msg);
+            answers[attempt].clone().ok_or_else(|| anyhow::anyhow!("no reply"))
+        })
+        .await;
+        (story.unwrap(), sent.into_inner().unwrap())
+    }
+
+    const WITH_AGE: &str = "Clint Eastwood has died at the age of 94 at his Carmel ranch.";
+    const WITHOUT_AGE: &str = "Clint Eastwood has died at his Carmel ranch after 70 years of work.";
+
+    #[tokio::test(start_paused = true)]
+    async fn an_age_the_source_does_not_give_is_asked_for_again_and_keeps_the_scores() {
+        let (story, sent) = obituary_from(&[
+            Some(obituary("Clint Eastwood Dies at 94", WITH_AGE, 7)),
+            Some(obituary("Clint Eastwood Dies", WITHOUT_AGE, 3)),
+        ]).await;
+        assert_eq!((story.headline.as_str(), story.summary.as_str()), ("Clint Eastwood Dies", WITHOUT_AGE));
+        assert_eq!(story.importance_score, 7);
+        assert!(sent[1].contains("do not contain: 94 in the headline, 94 in the summary."), "{}", sent[1]);
+        assert!(!sent[1].contains("mid-sentence"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unsupported_age_never_costs_the_story() {
+        let first = obituary("Clint Eastwood Dies at 94", WITH_AGE, 7);
+        for second in [
+            None,
+            Some("not json".to_string()),
+            Some(obituary("Clint Eastwood Dies at 95", "Clint Eastwood has died at the age of 95 on his ranch.", 7)),
+            Some(obituary("", WITHOUT_AGE, 7)),
+            Some(obituary("Clint Eastwood Dies", "He died.", 7)),
+        ] {
+            let (story, _) = obituary_from(&[Some(first.clone()), second]).await;
+            assert_eq!((story.headline.as_str(), story.summary.as_str()), ("Clint Eastwood Dies at 94", WITH_AGE));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_text_with_a_wrong_age_gets_both_notes() {
+        let (story, sent) = obituary_from(&[
+            Some(obituary("Clint Eastwood Dies at 94", "Clint Eastwood has died. He was", 7)),
+            Some(obituary("Clint Eastwood Dies", WITHOUT_AGE, 7)),
+        ]).await;
+        assert_eq!(story.summary, WITHOUT_AGE);
+        assert!(sent[1].contains("mid-sentence in: summary.") && sent[1].contains("contain: 94 in the headline."), "{}", sent[1]);
     }
 
     #[test]

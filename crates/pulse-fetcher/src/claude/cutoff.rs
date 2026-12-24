@@ -140,15 +140,6 @@ pub(super) fn mend(mut story: SummarizedStory) -> SummarizedStory {
     story
 }
 
-/// Of two answers that both have a cut field, the one with fewer, else the one
-/// that keeps more text once mended.
-pub(super) fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory {
-    let (cut_a, cut_b) = (cut_fields(&first).len(), cut_fields(&second).len());
-    let kept = |s: &SummarizedStory| s.summary.len() + s.why_it_matters.len() + s.what_to_watch.len();
-    let (a, b) = (mend(first), mend(second));
-    if cut_b < cut_a || (cut_b == cut_a && kept(&b) > kept(&a)) { b } else { a }
-}
-
 /// Added to the request when asking again; names the usual cause.
 pub(super) fn ask_again_note(fields: &[&str]) -> String {
     format!(
