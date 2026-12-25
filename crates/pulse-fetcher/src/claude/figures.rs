@@ -142,9 +142,13 @@ fn number_word(word: &str) -> Option<f64> {
     if let Some(v) = small_number_word(word) {
         return Some(v);
     }
-    if let Some(age) = word.strip_suffix("enne").or_else(|| word.strip_suffix("enni")) {
+    let age_ending = |word: &str| word.ends_with("enne") || word.ends_with("enni");
+    if age_ending(word) {
+        let age = &word[..word.len() - 4];
         // The number loses its last vowel before the ending: "vent-enne".
-        return ["", "i", "a", "o", "e"].iter().find_map(|v| number_word(&format!("{age}{v}")));
+        return ["", "i", "a", "o", "e"].iter().map(|v| format!("{age}{v}"))
+            .filter(|number| !age_ending(number))
+            .find_map(|number| number_word(&number));
     }
     if let Some(about) = word.strip_suffix("ina") {
         // "una settantina": about seventy
@@ -243,6 +247,9 @@ fn source_scale(word: &str) -> Option<f64> {
     })
 }
 
+/// The most ways one number is read at a time; real ones have two or three.
+const MAX_READINGS: usize = 6;
+
 /// Every value the source text gives, in each way it can be read.
 fn source_values(text: &str) -> Vec<f64> {
     // "100{,}000" is how arXiv abstracts write 100,000.
@@ -280,16 +287,21 @@ fn source_values(text: &str) -> Vec<f64> {
                 let more = if half { v * larger.1 } else { v };
                 values.extend(larger.2.iter().filter(|l| **l > more).map(|l| l + more));
             }
-            let joined: Vec<f64> = current
+            let mut joined: Vec<f64> = current
                 .iter()
                 .copied()
                 // "ninety-four", "two hundred and fifty", "9 ore e mezza"
                 .filter(|c| (half && words_since <= 3)
                     || (words_since <= 1 && ((v < 10.0 && *c >= 20.0 && c % 10.0 == 0.0) || (v < 100.0 && *c >= 100.0 && c % 100.0 == 0.0)
                         || (v < 1000.0 && *c >= 1000.0 && c % 1000.0 == 0.0))))
-                // "two thousand five hundred": the five may start a number of its own
-                .flat_map(|c| if c >= 1000.0 { vec![c + v, v] } else { vec![c + v] })
+                .map(|c| c + v)
                 .collect();
+            if joined.iter().any(|c| *c >= 1000.0) {
+                // "two thousand five hundred": the five may start a number of its own
+                joined.insert(0, v);
+                // "one million, two million, three ..." adds a reading at each step
+                joined.truncate(MAX_READINGS);
+            }
             if half && !joined.is_empty() {
                 values.extend(joined);
             } else if token.text.len() > 2 || current != [0.5] {
@@ -659,6 +671,16 @@ mod tests {
         assert!(s("Crash Leaves 2 Hospitalized").is_empty());
         let google = story("", "log in after the third page of results", "Google Mandates Login After Page 3", "");
         assert!(unsupported(&google).is_empty());
+    }
+
+    #[test]
+    fn repeated_number_words_stay_cheap() {
+        for text in ["due mila ", "a thousand and ", "one million ", "two thousand five hundred ", "one million, two million, three million, ", "un milione e mezzo "] {
+            let count = source_values(&text.repeat(300)).len();
+            assert!(count < 100_000, "{text}: {count}");
+        }
+        assert_eq!(number_word(&format!("x{}e", "enn".repeat(200))), None);
+        assert_eq!(number_word(&format!("x{}", "enne".repeat(200))), None);
     }
 
     #[test]
