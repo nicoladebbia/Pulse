@@ -316,6 +316,7 @@ fn currency(word: &str) -> Option<char> {
         "€" | "eur" | "euro" | "euros" => '€',
         "£" | "gbp" | "pound" | "pounds" | "sterling" | "sterlina" | "sterline" => '£',
         "¥" | "yen" | "yuan" | "renminbi" => '¥',
+        "₹" | "inr" | "rupee" | "rupees" | "rupia" | "rupie" => '₹',
         "franc" | "francs" | "franco" | "franchi" | "chf" => 'f',
         _ => return None,
     })
@@ -616,6 +617,7 @@ mod tests {
             ("30,2 miliardi di sterline", "It is worth $38 billion."),
             ("30,2 miliardi di sterline", "It is worth 38 billion dollars."),
             ("up to 5,000 yuan a month", "It pays about $690 a month."),
+            ("₹1,335 crore for 128 startups", "It put ₹1,335 crore (approximately $160 million USD) into 128 startups."),
         ] {
             assert!(found(source, summary).is_empty(), "{summary}");
         }
