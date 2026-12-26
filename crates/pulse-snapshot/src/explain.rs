@@ -325,30 +325,15 @@ fn is_short(f: &TradeFacts) -> bool {
     f.direction == "short"
 }
 
-fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
-    let who = clean_name(f.name.as_deref())
-        .filter(|_| !f.entity_unproven)
-        .unwrap_or_else(|| f.ticker.clone());
-    match profile.get("source").and_then(Value::as_str) {
-        Some("manual") => {
-            return (
-                "Bought by you".into(),
-                format!(
-                    "You placed this {} yourself. Pulse did not pick it.",
-                    if is_short(f) { "short sale" } else { "buy" }
-                ),
-            );
-        }
-        Some("reconciled") => {
-            return (
-                "Found at the broker".into(),
-                "This position was already at Alpaca when Pulse checked, so it was added to the list. Pulse did not choose it, and the reasons Pulse uses are not recorded for it.".into(),
-            );
-        }
-        _ => {}
-    }
+/// The company's name, only when it is proven to be the one behind the ticker; else the ticker.
+fn who(f: &TradeFacts) -> String {
+    proven_name(f).unwrap_or_else(|| f.ticker.clone())
+}
+
+/// Why a trade opened by a single event was opened; `None` for a convergence trade.
+fn event_text(f: &TradeFacts, who: &str, ctx: &Value) -> Option<String> {
     let event = ctx.get("event").unwrap_or(&Value::Null);
-    let mut text = match f.entry_trigger.as_str() {
+    let text = match f.entry_trigger.as_str() {
         "insider_director_buy" => {
             let dollars = num(event, "dollars").map(money);
             let names = director_names(event.get("names"));
@@ -378,7 +363,48 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
             )
         }
         "insider_cluster" => format!("Several insiders at {who} bought around the same time, which Pulse treats as a sign they expect the stock to rise."),
-        _ => {
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// The one event that made Pulse open this trade, in words, without any other coverage of the
+/// company. `None` for a convergence trade and for one Pulse did not choose.
+pub fn event_reason(f: &TradeFacts) -> Option<String> {
+    if parse(&f.signal_profile).get("source").is_some_and(Value::is_string) {
+        return None;
+    }
+    event_text(f, &who(f), &parse(&f.entry_context))
+}
+
+/// The company's name when it is proven to be the one behind the ticker.
+pub fn proven_name(f: &TradeFacts) -> Option<String> {
+    clean_name(f.name.as_deref()).filter(|_| !f.entity_unproven)
+}
+
+fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
+    let who = who(f);
+    match profile.get("source").and_then(Value::as_str) {
+        Some("manual") => {
+            return (
+                "Bought by you".into(),
+                format!(
+                    "You placed this {} yourself. Pulse did not pick it.",
+                    if is_short(f) { "short sale" } else { "buy" }
+                ),
+            );
+        }
+        Some("reconciled") => {
+            return (
+                "Found at the broker".into(),
+                "This position was already at Alpaca when Pulse checked, so it was added to the list. Pulse did not choose it, and the reasons Pulse uses are not recorded for it.".into(),
+            );
+        }
+        _ => {}
+    }
+    let mut text = match event_text(f, &who, ctx) {
+        Some(t) => t,
+        None => {
             let d = drivers(profile);
             if d.is_empty() {
                 format!("Pulse’s daily scan ranked {who} among the strongest names, but the individual signals were not saved for this older trade.")
@@ -731,16 +757,31 @@ pub fn load_closed(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Trad
          ORDER BY pt.exit_date DESC, pt.id DESC LIMIT ?1"
     );
     let mut trades = load(conn, &sql, [limit as i64])?;
-    // A trade sold in parts kept only what was left after the earlier sales and the last
-    // sale's price; tell the whole trade instead.
-    for t in &mut trades {
-        if let Some(w) = crate::whole_trade::whole_trade(conn, t.id) {
-            t.position_size = w.invested;
-            t.exit_price = Some(w.exit_price);
-            t.exit_sales = w.sales;
-        }
-    }
+    trades.iter_mut().for_each(|t| tell_whole(conn, t));
     Ok(trades)
+}
+
+/// One trade, open or closed.
+pub fn load_one(conn: &Connection, trade_id: i64) -> rusqlite::Result<Option<TradeFacts>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM paper_trades pt LEFT JOIN entities e ON e.id = pt.entity_id
+         WHERE pt.id = ?1"
+    );
+    let mut trade = load(conn, &sql, [trade_id])?.pop();
+    if let Some(t) = &mut trade {
+        tell_whole(conn, t);
+    }
+    Ok(trade)
+}
+
+/// A trade sold in parts kept only what was left after the earlier sales and the last
+/// sale's price; tell the whole trade instead.
+fn tell_whole(conn: &Connection, t: &mut TradeFacts) {
+    if let Some(w) = crate::whole_trade::whole_trade(conn, t.id) {
+        t.position_size = w.invested;
+        t.exit_price = Some(w.exit_price);
+        t.exit_sales = w.sales;
+    }
 }
 
 #[cfg(test)]
@@ -1094,7 +1135,19 @@ mod tests {
             ctva.ends_with("Recent coverage: “Material: Corteva, Inc.  (CTVA) reported material event” (SEC EDGAR 8-K); “Seed makers bet on gene editing (CRISPR)” (Reuters)."),
             "{ctva}"
         );
+        // The bare reason leaves other coverage out even when it is the company's own.
+        let reason = |id| event_reason(&load_one(&conn, id).unwrap().unwrap()).unwrap();
+        assert!(reason(1).starts_with("Mudick Stephanie B, a director of TBBK") && !reason(1).contains("1864"));
+        assert!(reason(2).contains("Corteva") && !reason(2).contains("reported material event"), "{}", reason(2));
+        assert!(load_one(&conn, 99).unwrap().is_none());
         assert!(why[&3].contains("news about HOOD") && !why[&3].contains("headline behind it"), "{}", why[&3]);
+    }
+
+    #[test]
+    fn only_event_trades_have_an_event_reason() {
+        assert_eq!(event_reason(&facts("convergence", r#"{"news":0.7}"#, "")), None);
+        assert_eq!(event_reason(&facts("insider_director_buy", r#"{"source":"manual"}"#, "")), None);
+        assert!(event_reason(&facts("news_surprise", "{}", "")).is_some());
     }
 
     #[test]

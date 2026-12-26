@@ -5,6 +5,7 @@ use crate::services::analytics::{self, PortfolioAnalytics, TradeJournal};
 use crate::services::backtester::{self, BacktestConfig, BacktestResult};
 use crate::services::live_prices::{self, LivePriceState, StreamStatus};
 use std::sync::Arc;
+use pulse_snapshot::explain::{self, TradeFacts};
 use rusqlite::OptionalExtension;
 
 /// Get full portfolio: account info + positions + trade history.
@@ -36,15 +37,15 @@ pub async fn get_portfolio(db: State<'_, DbState>) -> Result<Portfolio, String> 
 pub fn get_trade_explanations(
     db: State<'_, DbState>,
     live_pct: std::collections::HashMap<String, f64>,
-) -> Result<std::collections::HashMap<i64, pulse_snapshot::explain::Explanation>, String> {
+) -> Result<std::collections::HashMap<i64, explain::Explanation>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
     let mut out = std::collections::HashMap::new();
-    for mut t in pulse_snapshot::explain::load_open(&conn).map_err(|e| e.to_string())? {
+    for mut t in explain::load_open(&conn).map_err(|e| e.to_string())? {
         t.current_pct = live_pct.get(&t.ticker.to_uppercase()).copied().filter(|p| p.is_finite());
-        out.insert(t.id, pulse_snapshot::explain::explain(&t));
+        out.insert(t.id, explain::explain(&t));
     }
-    for t in pulse_snapshot::explain::load_closed(&conn, 200).map_err(|e| e.to_string())? {
-        out.insert(t.id, pulse_snapshot::explain::explain(&t));
+    for t in explain::load_closed(&conn, 200).map_err(|e| e.to_string())? {
+        out.insert(t.id, explain::explain(&t));
     }
     Ok(out)
 }
@@ -824,6 +825,9 @@ pub struct TradeDetail {
     pub current_signals: Option<TradeSignalSnapshot>,
     pub exit_plan: Option<TradeExitPlan>,
     pub sizing: TradeSizing,
+    /// Plain-language reason, size and plan; the trade page shows it for event trades, whose
+    /// cause is not in the signal snapshot.
+    pub explanation: Option<explain::Explanation>,
 }
 
 fn signal_snapshot(
@@ -1060,6 +1064,10 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         current_signals,
         exit_plan,
         sizing,
+        explanation: explain::load_one(&conn, trade_id)
+            .ok()
+            .flatten()
+            .map(|t| explain::explain(&t)),
     })
 }
 
@@ -1068,22 +1076,6 @@ pub struct TradeRationale {
     pub text: String,
     pub generated_at: String,
     pub cached: bool,
-}
-
-/// Facts pulled from `signal_profile` JSON — same shapes `trade-reason.ts` parses.
-/// Kept separate from the DB row so the async LLM call below never holds the lock.
-struct RationaleFacts {
-    ticker: String,
-    /// "long" or "short".
-    direction: String,
-    entity_name: Option<String>,
-    entry_date: String,
-    entry_price: f64,
-    position_size: f64,
-    status: String,
-    pnl_pct: Option<f64>,
-    signals: Vec<(String, f64)>,
-    stories: Vec<(String, Option<String>)>,
 }
 
 /// `load_calibrated_weights` (pipeline.rs) hardcodes institutional_flow and
@@ -1137,32 +1129,75 @@ fn parse_signal_profile_facts(profile_json: &str) -> SignalProfileFacts {
     (signals, stories)
 }
 
-fn build_rationale_prompt(f: &RationaleFacts) -> String {
+/// The rules the cached "AI take" of an event trade was written under. Raise it when
+/// `build_rationale_prompt` or `rationale_system` changes in a way that makes the event trades'
+/// stored takes wrong: they are then written again the next time they are shown.
+/// 1: told which event opened the trade. No version: written before that, naming other causes.
+const RATIONALE_VERSION: i64 = 1;
+
+/// The stored take, unless it belongs to an event trade and was written under older rules.
+fn cached_rationale(conn: &rusqlite::Connection, trade_id: i64) -> Option<(String, String)> {
+    conn.query_row(
+        "SELECT ai_rationale, ai_rationale_at FROM paper_trades
+         WHERE id = ?1
+           AND (COALESCE(entry_trigger, 'convergence') = 'convergence'
+                OR COALESCE(ai_rationale_version, 0) >= ?2)",
+        [trade_id, RATIONALE_VERSION],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .ok()
+}
+
+fn store_rationale(conn: &rusqlite::Connection, trade_id: i64, text: &str, at: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE paper_trades SET ai_rationale = ?1, ai_rationale_at = ?2, ai_rationale_version = ?3 WHERE id = ?4",
+        rusqlite::params![text, at, RATIONALE_VERSION, trade_id],
+    )
+}
+
+fn build_rationale_prompt(f: &TradeFacts) -> String {
     let mut lines = vec![
         format!("Ticker: {}", f.ticker),
         format!(
             "Direction: {}",
             if f.direction == "short" { "short (sold short: it gains if the price falls)" } else { "long (bought)" }
         ),
-        format!("Entity: {}", f.entity_name.as_deref().unwrap_or(&f.ticker)),
+        format!("Entity: {}", explain::proven_name(f).unwrap_or_else(|| f.ticker.clone())),
         format!("Entry date: {}", f.entry_date.split('T').next().unwrap_or(&f.entry_date)),
         format!("Entry price: ${:.2}", f.entry_price),
         format!("Position size: ${:.0}", f.position_size),
-        format!("Status: {}", f.status),
     ];
+    // An event trade has one cause. The signal scores and headlines stored beside it did not
+    // open it, and naming them made the model credit them, so they stay out.
+    if let Some(reason) = explain::event_reason(f) {
+        lines.push("Opened by: Pulse, automatically".to_string());
+        lines.push(format!("The one event that opened it: {}", reason));
+        return lines.join("\n");
+    }
+
+    lines.push(format!("Status: {}", f.status));
     if let Some(pct) = f.pnl_pct {
         lines.push(format!("P&L so far: {:+.1}%", pct));
     }
-    if f.signals.is_empty() {
-        lines.push("Signals: none recorded (manual or imported trade).".to_string());
+    let profile = f.signal_profile.as_deref().unwrap_or("{}");
+    let (signals, stories) = parse_signal_profile_facts(profile);
+    if signals.is_empty() {
+        let source = serde_json::from_str::<serde_json::Value>(profile)
+            .ok()
+            .and_then(|v| v.get("source").and_then(|s| s.as_str()).map(String::from));
+        lines.push(match source.as_deref() {
+            Some("manual") => "Signals: none (a manual trade).".to_string(),
+            Some("reconciled") => "Signals: none (imported from the broker).".to_string(),
+            _ => "Signals: not saved for this trade.".to_string(),
+        });
     } else {
-        let s = f.signals.iter().map(|(k, v)| format!("{} {:.0}%", k, v * 100.0)).collect::<Vec<_>>().join(", ");
+        let s = signals.iter().map(|(k, v)| format!("{} {:.0}%", k, v * 100.0)).collect::<Vec<_>>().join(", ");
         lines.push(format!("Signals that fired at entry (share of max strength): {}", s));
     }
-    if f.stories.is_empty() {
+    if stories.is_empty() {
         lines.push("Headlines captured at entry: none — the signal came from structured filings/data, not news.".to_string());
     } else {
-        let s = f.stories.iter()
+        let s = stories.iter()
             .map(|(t, src)| match src {
                 Some(s) => format!("\"{}\" ({})", t, s),
                 None => format!("\"{}\"", t),
@@ -1173,10 +1208,52 @@ fn build_rationale_prompt(f: &RationaleFacts) -> String {
     lines.join("\n")
 }
 
+const CONVERGENCE_SYSTEM: &str = "You explain a paper-trading system's past automated decisions to the \
+    person reviewing their own portfolio. Write 3-4 plain-English sentences: \
+    (1) why THIS trade fired — the specific signal categories and their strength; \
+    (2) the algorithmic thesis — why the system treats that signal combination as \
+    bullish in general (bearish if the facts say the trade is a short) (e.g. lobbying/political activity and government contract \
+    signals are treated as leading indicators of future revenue for a small-cap; \
+    news momentum signals attention/flow). Use ONLY the facts given — never invent \
+    news, catalysts, financials, or company details not listed, and never claim this \
+    specific company will go up. If headlines were captured, summarize what they were \
+    about; if not, say plainly the signal came from structured filings/data rather \
+    than news. (3) End with one blunt sentence: this strategy's historical backtest \
+    showed NO measured statistical edge (overfit, failed out-of-sample) — it is \
+    running live only as an unproven forward paper-test with fake money, not vetted \
+    investment advice. Do not soften or omit this caveat. No markdown, no preamble, \
+    no quotes around the output, no disclaimers about being an AI.";
+
+/// The instructions for one trade's take. An event trade gets its own: its one cause, and what
+/// the backtests in `research/event-backtest/README.md` found for that kind of event.
+fn rationale_system(f: &TradeFacts) -> String {
+    if explain::event_reason(f).is_none() {
+        return CONVERGENCE_SYSTEM.to_string();
+    }
+    let evidence = match f.entry_trigger.as_str() {
+        "insider_director_buy" => "in past data this signal showed only a weak edge, about half a percent \
+            per 60-day trade, and in the most recent years it was too small to tell from luck",
+        _ => "in past data this signal showed NO measured edge",
+    };
+    format!(
+        "You explain a paper-trading system's past automated decisions to the \
+        person reviewing their own portfolio. Write exactly 3 plain-English sentences: \
+        (1) why THIS trade was opened: Pulse opened it automatically because of the one event in the \
+        facts; say who did what, with the amount or the headline if given; \
+        (2) why the system expects that kind of event to move a price the way this trade bets; \
+        (3) this blunt caveat, not softened: {evidence}, so this is an unproven paper test with fake \
+        money, not investment advice. \
+        The event is the only cause. Do not name, guess or rule out any other cause, signal, filing \
+        or person. Use ONLY the facts given: never invent news, financials or company details, and \
+        never claim this company's price will move. No markdown, no preamble, no quotes around the \
+        output, no disclaimers about being an AI."
+    )
+}
+
 /// Get (or lazily generate + cache) a plain-English rationale for why an auto-trade
-/// fired. Generated ONCE per trade via Claude Haiku, grounded ONLY in the facts
+/// fired. Generated once per trade via Claude Haiku, grounded ONLY in the facts
 /// above — no invented catalysts. Cached in `paper_trades.ai_rationale` so a
-/// re-view never re-calls the API; pass `regenerate: true` to force a fresh call.
+/// re-view never re-calls the API (`cached_rationale` has the one exception); pass `regenerate: true` to force a fresh call.
 #[tauri::command]
 pub async fn get_trade_rationale(
     db: State<'_, DbState>,
@@ -1186,56 +1263,25 @@ pub async fn get_trade_rationale(
     let facts = {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
 
-        if !regenerate {
-            let cached: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT ai_rationale, ai_rationale_at FROM paper_trades WHERE id = ?1",
-                    [trade_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .ok();
-            if let Some((text, generated_at)) = cached {
+        if !regenerate
+            && let Some((text, generated_at)) = cached_rationale(&conn, trade_id) {
                 return Ok(TradeRationale { text, generated_at, cached: true });
             }
-        }
-
-        // entity_id is NULL on event trades with no matched entity.
-        #[allow(clippy::type_complexity)]
-        let (ticker, entity_id, entry_date, entry_price, position_size, status, pnl_pct, signal_profile, direction): (
-            String, Option<i64>, String, f64, f64, String, Option<f64>, String, String,
-        ) = conn
-            .query_row(
-                "SELECT ticker, entity_id, entry_date, entry_price, position_size, status, pnl_pct,
-                        COALESCE(signal_profile, '{}'), COALESCE(direction, 'long')
-                 FROM paper_trades WHERE id = ?1",
-                [trade_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)),
-            )
-            .map_err(|_| format!("No trade with id {}", trade_id))?;
-        let entity_name: Option<String> = conn
-            .query_row("SELECT name FROM entities WHERE id = ?1", [entity_id], |row| row.get(0))
-            .ok();
-        let (signals, stories) = parse_signal_profile_facts(&signal_profile);
-
-        RationaleFacts {
-            ticker, direction, entity_name, entry_date, entry_price, position_size, status, pnl_pct, signals, stories,
-        }
+        explain::load_one(&conn, trade_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("No trade with id {}", trade_id))?
     };
     // Lock dropped above — safe to await from here.
 
     let api_key = pulse_llm::api_key("ANTHROPIC_API_KEY")
         .map_err(|_| "ANTHROPIC_API_KEY not set. Add it to .env".to_string())?;
     let prompt = build_rationale_prompt(&facts);
-    let text = call_haiku_for_rationale(&api_key, &prompt).await?;
+    let text = call_haiku_for_rationale(&api_key, &rationale_system(&facts), &prompt).await?;
     let generated_at = chrono::Utc::now().to_rfc3339();
 
     {
         let conn = db.0.lock().map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE paper_trades SET ai_rationale = ?1, ai_rationale_at = ?2 WHERE id = ?3",
-            rusqlite::params![text, generated_at, trade_id],
-        )
-        .map_err(|e| e.to_string())?;
+        store_rationale(&conn, trade_id, &text, &generated_at).map_err(|e| e.to_string())?;
         crate::services::api_usage::log_usage(
             &conn, "anthropic", crate::services::conversation::CONVERSATION_MODEL_FAST,
             "trade_rationale", (prompt.len() / 4) as i64, (text.len() / 4) as i64,
@@ -1245,27 +1291,12 @@ pub async fn get_trade_rationale(
     Ok(TradeRationale { text, generated_at, cached: false })
 }
 
-async fn call_haiku_for_rationale(api_key: &str, facts: &str) -> Result<String, String> {
+async fn call_haiku_for_rationale(api_key: &str, system: &str, facts: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(pulse_llm::interactive_timeout(std::time::Duration::from_secs(20)))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let system = "You explain a paper-trading system's past automated decisions to the \
-        person reviewing their own portfolio. Write 3-4 plain-English sentences: \
-        (1) why THIS trade fired — the specific signal categories and their strength; \
-        (2) the algorithmic thesis — why the system treats that signal combination as \
-        bullish in general (bearish if the facts say the trade is a short) (e.g. lobbying/political activity and government contract \
-        signals are treated as leading indicators of future revenue for a small-cap; \
-        news momentum signals attention/flow). Use ONLY the facts given — never invent \
-        news, catalysts, financials, or company details not listed, and never claim this \
-        specific company will go up. If headlines were captured, summarize what they were \
-        about; if not, say plainly the signal came from structured filings/data rather \
-        than news. (3) End with one blunt sentence: this strategy's historical backtest \
-        showed NO measured statistical edge (overfit, failed out-of-sample) — it is \
-        running live only as an unproven forward paper-test with fake money, not vetted \
-        investment advice. Do not soften or omit this caveat. No markdown, no preamble, \
-        no quotes around the output, no disclaimers about being an AI.";
     let body = serde_json::json!({
         "model": crate::services::conversation::CONVERSATION_MODEL_FAST,
         "max_tokens": 280,
@@ -1750,6 +1781,103 @@ mod tests {
         assert_eq!(exit_rules("insider_director_buy"), (6.0, 0.30, 0.20, false));
         assert_eq!(exit_rules("convergence"), (3.0, 0.15, 0.10, true));
         assert_eq!(max_hold_trading_days("convergence"), 60);
+    }
+}
+
+#[cfg(test)]
+mod rationale_tests {
+    use super::*;
+
+    /// The real shapes of four event trades: linked to another bank with a third bank's filing
+    /// beside it (TBBK), two directors (LPTH), no stories at all (UCB), a news short (DKNG);
+    /// then a convergence buy (MRK), a manual one and an old one with nothing saved.
+    fn db() -> rusqlite::Connection {
+        let conn = crate::db::connection::initialize(std::path::Path::new(":memory:")).unwrap();
+        conn.execute_batch(
+            r#"PRAGMA foreign_keys = OFF;
+             INSERT INTO entities (id, name, name_normalized, first_seen, last_seen, entity_type) VALUES (1, '1864 Bancorp, Inc.', 'a', '2026-01-01', '2026-01-01', 'company'),
+                 (2, 'LIGHTPATH TECHNOLOGIES INC  (LPTH)', 'b', '2026-01-01', '2026-01-01', 'company'), (3, 'UNITED COMMUNITY BANKS INC  (UCB)', 'c', '2026-01-01', '2026-01-01', 'company'),
+                 (4, 'DRAFTKINGS INC  (DKNG)', 'd', '2026-01-01', '2026-01-01', 'company'), (5, 'MERCK & CO  (MRK)', 'e', '2026-01-01', '2026-01-01', 'company');
+             INSERT INTO paper_trades (id, entity_id, ticker, direction, entry_price, entry_date, position_size, confidence,
+                 entry_trigger, signal_profile, entry_context, ai_rationale, ai_rationale_at) VALUES
+                 (122, 1, 'TBBK', 'long', 49.7, '2026-11-09T10:00:00', 596, 0.5, 'insider_director_buy',
+                  '{"insider":0.0,"trigger":"insider_director_buy","stories":[{"headline":"Material: FB Bancorp, Inc. /MD/  (FBLA) reported material event","source":"SEC EDGAR 8-K"}]}',
+                  '{"event":{"directors":1,"dollars":47495.0,"names":"Mudick Stephanie B"}}', 'made manually', '2026-11-11'),
+                 (125, 2, 'LPTH', 'long', 10, '2026-11-17T10:00:00', 600, 0.5, 'insider_director_buy',
+                  '{"search":0.6,"trigger":"insider_director_buy","stories":[{"headline":"LightPath Wikipedia views spike 30%","source":"Wikipedia Pageviews"}]}',
+                  '{"event":{"directors":2,"dollars":25635.99,"names":"Crider Kimberly Anne,Caylor Mark A"}}', NULL, NULL),
+                 (147, 3, 'UCB', 'long', 30, '2026-12-20T10:00:00', 600, 0.5, 'insider_director_buy',
+                  '{"trigger":"insider_director_buy","stories":[]}', '{"event":{"directors":1,"dollars":90000,"names":"Doe Jane"}}', NULL, NULL),
+                 (110, 4, 'DKNG', 'short', 19.63, '2026-10-09T10:00:24', 805, 0.5, 'news_surprise',
+                  '{"trigger":"news_surprise","stories":[{"headline":"DraftKings Wikipedia views spike 40%","source":"Wikipedia Pageviews"}]}',
+                  '{"event":{"headline":"Seminole Tribe Sues DraftKings"}}', NULL, NULL),
+                 (117, 5, 'MRK', 'long', 90, '2026-10-30T10:00:30', 900, 0.5, 'convergence',
+                  '{"news":0.88,"institutional":0.7,"trigger":"convergence","stories":[{"headline":"Vaccine cuts deaths","source":"Wired"}]}',
+                  '{}', 'an old take', '2026-11-02'),
+                 (1, 5, 'MRK', 'long', 90, '2026-05-01', 900, 0.5, 'convergence', '{"source":"manual"}', NULL, NULL, NULL),
+                 (2, 5, 'MRK', 'long', 90, '2026-05-01', 900, 0.5, 'convergence', '{}', NULL, NULL, NULL);"#,
+        )
+        .unwrap();
+        conn
+    }
+
+    fn prompts(conn: &rusqlite::Connection, id: i64) -> (String, String) {
+        let f = explain::load_one(conn, id).unwrap().unwrap();
+        (rationale_system(&f), build_rationale_prompt(&f))
+    }
+
+    #[test]
+    fn an_event_trade_is_told_its_event_and_nothing_else() {
+        let conn = db();
+        for (id, cause) in [
+            (122, "Mudick Stephanie B, a director of TBBK, recently bought about $47,495"),
+            (125, "Crider Kimberly Anne and Caylor Mark A, directors of"),
+            (147, "Doe Jane, a director of"),
+            (110, "Seminole Tribe Sues DraftKings"),
+        ] {
+            let (system, prompt) = prompts(&conn, id);
+            assert!(prompt.contains(cause) && prompt.contains("Opened by: Pulse, automatically"), "{prompt}");
+            for wrong in ["manual", "imported", "8-K", "Wikipedia", "FB Bancorp", "1864", "Signals", "Headlines"] {
+                assert!(!prompt.contains(wrong), "{wrong}: {prompt}");
+                assert!(!system.contains(wrong), "{wrong}: {system}");
+            }
+        }
+        assert!(prompts(&conn, 110).1.contains("Direction: short"));
+        assert!(prompts(&conn, 122).0.contains("weak edge"));
+        assert!(prompts(&conn, 110).0.contains("NO measured edge"));
+    }
+
+    #[test]
+    fn a_convergence_trade_keeps_its_signals_and_only_a_manual_one_is_called_manual() {
+        let conn = db();
+        let (system, prompt) = prompts(&conn, 117);
+        assert_eq!(system, CONVERGENCE_SYSTEM);
+        assert!(prompt.contains("news 88%") && prompt.contains("Vaccine cuts deaths") && !prompt.contains("institutional"), "{prompt}");
+        assert!(prompts(&conn, 1).1.contains("manual trade"));
+        assert!(prompts(&conn, 2).1.contains("not saved") && !prompts(&conn, 2).1.contains("manual"));
+    }
+
+    #[test]
+    fn only_an_event_trades_old_take_is_written_again() {
+        let conn = db();
+        assert!(cached_rationale(&conn, 122).is_none(), "written before the event was told");
+        assert!(cached_rationale(&conn, 125).is_none(), "never written");
+        assert_eq!(cached_rationale(&conn, 117).unwrap().0, "an old take");
+        store_rationale(&conn, 122, "a director bought", "2026-12-26").unwrap();
+        assert_eq!(cached_rationale(&conn, 122).unwrap(), ("a director bought".into(), "2026-12-26".into()));
+    }
+
+    /// Prints real takes from a database copy:
+    /// `PULSE_LLM=local TAKE_DB=<copy> TAKE_IDS=122,125 cargo test -p pulse --lib real_takes -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs a model and a database copy"]
+    async fn real_takes() {
+        let conn = rusqlite::Connection::open(std::env::var("TAKE_DB").unwrap()).unwrap();
+        for id in std::env::var("TAKE_IDS").unwrap().split(',').map(|i| i.parse::<i64>().unwrap()) {
+            let (system, prompt) = prompts(&conn, id);
+            let key = pulse_llm::api_key("ANTHROPIC_API_KEY").unwrap();
+            println!("\n#{id}\n{prompt}\n=> {}", call_haiku_for_rationale(&key, &system, &prompt).await.unwrap());
+        }
     }
 }
 
