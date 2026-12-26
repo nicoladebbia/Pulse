@@ -3,6 +3,7 @@
 	import { getPaperTrades, getAutoTradeStatus, autoBacktestIfDue, getWholeTrades, type AutoBacktestStatus, type AutoTradeStatus } from '$lib/tauri/commands';
 	import type { PaperTrade, WholeTrade } from '$lib/tauri/types';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
+	import { journalText } from '$lib/trade-reason';
 
 	let openTrades = $state<PaperTrade[]>([]);
 	let closedTrades = $state<PaperTrade[]>([]);
@@ -61,6 +62,8 @@
 		patent?: number;
 		supply_chain?: number;
 		political?: number;
+		/** The event that opened the trade, or 'convergence'; missing on older trades. */
+		trigger?: string;
 		stories?: { id: number; headline: string; source: string }[];
 	}
 
@@ -88,6 +91,14 @@
 			.map(([name, v]) => ({ name, value: v as number }))
 			.sort((a, b) => b.value - a.value)
 			.slice(0, 4);
+	}
+
+	/** An event trade was opened by its event: the stories stored beside it are only context. */
+	function storiesLabel(p: SignalProfile): string {
+		const n = p.stories?.length ?? 0;
+		if (n === 0) return '';
+		const stories = `${n} stor${n === 1 ? 'y' : 'ies'}`;
+		return p.trigger && p.trigger !== 'convergence' ? `${stories} on file at the time, not the reason` : `${stories} drove this trade`;
 	}
 
 	function fmtPnl(v: number | null): string {
@@ -195,13 +206,13 @@
 								</div>
 							{/if}
 
-							{#if p.stories && p.stories.length > 0}
+							{#if storiesLabel(p)}
 								<details class="text-xs mt-2">
 									<summary class="cursor-pointer text-text-muted hover:text-text">
-										{p.stories.length} stor{p.stories.length === 1 ? 'y' : 'ies'} drove this trade
+										{storiesLabel(p)}
 									</summary>
 									<ul class="mt-2 space-y-1 pl-3">
-										{#each p.stories as story}
+										{#each p.stories ?? [] as story}
 											<li class="text-text-secondary">
 												<span class="text-text-muted text-[10px]">{story.source}:</span>
 												{story.headline}
@@ -247,7 +258,7 @@
 
 							{#if t.trade_journal}
 								<p class="text-xs text-text-secondary leading-relaxed mb-2 italic">
-									{t.trade_journal}
+									{journalText(t.trade_journal, t.signal_profile)}
 								</p>
 							{/if}
 
@@ -261,13 +272,13 @@
 								</div>
 							{/if}
 
-							{#if p.stories && p.stories.length > 0}
+							{#if storiesLabel(p)}
 								<details class="text-xs mt-2">
 									<summary class="cursor-pointer text-text-muted hover:text-text">
-										{p.stories.length} stor{p.stories.length === 1 ? 'y' : 'ies'} drove this trade
+										{storiesLabel(p)}
 									</summary>
 									<ul class="mt-2 space-y-1 pl-3">
-										{#each p.stories as story}
+										{#each p.stories ?? [] as story}
 											<li class="text-text-secondary">
 												<span class="text-text-muted text-[10px]">{story.source}:</span>
 												{story.headline}

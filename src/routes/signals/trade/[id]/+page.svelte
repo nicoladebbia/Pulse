@@ -3,7 +3,7 @@
 	import { isTauri } from '$lib/tauri/mock';
 	import { getTradeDetail, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
 	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, WholeTrade } from '$lib/tauri/types';
-	import { parseTradeReason } from '$lib/trade-reason';
+	import { parseTradeReason, autoReasonLine, journalText } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 	import { brokerStopBasis, brokerStopNote } from '$lib/broker-stop';
 
@@ -59,11 +59,12 @@
 		rationaleLoading = true;
 		rationaleError = null;
 		try {
-			rationale = await getTradeRationale(id, regenerate);
+			const take = await getTradeRationale(id, regenerate);
+			if (loadedId === id) rationale = take; // another trade may have been opened meanwhile
 		} catch (e: any) {
-			rationaleError = String(e?.message ?? e);
+			if (loadedId === id) rationaleError = String(e?.message ?? e);
 		} finally {
-			rationaleLoading = false;
+			if (loadedId === id) rationaleLoading = false;
 		}
 	}
 
@@ -188,7 +189,9 @@
 				{/if}
 			</div>
 			<p class="mt-3 text-xs text-text-secondary leading-relaxed">
-				{#if reason?.kind === 'auto'}
+				{#if reason?.kind === 'auto' && reason.event}
+					This trade was {autoReasonLine(reason, t.direction)}. That one event opened this trade, not the convergence score.
+				{:else if reason?.kind === 'auto'}
 					Placed automatically by the daily fetcher pipeline (Phase 13.5).
 					{#if detail.entry_signals?.computed_at}
 						Convergence was computed on <span class="font-mono">{detail.entry_signals.computed_at.slice(0, 10)}</span>
@@ -241,7 +244,11 @@
 					{/if}
 				</div>
 
-				{#if detail.entry_signals}
+				{#if reason.event}
+					{#if detail.explanation}
+						<p class="text-xs text-text-secondary leading-relaxed">{detail.explanation.why}</p>
+					{/if}
+				{:else if detail.entry_signals}
 					{@const es = detail.entry_signals}
 					<div class="space-y-1.5">
 						{#each DIMS as d}
@@ -273,6 +280,12 @@
 						{/each}
 					</div>
 				{/if}
+				{#if reason.event}
+					<p class="mt-4 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
+						Entry rule: one event is enough. The stock must still pass the entry filters (price, trading volume,
+						upcoming earnings, industry limit), and Pulse never adds to an event trade later.
+					</p>
+				{:else}
 				{#if reason.stories.length > 0}
 					<div class="mt-4">
 						<p class="text-[11px] text-text-muted mb-1.5">Headlines captured at entry:</p>
@@ -295,12 +308,18 @@
 					compound score &gt; 0.30, no existing open position in the ticker, and no heavy insider selling
 					(net insider sales beyond −$1M veto the trade).
 				</p>
+				{/if}
 			</div>
 
 			<!-- Why this amount -->
 			<!-- Sized by the whole trade: a trade sold in parts keeps only what was left. -->
 			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
 				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this amount</h2>
+				{#if reason.event}
+					<p class="text-xs text-text-secondary leading-relaxed">
+						{detail.explanation?.size ?? 'The size was not recorded for this trade.'}
+					</p>
+				{:else}
 				<p class="text-xs text-text-secondary leading-relaxed">
 					Compound score <span class="font-mono">{sz.score.toFixed(2)}</span> lands in the
 					<span class="font-mono">{(sz.tier_pct * 100).toFixed(0)}%</span> tier
@@ -316,6 +335,7 @@
 						Includes {sz.scale_in_count} scale-in{sz.scale_in_count === 1 ? '' : 's'} (1% of buying power each, added when the signal strengthened ≥ 1.2× while the position was green).
 					{/if}
 				</p>
+				{/if}
 			</div>
 		{/if}
 
@@ -473,7 +493,7 @@
 					{/if}
 				</div>
 				{#if t.trade_journal}
-					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{t.trade_journal}</p>
+					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{journalText(t.trade_journal, t.signal_profile)}</p>
 				{/if}
 			</div>
 		{/if}

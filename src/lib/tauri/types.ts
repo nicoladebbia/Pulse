@@ -738,6 +738,8 @@ export interface TradeDetail {
 	current_signals: TradeSignalSnapshot | null;
 	exit_plan: TradeExitPlan | null;
 	sizing: TradeSizing;
+	/** Shown for event trades, whose cause is not in the signal snapshot. */
+	explanation: TradeExplanation | null;
 }
 
 export interface TradeExplanation {
