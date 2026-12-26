@@ -69,6 +69,15 @@ export function autoReasonLine(reason: Extract<TradeReason, { kind: 'auto' }>, d
 	return `${verb} automatically on signal convergence${signals ? `: ${signals}` : ''}`;
 }
 
+/** The stored summary of a closed trade. The trader writes "driven by convergence signals" (or
+ * the scores stored beside the event) into every one; an event trade gets its event instead. */
+export function journalText(text: string, profileJson: string | null | undefined): string {
+	const reason = parseTradeReason(profileJson);
+	if (reason?.kind !== 'auto' || !reason.event) return text;
+	const because = EVENT_WORDS[reason.event] ?? 'a single event signal fired';
+	return text.replace(/driven by .*?(?=\. Position size:)/, () => `because ${because}`);
+}
+
 // A full stop after one of these, or after a single initial, does not end the sentence.
 const ABBREVIATION = /(?:^|[\s(])(?:Inc|Corp|Co|Ltd|Jr|Sr|Mr|Mrs|Ms|Dr|St|No|vs|[A-Za-z])\.$/;
 

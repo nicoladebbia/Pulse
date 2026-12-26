@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { autoReasonLine, cardTake, parseTradeReason, splitSentences } from './trade-reason';
+import { autoReasonLine, cardTake, journalText, parseTradeReason, splitSentences } from './trade-reason';
 
 const auto = (profile: object) => {
 	const r = parseTradeReason(JSON.stringify(profile));
@@ -39,6 +39,22 @@ describe('trade reason', () => {
 		expect(parseTradeReason('{"source":"reconciled"}')).toEqual({ kind: 'reconciled' });
 		expect(parseTradeReason('{"news":0}')).toBeNull();
 		expect(parseTradeReason('not json')).toBeNull();
+	});
+});
+
+describe('the summary of a closed trade', () => {
+	const text = (by: string) => `Entered Oracle long on 2026-10-09T10:00:20 at $138.79 driven by ${by}. Position size: $1111. Exited after 7 days.`;
+
+	it('names the event instead of convergence or the scores beside it', () => {
+		expect(journalText(text('convergence signals'), '{"trigger":"insider_director_buy"}'))
+			.toBe('Entered Oracle long on 2026-10-09T10:00:20 at $138.79 because a director bought the stock. Position size: $1111. Exited after 7 days.');
+		expect(journalText(text('search (60%), news (12%)'), '{"trigger":"news_surprise"}')).toContain('$138.79 because the news tone changed sharply. Position');
+	});
+
+	it('leaves every other trade as written', () => {
+		for (const profile of ['{"trigger":"convergence","news":0.9}', '{"news":0.9}', '{"source":"manual"}', '{}', null]) {
+			expect(journalText(text('convergence signals'), profile)).toBe(text('convergence signals'));
+		}
 	});
 });
 

@@ -488,7 +488,7 @@ pub fn get_or_generate_journal(conn: &Connection, trade_id: i64) -> Result<Trade
             row.get::<_, String>(9)?,  // status
             row.get::<_, f64>(10)?,    // confidence
             row.get::<_, Option<String>>(11)?, // entity name
-            row.get::<_, i64>(12)?,    // entity_id
+            row.get::<_, Option<i64>>(12)?, // entity_id: NULL on an event trade with no matched company
             row.get::<_, Option<String>>(13)?, // exit_reason
         )),
     ).map_err(|e| e.to_string())?;

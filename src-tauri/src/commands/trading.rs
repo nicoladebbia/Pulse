@@ -880,7 +880,10 @@ fn signal_snapshot(
 #[tauri::command]
 pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDetail, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
+    trade_detail(&conn, trade_id)
+}
 
+fn trade_detail(conn: &rusqlite::Connection, trade_id: i64) -> Result<TradeDetail, String> {
     type FullRow = (
         PaperTrade,
         Option<String>,
@@ -894,7 +897,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
     let (trade, created_at, alpaca_order_id, high_water_mark, stored_trailing_stop,
          original_compound_score, scale_in_count, half_closed_at): FullRow = conn
         .query_row(
-            "SELECT id, entity_id, ticker, direction, entry_price, entry_date,
+            "SELECT id, COALESCE(entity_id, 0), ticker, direction, entry_price, entry_date,
                     exit_price, exit_date, position_size, confidence,
                     signal_profile, status, pnl, pnl_pct, trade_journal,
                     created_at, alpaca_order_id, high_water_mark, trailing_stop,
@@ -935,16 +938,12 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         )
         .map_err(|_| format!("No trade with id {}", trade_id))?;
 
-    let entity_name: Option<String> = conn
-        .query_row(
-            "SELECT name FROM entities WHERE id = ?1",
-            [trade.entity_id],
-            |row| row.get(0),
-        )
-        .ok();
+    let facts = explain::load_one(conn, trade_id).ok().flatten();
+    // Only a name proven to be the ticker's company: TBBK was linked to "1864 Bancorp, Inc.".
+    let entity_name = facts.as_ref().and_then(explain::proven_name);
 
-    let entry_signals = signal_snapshot(&conn, &trade.ticker, Some(trade.entry_date.as_str()));
-    let current_signals = signal_snapshot(&conn, &trade.ticker, None);
+    let entry_signals = signal_snapshot(conn, &trade.ticker, Some(trade.entry_date.as_str()));
+    let current_signals = signal_snapshot(conn, &trade.ticker, None);
 
     // Sizing derivation — mirrors position_sizing::entry_notional tiers.
     // Long-term design (2026-07-23): doubled from 1%/2%/5%, cap $10K -> $20K.
@@ -1008,7 +1007,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         let days_remaining = (max_hold - held_trading).max(0);
         let decay_applies = trigger == "convergence" && trade.direction != "short";
         let decay_wait_days = (DECAY_MIN_HELD_DAYS - held_trading).max(0);
-        let atr = compute_atr(&conn, &trade.ticker, 14);
+        let atr = compute_atr(conn, &trade.ticker, 14);
         // Flat ATR multiple by trigger, no time-based tightening — mirrors position_management.rs.
         let (atr_mult, hard_stop, fixed_stop, take_half) = exit_rules(&trigger);
         // Mirror the engine: HWM is the max of the stored mark and the latest
@@ -1064,10 +1063,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
         current_signals,
         exit_plan,
         sizing,
-        explanation: explain::load_one(&conn, trade_id)
-            .ok()
-            .flatten()
-            .map(|t| explain::explain(&t)),
+        explanation: facts.as_ref().map(explain::explain),
     })
 }
 
@@ -1865,6 +1861,19 @@ mod rationale_tests {
         assert_eq!(cached_rationale(&conn, 117).unwrap().0, "an old take");
         store_rationale(&conn, 122, "a director bought", "2026-12-26").unwrap();
         assert_eq!(cached_rationale(&conn, 122).unwrap(), ("a director bought".into(), "2026-12-26".into()));
+    }
+
+    #[test]
+    fn the_trade_page_opens_without_a_company_and_never_shows_another_ones_name() {
+        let conn = db();
+        conn.execute("UPDATE paper_trades SET entity_id = NULL WHERE id = 110", []).unwrap();
+        let d = trade_detail(&conn, 110).unwrap();
+        assert_eq!((d.entity_name, d.trade.ticker.as_str()), (None, "DKNG"));
+        assert!(crate::services::analytics::get_or_generate_journal(&conn, 110).is_ok());
+        let tbbk = trade_detail(&conn, 122).unwrap();
+        assert_eq!(tbbk.entity_name, None, "linked to 1864 Bancorp by mistake");
+        assert!(tbbk.explanation.unwrap().why.starts_with("Mudick Stephanie B, a director of TBBK"));
+        assert_eq!(trade_detail(&conn, 125).unwrap().entity_name.as_deref(), Some("LIGHTPATH TECHNOLOGIES INC"));
     }
 
     /// Prints real takes from a database copy:

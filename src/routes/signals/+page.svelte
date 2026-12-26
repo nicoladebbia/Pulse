@@ -24,7 +24,7 @@
 	import LearningReport from '$lib/components/signals/LearningReport.svelte';
 	import FreshnessPill from '$lib/components/shared/FreshnessPill.svelte';
 	import ResearchTab from '$lib/components/research/ResearchTab.svelte';
-	import { parseTradeReason, autoReasonLine, cardTake } from '$lib/trade-reason';
+	import { parseTradeReason, autoReasonLine, cardTake, journalText } from '$lib/trade-reason';
 	import { tradeMoney, exitLabel, moneyNote } from '$lib/whole-trade';
 	import { splitCalibrationBatches } from '$lib/calibration';
 
@@ -1373,7 +1373,7 @@
 								<div class="px-4 pb-3 pt-1">
 									{#if tradeJournals[trade.id]}
 										<div class="bg-bg border border-border rounded-lg p-3">
-											<p class="text-xs text-text-secondary leading-relaxed">{tradeJournals[trade.id].journal}</p>
+											<p class="text-xs text-text-secondary leading-relaxed">{journalText(tradeJournals[trade.id].journal, trade.signal_profile)}</p>
 										</div>
 									{/if}
 									{#if explanations[trade.id]}

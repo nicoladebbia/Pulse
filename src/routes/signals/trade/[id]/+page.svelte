@@ -3,7 +3,7 @@
 	import { isTauri } from '$lib/tauri/mock';
 	import { getTradeDetail, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
 	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, WholeTrade } from '$lib/tauri/types';
-	import { parseTradeReason, autoReasonLine } from '$lib/trade-reason';
+	import { parseTradeReason, autoReasonLine, journalText } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 	import { brokerStopBasis, brokerStopNote } from '$lib/broker-stop';
 
@@ -493,7 +493,7 @@
 					{/if}
 				</div>
 				{#if t.trade_journal}
-					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{t.trade_journal}</p>
+					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{journalText(t.trade_journal, t.signal_profile)}</p>
 				{/if}
 			</div>
 		{/if}
