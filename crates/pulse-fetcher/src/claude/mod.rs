@@ -1,5 +1,6 @@
 pub mod client;
 mod cutoff;
+mod figures;
 pub mod prompts;
 
 use crate::sources::RawArticle;
