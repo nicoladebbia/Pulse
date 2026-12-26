@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { isTauri } from '$lib/tauri/mock';
 	import { goto } from '$app/navigation';
-	import { onDestroy, untrack } from 'svelte';
 	import {
 		getCrossSignals, getConvergenceAlerts, getEntityPrices, getPortfolio,
 		executeTrade, closePosition, getFinancialEvents, getSignalEvidence, getSourceHealth,
@@ -138,7 +137,7 @@
 	// running loop reads the newest list itself, so a tick only starts it when it is idle.
 	let takesRunning = false;
 	let pageGone = false;
-	onDestroy(() => { pageGone = true; });
+	$effect(() => () => { pageGone = true; });
 	async function loadTakes() {
 		if (takesRunning) return;
 		takesRunning = true;
@@ -159,7 +158,7 @@
 		}
 	}
 	$effect(() => {
-		if (portfolio?.open_trades.length) untrack(() => { void loadTakes(); });
+		if (portfolio?.open_trades.length) void loadTakes();
 	});
 
 	// Plain-language "why Pulse bought it" for every trade on the page. Free (built from
@@ -1334,7 +1333,7 @@
 											'bg-zinc-500/15 text-zinc-400'
 										}">{trade.status}</span>
 										{#if reason?.kind === 'auto'}
-											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400" title="Pulse {autoReasonLine(reason, trade.direction)}">auto</span>
+											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400" title="This trade was {autoReasonLine(reason, trade.direction)}">auto</span>
 										{:else if reason?.kind === 'manual'}
 											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-zinc-500/15 text-zinc-400">manual</span>
 										{:else if reason?.kind === 'reconciled'}

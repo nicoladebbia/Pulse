@@ -190,7 +190,7 @@
 			</div>
 			<p class="mt-3 text-xs text-text-secondary leading-relaxed">
 				{#if reason?.kind === 'auto' && reason.event}
-					Pulse {autoReasonLine(reason, t.direction)}. That one event opened this trade, not the convergence score.
+					This trade was {autoReasonLine(reason, t.direction)}. That one event opened this trade, not the convergence score.
 				{:else if reason?.kind === 'auto'}
 					Placed automatically by the daily fetcher pipeline (Phase 13.5).
 					{#if detail.entry_signals?.computed_at}
