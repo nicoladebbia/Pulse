@@ -109,6 +109,7 @@ pub struct Story {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignalItem {
     pub ticker: String,
+    /// Only a name proven to be this ticker's company (`company::Companies::belongs`).
     pub name: Option<String>,
     pub score: f64,
     pub convergence: bool,
@@ -193,10 +194,9 @@ pub fn load_briefing(conn: &Connection) -> rusqlite::Result<Option<Briefing>> {
 
 pub fn load_signals(conn: &Connection, held: &HashSet<String>) -> rusqlite::Result<Vec<SignalItem>> {
     let mut stmt = conn.prepare(
-        "SELECT UPPER(COALESCE(et.ticker, cs.ticker)), MIN(e.name), MAX(cs.compound_score), MAX(cs.convergence_detected)
+        "SELECT UPPER(COALESCE(et.ticker, cs.ticker)), MAX(cs.compound_score), MAX(cs.convergence_detected)
          FROM cross_signals cs
          LEFT JOIN entity_tickers et ON et.entity_id = cs.entity_id
-         LEFT JOIN entities e ON e.id = cs.entity_id
          WHERE date(cs.computed_at) = (SELECT MAX(date(computed_at)) FROM cross_signals)
            AND COALESCE(et.ticker, cs.ticker) IS NOT NULL
          GROUP BY UPPER(COALESCE(et.ticker, cs.ticker))
@@ -207,12 +207,40 @@ pub fn load_signals(conn: &Connection, held: &HashSet<String>) -> rusqlite::Resu
         Ok(SignalItem {
             held: held.contains(&ticker),
             ticker,
-            name: r.get(1)?,
-            score: r.get::<_, Option<f64>>(2)?.filter(|s| s.is_finite()).unwrap_or(0.0),
-            convergence: r.get::<_, Option<i64>>(3)?.unwrap_or(0) != 0,
+            name: None,
+            score: r.get::<_, Option<f64>>(1)?.filter(|s| s.is_finite()).unwrap_or(0.0),
+            convergence: r.get::<_, Option<i64>>(2)?.unwrap_or(0) != 0,
         })
     })?;
-    rows.collect()
+    let mut signals = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    name_signals(conn, &mut signals)?;
+    Ok(signals)
+}
+
+/// Gives each signal its company's name, but only one that is proven to be that ticker's
+/// company: a link can be a guess (USO, an oil fund, was linked to "United States"). Several
+/// names can stand for one ticker; the strongest proven one is used. Without proof the phone
+/// shows the ticker alone.
+fn name_signals(conn: &Connection, signals: &mut [SignalItem]) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT e.id, e.name FROM cross_signals cs
+         LEFT JOIN entity_tickers et ON et.entity_id = cs.entity_id
+         JOIN entities e ON e.id = cs.entity_id
+         WHERE date(cs.computed_at) = (SELECT MAX(date(computed_at)) FROM cross_signals)
+           AND UPPER(COALESCE(et.ticker, cs.ticker)) = ?1
+         ORDER BY cs.compound_score DESC, cs.id",
+    )?;
+    let mut companies = company::Companies::new(conn);
+    for signal in signals {
+        let linked = stmt
+            .query_map([&signal.ticker], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        signal.name = linked
+            .into_iter()
+            .find(|(id, name)| companies.belongs(*id, name, &signal.ticker))
+            .and_then(|(_, name)| non_empty(Some(company::plain_name(&name))));
+    }
+    Ok(())
 }
 
 pub fn load_recent_trades(conn: &Connection) -> rusqlite::Result<Vec<ClosedTrade>> {
