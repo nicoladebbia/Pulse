@@ -15,6 +15,7 @@ pub mod lobbying;
 pub mod patents;
 pub mod wikipedia;
 pub mod sponsored;
+mod south_florida;
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
