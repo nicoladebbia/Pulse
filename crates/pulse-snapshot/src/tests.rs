@@ -291,6 +291,40 @@ fn signals_are_the_latest_day_one_row_per_ticker_best_score_first() {
     assert_eq!(sigs[0].name.as_deref(), Some("Apple Inc"));
 }
 
+/// 2026-12-26: USO, an oil fund, was shown as "United States" and YSS, a space company, as
+/// "National Aeronautics and Space Administration".
+#[test]
+fn a_signal_shows_a_company_name_only_when_it_is_proven_for_its_ticker() {
+    let conn = setup();
+    conn.execute_batch(
+        "INSERT INTO entities (id, name) VALUES
+           (20, 'United States'), (21, 'National Aeronautics and Space Administration'),
+           (22, '1864 Bancorp, Inc.'), (23, 'Bancorp, Inc. /DE/  (TBBK)'), (24, 'Accenture');
+         INSERT INTO entity_tickers (entity_id, ticker, confidence) VALUES
+           (20, 'USO', 0.6), (22, 'TBBK', 0.6), (23, 'TBBK', 0.6), (24, 'ACN', 0.6);
+         INSERT INTO cross_signals (entity_id, ticker, compound_score, computed_at) VALUES
+           (20, 'USLM', 0.27, '2026-10-11 07:00:00'), (21, 'YSS', 0.16, '2026-10-11 07:00:00'),
+           (22, 'TBBK', 0.15, '2026-10-11 07:00:00'), (23, 'TBBK', 0.12, '2026-10-11 07:00:00'),
+           (24, 'ACN', 0.11, '2026-10-11 07:00:00'), (NULL, 'AMD', 0.1, '2026-10-11 07:00:00');",
+    )
+    .unwrap();
+    let sigs = load_signals(&conn, &HashSet::new()).unwrap();
+    let got: Vec<(&str, f64, Option<&str>)> = sigs.iter().map(|s| (s.ticker.as_str(), s.score, s.name.as_deref())).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("AAPL", 0.62, Some("Apple Inc")),
+            ("MSFT", 0.35, Some("Microsoft")),
+            ("USO", 0.27, None),
+            ("YSS", 0.16, None),
+            // The stronger row is another bank's; the proven name is used, without the SEC's marks.
+            ("TBBK", 0.15, Some("Bancorp, Inc.")),
+            ("ACN", 0.11, None),
+            ("AMD", 0.1, None),
+        ]
+    );
+}
+
 #[test]
 fn recent_trades_are_closed_ones_newest_exit_first() {
     let t = load_recent_trades(&setup()).unwrap();
