@@ -129,7 +129,8 @@ pub(super) const FEEDS: &[(&str, &str, &str, &str)] = &[
 
 /// Local10 (WPLG) has one feed for the whole site, so its national, world,
 /// politics and business wire copy lands in the Miami sector. Those sections
-/// are dropped here; local, weather, sports and the rest stay.
+/// are dropped here; local, weather and the rest stay. Its sports section is mixed
+/// and is read story by story (`is_out_of_town_sport`).
 const LOCAL10_WIRE_SECTIONS: &[&str] = &["/news/world/", "/news/national/", "/news/politics/", "/business/"];
 
 /// WSVN's feed is site-wide too: its `/news/us-world/` section is national and
@@ -209,6 +210,65 @@ fn is_sponsored_entry(entry: &feed_rs::model::Entry) -> bool {
             .is_some_and(|s| is_sponsored_title(&crate::article_text::strip_tags(&s.content)))
 }
 
+/// A story from Local10's sports section that has nothing to do with South
+/// Florida: the section is mostly the AP's national copy (a Steelers injury, a
+/// Bengals result). One stays when its title or snippet names a South Florida
+/// team or place (`sources::south_florida`). `/sports/local/` is Local10's own
+/// desk and always stays: its high school stories name only the schools.
+fn is_out_of_town_sport(entry: &feed_rs::model::Entry) -> bool {
+    let link = entry.links.first().map(|l| l.href.as_str()).unwrap_or_default();
+    let Ok(parsed) = url::Url::parse(link) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    if host.strip_prefix("www.").unwrap_or(&host) != "local10.com"
+        || !path.starts_with("/sports/")
+        || path.starts_with("/sports/local/")
+    {
+        return false;
+    }
+    let title = entry.title.as_ref().map(|t| t.content.as_str()).unwrap_or_default();
+    !super::south_florida::is_named_in(title)
+        && !super::south_florida::is_named_in(&entry_snippet(entry, &entry_full_text(entry)))
+}
+
+/// The readable text of the full article, when the feed carries it.
+fn entry_full_text(entry: &feed_rs::model::Entry) -> String {
+    entry
+        .content
+        .as_ref()
+        .and_then(|c| c.body.as_deref())
+        .map(crate::article_text::extract_paragraphs)
+        .unwrap_or_default()
+}
+
+/// The entry's own summary as text, or the start of the article when it has none.
+fn entry_snippet(entry: &feed_rs::model::Entry, full_text: &str) -> String {
+    // Feed summaries are frequently raw HTML — strip to text before use.
+    let summary = entry
+        .summary
+        .as_ref()
+        .map(|s| crate::article_text::strip_tags(&s.content))
+        .unwrap_or_default();
+    let text = if summary.is_empty() { full_text } else { &summary };
+    text.chars().take(500).collect()
+}
+
+/// The entries of a feed its sector wants, each with the language it is written
+/// in: no sponsored piece, no out-of-section link, no out-of-town sport.
+fn wanted_entries<'a>(
+    entries: &'a [feed_rs::model::Entry],
+    feed_url: &'a str,
+    feed_lang: &'a str,
+) -> impl Iterator<Item = (&'a feed_rs::model::Entry, &'a str)> {
+    entries.iter().filter(|entry| !is_sponsored_entry(entry)).filter_map(move |entry| {
+        let link = entry.links.first().map(|l| l.href.as_str()).unwrap_or_default();
+        let language = entry_language(feed_url, link, feed_lang)?;
+        (!is_out_of_town_sport(entry)).then_some((entry, language))
+    })
+}
+
 /// The id a feed's articles carry, and its row in `feed_runs`.
 fn feed_id(name: &str) -> String {
     format!("rss_{}", name.to_lowercase().replace(' ', "_"))
@@ -280,11 +340,7 @@ async fn fetch_single(
 
     // Out-of-section and sponsored entries are dropped before the cap, so a
     // feed still hands over up to 20 of the entries it is in the briefing for.
-    let wanted = feed.entries.iter().filter(|entry| !is_sponsored_entry(entry)).filter_map(|entry| {
-        let link = entry.links.first().map(|l| l.href.as_str()).unwrap_or_default();
-        entry_language(url, link, lang).map(|language| (entry, language))
-    });
-    for (entry, language) in wanted.take(20) {
+    for (entry, language) in wanted_entries(&feed.entries, url, lang).take(20) {
         let pub_date = entry.published.or(entry.updated);
 
         // Skip old articles if we have a date
@@ -299,32 +355,17 @@ async fn fetch_single(
             .first()
             .map(|l| l.href.clone())
             .unwrap_or_default();
-        // Feed summaries are frequently raw HTML — strip to text before use.
-        let snippet = entry
-            .summary
-            .as_ref()
-            .map(|s| crate::article_text::strip_tags(&s.content))
-            .unwrap_or_default();
 
         // Many feeds ship the FULL article in <content:encoded>. Extract its
         // readable text and append with the same "Article text:" marker
         // article_text::enrich uses — the summarizer gets grounded input for
         // free (no HTTP fetch, no bot-blocking) and enrich skips these articles.
-        let full_text = entry
-            .content
-            .as_ref()
-            .and_then(|c| c.body.as_deref())
-            .map(crate::article_text::extract_paragraphs)
-            .unwrap_or_default();
+        let full_text = entry_full_text(entry);
 
         if !title.is_empty() && !link.is_empty() {
             // When there is no <description>, the body text serves as both
             // snippet and grounding — never paste raw HTML into the snippet.
-            let mut content_snippet: String = if snippet.is_empty() {
-                full_text.chars().take(500).collect()
-            } else {
-                snippet.chars().take(500).collect()
-            };
+            let mut content_snippet = entry_snippet(entry, &full_text);
             if !full_text.is_empty() {
                 content_snippet = format!("{}\n\nArticle text: {}", content_snippet, full_text);
             }
@@ -552,5 +593,54 @@ mod tests {
             assert_eq!(entry_language(ANY_FEED, link, "en"), Some("en"), "{link}");
         }
         assert_eq!(entry_language(ANY_FEED, "https://www.ansa.it/sito/notizie/mondo/x.html", "it"), Some("it"));
+    }
+
+    fn item(link: &str, title: &str, description: &str, body: &str) -> String {
+        format!(
+            "<item><title>{title}</title><link>{link}</link><description>{description}</description>\
+             <content:encoded><![CDATA[<p>{body}</p>]]></content:encoded></item>"
+        )
+    }
+
+    fn rss(items: &str) -> Vec<feed_rs::model::Entry> {
+        entries(&format!(
+            r#"<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>t</title>{items}</channel></rss>"#
+        ))
+    }
+
+    fn wanted_titles(entries: &[feed_rs::model::Entry]) -> Vec<String> {
+        wanted_entries(entries, ANY_FEED, "en")
+            .map(|(e, _)| e.title.as_ref().map(|t| t.content.clone()).unwrap_or_default())
+            .collect()
+    }
+
+    /// The five stories that filled the Miami section on 26 December 2026, next
+    /// to sports stories that belong there.
+    #[test]
+    fn local10_sports_stay_only_when_they_are_south_floridas() {
+        const WIRE: &str = "https://www.local10.com/sports/2026/12/26/x/";
+        let long = "A paragraph that is long enough to be read as the text of the article, and that names the Miami Dolphins.";
+        let items = [
+            item(WIRE, "Steelers TE Pat Freiermuth will miss Sunday's game against Carolina", "PITTSBURGH (AP) — Will Howard will make his NFL debut.", long),
+            item(WIRE, "A Denver Post photo fuels new doubt over Pat Bryant fumble", "ENGLEWOOD, Colo. (AP) — A photo published by The Denver Post.", ""),
+            item(WIRE, "Georgia safety Rasean Dinkins arrested on speeding charges ahead of Peach Bowl", "", ""),
+            item(WIRE, "Baltimore Ravens put Mike Green on injured reserve", "OWINGS MILLS, Md. (AP) — The Ravens.", ""),
+            item(WIRE, "Bengals put starting RB Chase Brown on inactive list", "INDIANAPOLIS (AP) — The Cincinnati Bengals.", ""),
+            item(WIRE, "LeBron stars with triple-double against Heat", "PHILADELPHIA (AP) — LeBron James took a dump-off.", ""),
+            item(WIRE, "Quarterback is activated", "MIAMI GARDENS, Fla. (AP) — Malik Willis is back.", ""),
+            item(WIRE, "No summary, only the article", "", long),
+            item("https://www.local10.com/sports/local/2026/12/26/x/", "High School Spotlight: True North beats Southridge", "", ""),
+            item("https://wsvn.com/sports/x/", "Another site's Steelers story", "", ""),
+        ];
+        assert_eq!(
+            wanted_titles(&rss(&items.concat())),
+            vec![
+                "LeBron stars with triple-double against Heat",
+                "Quarterback is activated",
+                "No summary, only the article",
+                "High School Spotlight: True North beats Southridge",
+                "Another site's Steelers story",
+            ]
+        );
     }
 }
