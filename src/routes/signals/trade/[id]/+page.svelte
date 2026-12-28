@@ -245,8 +245,8 @@
 
 				{#if reason.kind === 'event'}
 					<p class="text-[11px] text-text-muted leading-relaxed">
-						Entry rule: a single event opened this trade, {reason.event}. The convergence score and the headlines
-						of the day had no part in it.
+						Entry rule: a single event opened this trade, {reason.event}. The convergence score
+						had no part in it.
 					</p>
 				{:else}
 					{#if detail.entry_signals}
