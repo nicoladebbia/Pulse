@@ -136,14 +136,16 @@
 	// effect above) once streaming is on, which re-runs this effect — the
 	// in-flight guard stops a tick landing mid-request from firing a duplicate
 	// call for the same trade before the first one resolves and caches.
+	// One at a time: a few dozen at once would queue up at a local model past its time limit.
 	const aiRationalesInFlight = new Set<number>();
+	let aiRationaleQueue: Promise<void> = Promise.resolve();
 	$effect(() => {
 		const openTrades = portfolio?.open_trades ?? [];
 		for (const t of openTrades) {
 			if (aiRationales[t.id] || aiRationaleFailed[t.id] || aiRationalesInFlight.has(t.id)) continue;
 			if (!isPulseTrade(parseTradeReason(t.signal_profile))) continue;
 			aiRationalesInFlight.add(t.id);
-			getTradeRationale(t.id).then(r => {
+			aiRationaleQueue = aiRationaleQueue.then(() => getTradeRationale(t.id)).then(r => {
 				aiRationales = { ...aiRationales, [t.id]: r };
 			}).catch(() => {
 				aiRationaleFailed = { ...aiRationaleFailed, [t.id]: true };

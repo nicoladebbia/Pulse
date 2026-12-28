@@ -65,11 +65,23 @@ export function parseTradeReason(profileJson: string | null | undefined): TradeR
 
 /**
  * The AI take's second sentence, the one with the reasoning (the first says what fired).
- * A full stop ends a sentence only before a capital and not after an initial, so
- * "William K. Daniel", "$1.5 million" and "Henry Schein, Inc. shares" stay whole.
+ * A full stop ends a sentence only before a capital, and not after an initial or a title, so
+ * "William K. Daniel", "Mr. Apel", "$1.5 million" and "StoneX Group Inc. (SNEX)" stay whole.
+ * No regex lookbehind: the web view of older macOS versions cannot read it.
  */
 export function thesisSentence(text: string): string {
-	const sentences = text.trim().split(/(?<=[.!?]["”’)]*)(?<!(?:^|[\s.(])\p{Lu}\.)\s+(?=["“‘(]?\p{Lu})/u);
+	const sentences: string[] = [];
+	let current = '';
+	for (const word of text.trim().split(/\s+/)) {
+		const ended = /[.!?]["”’)]*$/.test(current) && !/(^|[\s.(])(\p{Lu}|Mr|Ms|Mrs|Dr)\.$/u.test(current);
+		if (ended && /^["“‘]?\p{Lu}/u.test(word)) {
+			sentences.push(current);
+			current = word;
+		} else {
+			current = current ? `${current} ${word}` : word;
+		}
+	}
+	sentences.push(current);
 	return sentences[1] ?? sentences[0];
 }
 

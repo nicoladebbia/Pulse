@@ -34,6 +34,7 @@ describe('thesisSentence', () => {
 		for (const first of [
 			'William K. Daniel, a director, bought about $1.5 million of Henry Schein, Inc. shares.',
 			'GRASSI CARL J. and Anderson James D bought shares of Green Plains, Inc.',
+			'Mr. Apel, a director of StoneX Group Inc. (SNEX), bought about $95,750 of its shares.',
 			'J. R. Smith Jr. bought U.S. shares at $49.82.',
 		]) {
 			expect(thesisSentence(`${first} ${why} In backtests, a weak edge.`)).toBe(why);

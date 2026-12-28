@@ -1227,7 +1227,7 @@ fn rationale_facts(conn: &rusqlite::Connection, trade_id: i64) -> Result<Rationa
     let event = EventFacts::of(&t);
     Ok(RationaleFacts {
         // A linked entity that is not proven to be the ticker's company is not named.
-        entity_name: t.name.filter(|_| !t.entity_unproven),
+        entity_name: t.name.filter(|_| !t.entity_unproven).map(|n| pulse_snapshot::company::plain_name(&n)),
         ticker: t.ticker,
         direction: t.direction,
         entry_date: t.entry_date,
@@ -1325,7 +1325,8 @@ const EVENT_RATIONALE_SYSTEM: &str = "You explain a paper-trading system's past 
     (2) why the system treats that kind of event as a reason to buy (or to sell short, if the \
     facts say the trade is a short), making sense when read without the first sentence. Use ONLY \
     the facts given: never invent news, catalysts, financials or company details not listed, \
-    never name another reason for the trade, and never claim this specific company will go up \
+    never name another reason for the trade, never call an outside director management, an \
+    executive or an insider of another kind, and never claim this specific company will go up \
     or down. Do not judge how reliable the strategy is; that is added after your text. No \
     markdown, no preamble, no quotes around the output, no disclaimers.";
 
@@ -1857,6 +1858,7 @@ mod rationale_tests {
             r#"{"event":{"directors":1,"dollars":47495.0,"names":"Mudick Stephanie B"}}"#);
         assert_no_other_reason(&p);
         assert!(p.contains("because of one event (insider director buy)"), "{p}");
+        assert!(p.contains("Entity: Acme Corp\n"), "{p}");
         assert!(p.contains("Mudick Stephanie B, a director of Acme Corp, recently bought about $47,495"), "{p}");
         assert!(f.event.unwrap().caveat().contains("weak edge"));
     }
@@ -1894,6 +1896,7 @@ mod rationale_tests {
     fn a_convergence_trade_keeps_its_signals_and_headlines() {
         let (p, f) = prompt_with("Acme Corp  (ACME)", "ACME", "long", "convergence", "{}");
         assert!(f.event.is_none());
+        assert!(p.contains("Entity: Acme Corp\n"), "{p}");
         assert!(p.contains("search 40%") && p.contains("Wikipedia views spike"), "{p}");
     }
 
