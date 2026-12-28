@@ -325,30 +325,24 @@ fn is_short(f: &TradeFacts) -> bool {
     f.direction == "short"
 }
 
-fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
-    let who = clean_name(f.name.as_deref())
+/// What the trade is called: the company's name when it is proven to be the ticker's, else the ticker.
+fn who(f: &TradeFacts) -> String {
+    clean_name(f.name.as_deref())
         .filter(|_| !f.entity_unproven)
-        .unwrap_or_else(|| f.ticker.clone());
-    match profile.get("source").and_then(Value::as_str) {
-        Some("manual") => {
-            return (
-                "Bought by you".into(),
-                format!(
-                    "You placed this {} yourself. Pulse did not pick it.",
-                    if is_short(f) { "short sale" } else { "buy" }
-                ),
-            );
-        }
-        Some("reconciled") => {
-            return (
-                "Found at the broker".into(),
-                "This position was already at Alpaca when Pulse checked, so it was added to the list. Pulse did not choose it, and the reasons Pulse uses are not recorded for it.".into(),
-            );
-        }
-        _ => {}
-    }
+        .unwrap_or_else(|| f.ticker.clone())
+}
+
+/// The event that opened the trade, in words: who bought and for how much, or whose news
+/// changed tone. None for a convergence trade. Leaves out the coverage stored with the trade,
+/// which had no part in the decision; the app's AI take is written from this (`trading.rs`).
+pub fn event_reason(f: &TradeFacts) -> Option<String> {
+    event_words(f, &parse(&f.entry_context))
+}
+
+fn event_words(f: &TradeFacts, ctx: &Value) -> Option<String> {
+    let who = who(f);
     let event = ctx.get("event").unwrap_or(&Value::Null);
-    let mut text = match f.entry_trigger.as_str() {
+    Some(match f.entry_trigger.as_str() {
         "insider_director_buy" => {
             let dollars = num(event, "dollars").map(money);
             let names = director_names(event.get("names"));
@@ -378,23 +372,46 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
             )
         }
         "insider_cluster" => format!("Several insiders at {who} bought around the same time, which Pulse treats as a sign they expect the stock to rise."),
-        _ => {
-            let d = drivers(profile);
-            if d.is_empty() {
-                format!("Pulse’s daily scan ranked {who} among the strongest names, but the individual signals were not saved for this older trade.")
-            } else {
-                let parts: Vec<String> = d.iter().map(|(l, v)| format!("{l} ({} strength)", pct(*v))).collect();
-                let rank = match (num(ctx, "rank"), num(ctx, "candidates")) {
-                    (Some(r), Some(c)) if c > 1.0 => format!(" It ranked #{} of {} stocks that qualified that day.", r as i64, c as i64),
-                    _ => String::new(),
-                };
+        _ => return None,
+    })
+}
+
+fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
+    let who = who(f);
+    match profile.get("source").and_then(Value::as_str) {
+        Some("manual") => {
+            return (
+                "Bought by you".into(),
                 format!(
-                    "Several separate kinds of evidence pointed at {who} at the same time: {}. When different signals agree, Pulse treats it as stronger than any one alone.{rank}",
-                    join_and(&parts)
-                )
-            }
+                    "You placed this {} yourself. Pulse did not pick it.",
+                    if is_short(f) { "short sale" } else { "buy" }
+                ),
+            );
         }
-    };
+        Some("reconciled") => {
+            return (
+                "Found at the broker".into(),
+                "This position was already at Alpaca when Pulse checked, so it was added to the list. Pulse did not choose it, and the reasons Pulse uses are not recorded for it.".into(),
+            );
+        }
+        _ => {}
+    }
+    let mut text = event_words(f, ctx).unwrap_or_else(|| {
+        let d = drivers(profile);
+        if d.is_empty() {
+            format!("Pulse’s daily scan ranked {who} among the strongest names, but the individual signals were not saved for this older trade.")
+        } else {
+            let parts: Vec<String> = d.iter().map(|(l, v)| format!("{l} ({} strength)", pct(*v))).collect();
+            let rank = match (num(ctx, "rank"), num(ctx, "candidates")) {
+                (Some(r), Some(c)) if c > 1.0 => format!(" It ranked #{} of {} stocks that qualified that day.", r as i64, c as i64),
+                _ => String::new(),
+            };
+            format!(
+                "Several separate kinds of evidence pointed at {who} at the same time: {}. When different signals agree, Pulse treats it as stronger than any one alone.{rank}",
+                join_and(&parts)
+            )
+        }
+    });
     let hl = if f.entity_unproven { vec![] } else { headlines(profile, &f.ticker) };
     if !hl.is_empty() && f.entry_trigger != "news_surprise" {
         text.push_str(&format!(" Recent coverage: {}.", hl.join("; ")));
@@ -722,6 +739,15 @@ pub fn load_open(conn: &Connection) -> rusqlite::Result<Vec<TradeFacts>> {
     load(conn, &sql, [])
 }
 
+/// One trade, open or closed, as its row stores it.
+pub fn load_one(conn: &Connection, id: i64) -> rusqlite::Result<Option<TradeFacts>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM paper_trades pt LEFT JOIN entities e ON e.id = pt.entity_id
+         WHERE pt.id = ?1"
+    );
+    Ok(load(conn, &sql, [id])?.pop())
+}
+
 /// The `limit` most recently closed trades. Trades merged into another (scale-ins) are skipped.
 pub fn load_closed(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<TradeFacts>> {
     let sql = format!(
@@ -794,6 +820,20 @@ mod tests {
             e.why.contains("“Acme wins big contract” (Reuters)") && !e.why.contains("Wikipedia")
         );
         assert_eq!(e.headline, "Several signals agreed");
+    }
+
+    #[test]
+    fn an_event_reason_is_the_event_without_the_stored_coverage() {
+        let profile = r#"{"stories":[{"headline":"Acme (ACME) reported material event","source":"SEC EDGAR 8-K"}],"trigger":"insider_director_buy"}"#;
+        let ctx = r#"{"event":{"directors":2,"dollars":25635.99,"names":"Crider Kimberly Anne,Caylor Mark A"}}"#;
+        let mut f = facts("insider_director_buy", profile, ctx);
+        let r = event_reason(&f).unwrap();
+        assert!(r.starts_with("Crider Kimberly Anne and Caylor Mark A, directors of Acme Corp, recently bought about $25,636"), "{r}");
+        assert!(!r.contains("material event") && !r.contains("Recent coverage"), "{r}");
+        assert!(explain(&f).why.starts_with(&r), "the free explanation tells the same event");
+        f.entity_unproven = true;
+        assert!(!event_reason(&f).unwrap().contains("Acme"), "an unproven name is not used");
+        assert_eq!(event_reason(&facts("convergence", profile, ctx)), None);
     }
 
     #[test]

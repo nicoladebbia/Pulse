@@ -3,7 +3,7 @@
 	import { isTauri } from '$lib/tauri/mock';
 	import { getTradeDetail, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
 	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, WholeTrade } from '$lib/tauri/types';
-	import { parseTradeReason } from '$lib/trade-reason';
+	import { parseTradeReason, isPulseTrade } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 	import { brokerStopBasis, brokerStopNote } from '$lib/broker-stop';
 
@@ -50,7 +50,7 @@
 				.then(w => { if (loadedId === id) whole = w[id]; })
 				.catch(() => {});
 		}
-		if (detail && parseTradeReason(detail.trade.signal_profile)?.kind === 'auto') {
+		if (detail && isPulseTrade(parseTradeReason(detail.trade.signal_profile))) {
 			loadRationale(id, false);
 		}
 	}
@@ -140,7 +140,7 @@
 						t.status === 'stopped_out' ? 'bg-rose-500/15 text-rose-400' :
 						'bg-zinc-500/15 text-zinc-400'
 					}">{t.status}</span>
-					{#if reason?.kind === 'auto'}
+					{#if isPulseTrade(reason)}
 						<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400">auto</span>
 					{:else if reason?.kind === 'manual'}
 						<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-zinc-500/15 text-zinc-400">manual</span>
@@ -197,6 +197,8 @@
 					{/if}
 					The buy fired on the first scheduled pipeline run after detection (slots at 7:00, 12:00, 18:00, 22:00) —
 					the fill time is run start plus pipeline duration, not a chosen market timing.
+				{:else if reason?.kind === 'event'}
+					Placed automatically by Pulse, opened by {reason.event}.
 				{:else if reason?.kind === 'manual'}
 					Opened manually from the Signals page.
 				{:else if reason?.kind === 'reconciled'}
@@ -209,7 +211,7 @@
 		</div>
 
 		<!-- Why this trade -->
-		{#if reason?.kind === 'auto'}
+		{#if reason?.kind === 'auto' || reason?.kind === 'event'}
 			{@const sz = detail.sizing}
 			{@const sizedAt = money.invested}
 			{@const sizingBase = sz.implied_sizing_base !== null && sz.tier_pct > 0 ? sizedAt / sz.tier_pct : null}
@@ -241,60 +243,67 @@
 					{/if}
 				</div>
 
-				{#if detail.entry_signals}
-					{@const es = detail.entry_signals}
-					<div class="space-y-1.5">
-						{#each DIMS as d}
-							{@const v = dim(es, d.key)}
-							{#if v > 0.001}
-								<div class="flex items-center gap-3 text-xs">
-									<span class="w-40 shrink-0 text-text-muted">{d.label}</span>
-									<div class="flex-1 h-1.5 bg-border rounded-full overflow-hidden">
-										<div class="h-full rounded-full {ZERO_WEIGHT_DIMS.has(d.key) ? 'bg-zinc-500/50' : 'bg-indigo-400/80'}" style="width: {Math.min(v * 100, 100)}%"></div>
-									</div>
-									<span class="w-10 text-right font-mono text-text-secondary">{(v * 100).toFixed(0)}%</span>
-									{#if ZERO_WEIGHT_DIMS.has(d.key)}
-										<span class="text-[9px] text-amber-400/70 shrink-0" title="Hardcoded to 0% weight in the compound score — never influenced this or any entry decision.">0% weight</span>
-									{/if}
-								</div>
-							{/if}
-						{/each}
-					</div>
-				{:else if reason.signals.length > 0}
-					<div class="space-y-1.5">
-						{#each reason.signals as s}
-							<div class="flex items-center gap-3 text-xs">
-								<span class="w-40 shrink-0 text-text-muted">{s.label}</span>
-								<div class="flex-1 h-1.5 bg-border rounded-full overflow-hidden">
-									<div class="h-full rounded-full bg-indigo-400/80" style="width: {Math.min(s.score * 100, 100)}%"></div>
-								</div>
-								<span class="w-10 text-right font-mono text-text-secondary">{(s.score * 100).toFixed(0)}%</span>
-							</div>
-						{/each}
-					</div>
-				{/if}
-				{#if reason.stories.length > 0}
-					<div class="mt-4">
-						<p class="text-[11px] text-text-muted mb-1.5">Headlines captured at entry:</p>
-						<ul class="space-y-1">
-							{#each reason.stories as story}
-								<li class="text-xs text-text-secondary">
-									&ldquo;{story.title}&rdquo;{#if story.source}<span class="text-text-muted"> — {story.source}</span>{/if}
-								</li>
-							{/each}
-						</ul>
-					</div>
+				{#if reason.kind === 'event'}
+					<p class="text-[11px] text-text-muted leading-relaxed">
+						Entry rule: a single event opened this trade, {reason.event}. The convergence score and the headlines
+						of the day had no part in it.
+					</p>
 				{:else}
-					<p class="mt-4 text-[11px] text-text-muted">
-						No specific headlines were captured at entry — the drivers above came from structured data
-						(lobbying filings, government contracts, filings) rather than news stories.
+					{#if detail.entry_signals}
+						{@const es = detail.entry_signals}
+						<div class="space-y-1.5">
+							{#each DIMS as d}
+								{@const v = dim(es, d.key)}
+								{#if v > 0.001}
+									<div class="flex items-center gap-3 text-xs">
+										<span class="w-40 shrink-0 text-text-muted">{d.label}</span>
+										<div class="flex-1 h-1.5 bg-border rounded-full overflow-hidden">
+											<div class="h-full rounded-full {ZERO_WEIGHT_DIMS.has(d.key) ? 'bg-zinc-500/50' : 'bg-indigo-400/80'}" style="width: {Math.min(v * 100, 100)}%"></div>
+										</div>
+										<span class="w-10 text-right font-mono text-text-secondary">{(v * 100).toFixed(0)}%</span>
+										{#if ZERO_WEIGHT_DIMS.has(d.key)}
+											<span class="text-[9px] text-amber-400/70 shrink-0" title="Hardcoded to 0% weight in the compound score — never influenced this or any entry decision.">0% weight</span>
+										{/if}
+									</div>
+								{/if}
+							{/each}
+						</div>
+					{:else if reason.signals.length > 0}
+						<div class="space-y-1.5">
+							{#each reason.signals as s}
+								<div class="flex items-center gap-3 text-xs">
+									<span class="w-40 shrink-0 text-text-muted">{s.label}</span>
+									<div class="flex-1 h-1.5 bg-border rounded-full overflow-hidden">
+										<div class="h-full rounded-full bg-indigo-400/80" style="width: {Math.min(s.score * 100, 100)}%"></div>
+									</div>
+									<span class="w-10 text-right font-mono text-text-secondary">{(s.score * 100).toFixed(0)}%</span>
+								</div>
+							{/each}
+						</div>
+					{/if}
+					{#if reason.stories.length > 0}
+						<div class="mt-4">
+							<p class="text-[11px] text-text-muted mb-1.5">Headlines captured at entry:</p>
+							<ul class="space-y-1">
+								{#each reason.stories as story}
+									<li class="text-xs text-text-secondary">
+										&ldquo;{story.title}&rdquo;{#if story.source}<span class="text-text-muted"> — {story.source}</span>{/if}
+									</li>
+								{/each}
+							</ul>
+						</div>
+					{:else}
+						<p class="mt-4 text-[11px] text-text-muted">
+							No specific headlines were captured at entry — the drivers above came from structured data
+							(lobbying filings, government contracts, filings) rather than news stories.
+						</p>
+					{/if}
+					<p class="mt-4 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
+						Entry rule: convergence (2+ signals above 0.30 with source diversity ≥ 2, or compound ≥ 0.40),
+						compound score &gt; 0.30, no existing open position in the ticker, and no heavy insider selling
+						(net insider sales beyond −$1M veto the trade).
 					</p>
 				{/if}
-				<p class="mt-4 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
-					Entry rule: convergence (2+ signals above 0.30 with source diversity ≥ 2, or compound ≥ 0.40),
-					compound score &gt; 0.30, no existing open position in the ticker, and no heavy insider selling
-					(net insider sales beyond −$1M veto the trade).
-				</p>
 			</div>
 
 			<!-- Why this amount -->
@@ -302,16 +311,21 @@
 			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
 				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this amount</h2>
 				<p class="text-xs text-text-secondary leading-relaxed">
-					Compound score <span class="font-mono">{sz.score.toFixed(2)}</span> lands in the
-					<span class="font-mono">{(sz.tier_pct * 100).toFixed(0)}%</span> tier
-					(&gt;0.60 &rarr; 10%, &gt;0.40 &rarr; 5%, otherwise 2% of the portfolio).
-					{#if sizingBase !== null}
-						{(sz.tier_pct * 100).toFixed(0)}% of the {money.approx ? '≈' : ''}{fmt$(sizingBase, 0)}
-						the account reported at entry = <span class="font-mono text-text">{money.approx ? '≈' : ''}{fmt$(sizedAt, 0)}</span>.
+					{#if reason.kind === 'event'}
+						Invested: <span class="font-mono text-text">{money.approx ? '≈' : ''}{fmt$(sizedAt, 0)}</span>.
+						A trade opened by an event gets half of the smallest normal entry, because this kind of signal is less proven.
 					{:else}
-						Result: <span class="font-mono text-text">{money.approx ? '≈' : ''}{fmt$(sizedAt, 0)}</span>{sz.clamped ? ' (clamped by the floor/cap bounds)' : ''}.
+						Compound score <span class="font-mono">{sz.score.toFixed(2)}</span> lands in the
+						<span class="font-mono">{(sz.tier_pct * 100).toFixed(0)}%</span> tier
+						(&gt;0.60 &rarr; 10%, &gt;0.40 &rarr; 5%, otherwise 2% of the portfolio).
+						{#if sizingBase !== null}
+							{(sz.tier_pct * 100).toFixed(0)}% of the {money.approx ? '≈' : ''}{fmt$(sizingBase, 0)}
+							the account reported at entry = <span class="font-mono text-text">{money.approx ? '≈' : ''}{fmt$(sizedAt, 0)}</span>.
+						{:else}
+							Result: <span class="font-mono text-text">{money.approx ? '≈' : ''}{fmt$(sizedAt, 0)}</span>{sz.clamped ? ' (clamped by the floor/cap bounds)' : ''}.
+						{/if}
+						Bounds: floor {fmt$(sz.entry_floor, 0)}, cap {fmt$(sz.entry_cap, 0)} per entry.
 					{/if}
-					Bounds: floor {fmt$(sz.entry_floor, 0)}, cap {fmt$(sz.entry_cap, 0)} per entry.
 					{#if sz.scale_in_count > 0}
 						Includes {sz.scale_in_count} scale-in{sz.scale_in_count === 1 ? '' : 's'} (1% of buying power each, added when the signal strengthened ≥ 1.2× while the position was green).
 					{/if}

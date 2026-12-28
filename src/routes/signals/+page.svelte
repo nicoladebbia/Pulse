@@ -24,7 +24,7 @@
 	import LearningReport from '$lib/components/signals/LearningReport.svelte';
 	import FreshnessPill from '$lib/components/shared/FreshnessPill.svelte';
 	import ResearchTab from '$lib/components/research/ResearchTab.svelte';
-	import { parseTradeReason, fmtReasonSignals } from '$lib/trade-reason';
+	import { parseTradeReason, fmtReasonSignals, isPulseTrade, thesisSentence } from '$lib/trade-reason';
 	import { tradeMoney, exitLabel, moneyNote } from '$lib/whole-trade';
 	import { splitCalibrationBatches } from '$lib/calibration';
 
@@ -141,8 +141,7 @@
 		const openTrades = portfolio?.open_trades ?? [];
 		for (const t of openTrades) {
 			if (aiRationales[t.id] || aiRationaleFailed[t.id] || aiRationalesInFlight.has(t.id)) continue;
-			const reason = parseTradeReason(t.signal_profile);
-			if (reason?.kind !== 'auto') continue;
+			if (!isPulseTrade(parseTradeReason(t.signal_profile))) continue;
 			aiRationalesInFlight.add(t.id);
 			getTradeRationale(t.id).then(r => {
 				aiRationales = { ...aiRationales, [t.id]: r };
@@ -185,19 +184,6 @@
 		const timer = setInterval(loadExplanations, 60_000);
 		return () => clearInterval(timer);
 	});
-
-	// The rationale prompt structures sentence 1 as the mechanical "what fired"
-	// line and sentence 2 as the actual bull-thesis reasoning — pull sentence 2
-	// specifically for the card so the "why" survives truncation, not whichever
-	// sentence boundary the model happened to land on. A static caveat is always
-	// appended in the template (not model text) so it can't be silently dropped.
-	function splitSentences(text: string): string[] {
-		return text.match(/[^.!?]+[.!?]+(?:\s+|$)/g)?.map(s => s.trim()) ?? [text.trim()];
-	}
-	function bullThesisSentence(text: string): string {
-		const sentences = splitSentences(text);
-		return sentences[1] ?? sentences[0] ?? text;
-	}
 
 	async function loadData() {
 		error = null;
@@ -1269,15 +1255,17 @@
 									<span>Opened {dbTrade.entry_date.slice(0, 10)}</span>
 									{#if reason?.kind === 'auto'}
 										<span> &middot; auto-buy on signal convergence: <span class="font-mono text-text-secondary">{fmtReasonSignals(reason.signals)}</span></span>
+									{:else if reason?.kind === 'event'}
+										<span> &middot; opened automatically by <span class="text-text-secondary">{reason.event}</span></span>
 									{:else if reason?.kind === 'manual'}
 										<span> &middot; manual trade</span>
 									{:else if reason?.kind === 'reconciled'}
 										<span> &middot; imported from Alpaca</span>
 									{/if}
 								</div>
-								{#if reason?.kind === 'auto' && aiRationales[dbTrade.id]}
+								{#if isPulseTrade(reason) && aiRationales[dbTrade.id]}
 									<p class="mt-1 text-[11px] text-indigo-300/90 leading-relaxed">
-										<span class="text-indigo-400/70 font-medium">AI take:</span> {bullThesisSentence(aiRationales[dbTrade.id].text)}
+										<span class="text-indigo-400/70 font-medium">AI take:</span> {thesisSentence(aiRationales[dbTrade.id].text)}
 										<span class="text-text-muted"> (unproven strategy, paper-only — not investment advice)</span>
 									</p>
 								{/if}
@@ -1340,6 +1328,8 @@
 										}">{trade.status}</span>
 										{#if reason?.kind === 'auto'}
 											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400" title="Opened automatically on signal convergence: {fmtReasonSignals(reason.signals)}">auto</span>
+										{:else if reason?.kind === 'event'}
+											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400" title="Opened automatically by {reason.event}">auto</span>
 										{:else if reason?.kind === 'manual'}
 											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-zinc-500/15 text-zinc-400">manual</span>
 										{:else if reason?.kind === 'reconciled'}

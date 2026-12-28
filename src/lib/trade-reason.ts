@@ -1,9 +1,12 @@
-// signal_profile is a JSON string with three historical shapes:
+// signal_profile is a JSON string with these historical shapes:
 // auto trades  → {"government":0.7,...,"stories":[...]}  (flat signal scores)
+// event trades → the same plus "trigger":"insider_director_buy" (what opened it; the
+//                scores and stories were only stored alongside and are no reason)
 // manual       → {"source":"manual","confidence":...}
 // reconciled   → {"source":"reconciled"}
 // Older stories entries may be plain strings; newer ones {headline, source}.
 export type TradeReason =
+	| { kind: 'event'; event: string }
 	| { kind: 'auto'; signals: { label: string; score: number }[]; stories: { title: string; source: string | null }[] }
 	| { kind: 'manual' }
 	| { kind: 'reconciled' };
@@ -19,6 +22,18 @@ export type TradeReason =
 // (position card convergence line, fallback signal bars) inherits the fix.
 const ZERO_WEIGHT_SIGNAL_KEYS = new Set(['institutional', 'supply_chain']);
 
+// What opened an event trade, to follow "auto-buy on …" / "opened by …".
+const EVENT_LABELS: Record<string, string> = {
+	insider_director_buy: 'an outside director’s share purchase',
+	news_surprise: 'a sharp change in news tone',
+	insider_cluster: 'several insiders buying at once',
+};
+
+/** Opened by Pulse itself, so there is an AI take to show. */
+export function isPulseTrade(reason: TradeReason | null): boolean {
+	return reason?.kind === 'auto' || reason?.kind === 'event';
+}
+
 export function parseTradeReason(profileJson: string | null | undefined): TradeReason | null {
 	if (!profileJson) return null;
 	try {
@@ -26,6 +41,9 @@ export function parseTradeReason(profileJson: string | null | undefined): TradeR
 		if (typeof p !== 'object' || p === null) return null;
 		if (p.source === 'manual') return { kind: 'manual' };
 		if (p.source === 'reconciled') return { kind: 'reconciled' };
+		if (typeof p.trigger === 'string' && p.trigger && p.trigger !== 'convergence') {
+			return { kind: 'event', event: EVENT_LABELS[p.trigger] ?? p.trigger.replace(/_/g, ' ') };
+		}
 		const signals = Object.entries(p)
 			.filter(([k, v]) => k !== 'stories' && !ZERO_WEIGHT_SIGNAL_KEYS.has(k) && typeof v === 'number' && v > 0.05)
 			.map(([k, v]) => ({ label: k.replace(/_/g, ' '), score: v as number }))
@@ -43,6 +61,16 @@ export function parseTradeReason(profileJson: string | null | undefined): TradeR
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * The AI take's second sentence, the one with the reasoning (the first says what fired).
+ * A full stop ends a sentence only before a capital and not after an initial, so
+ * "William K. Daniel", "$1.5 million" and "Henry Schein, Inc. shares" stay whole.
+ */
+export function thesisSentence(text: string): string {
+	const sentences = text.trim().split(/(?<=[.!?]["”’)]*)(?<!(?:^|[\s.(])\p{Lu}\.)\s+(?=["“‘(]?\p{Lu})/u);
+	return sentences[1] ?? sentences[0];
 }
 
 export function fmtReasonSignals(signals: { label: string; score: number }[]): string {
