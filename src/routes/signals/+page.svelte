@@ -784,7 +784,7 @@
 											{/each}
 										</div>
 									{:else}
-										<p class="text-xs text-text-muted italic">No headline evidence available for this company yet.</p>
+										<p class="text-xs text-text-muted italic">{cs.ticker ? 'No headline evidence available for this company yet.' : 'Not matched to a listed company, so no headlines are shown.'}</p>
 									{/if}
 								</div>
 							{/if}

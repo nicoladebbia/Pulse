@@ -36,6 +36,9 @@ pub struct CrossSignal {
 ///  - **Noise (F2):** federal-filing / LLC / ALL-CAPS gov-payload entities are dropped via the
 ///    shared `entity_noise` filter (same one the Trends radar uses). The SQL over-fetches so the
 ///    post-filter result still reaches `limit` real companies.
+///
+/// A ticker is given only when the entity is proven to be that ticker's company
+/// (`Companies::belongs`); otherwise the entity stands without one, as an unmapped entity does.
 pub fn get_convergence_signals(conn: &Connection, limit: usize) -> anyhow::Result<Vec<CrossSignal>> {
     // Over-fetch: noise entities are dropped after the query, so ask for more rows than needed
     // to avoid a short list once the LLC/gov-filing rows are removed.
@@ -60,7 +63,7 @@ pub fn get_convergence_signals(conn: &Connection, limit: usize) -> anyhow::Resul
          LIMIT ?1"
     )?;
 
-    let signals = stmt
+    let mut signals: Vec<CrossSignal> = stmt
         .query_map([fetch], |row| {
             Ok(CrossSignal {
                 entity_id: row.get(0)?,
@@ -85,6 +88,11 @@ pub fn get_convergence_signals(conn: &Connection, limit: usize) -> anyhow::Resul
         .filter(|s: &CrossSignal| !crate::services::entity_noise::is_noise_entity(&s.entity_name))
         .take(limit)
         .collect();
+
+    let mut companies = pulse_snapshot::company::Companies::new(conn);
+    for s in &mut signals {
+        s.ticker = s.ticker.take().filter(|t| companies.belongs(s.entity_id, &s.entity_name, t));
+    }
 
     Ok(signals)
 }
