@@ -2,6 +2,7 @@ use tauri::State;
 use serde::{Deserialize, Serialize};
 use crate::db::DbState;
 use crate::services::cross_signals::{self, CrossSignal};
+use pulse_snapshot::company::Companies;
 
 /// One `cross_signals` row as the convergence query reads it, in SELECT order:
 /// `(id, entity_name, ticker, compound_score, insider, institutional, news,
@@ -54,6 +55,7 @@ pub struct EntityPrice {
     pub change_1d: Option<f64>,
     pub change_7d: Option<f64>,
     pub change_30d: Option<f64>,
+    /// Only a name proven to be this ticker's company (`Companies::belongs`).
     pub entity_name: Option<String>,
 }
 
@@ -69,8 +71,10 @@ pub struct EntityPrice {
 #[tauri::command]
 pub fn get_entity_prices(db: State<'_, DbState>, limit: Option<usize>) -> Result<Vec<EntityPrice>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let limit = limit.unwrap_or(100);
+    entity_prices(&conn, limit.unwrap_or(100))
+}
 
+fn entity_prices(conn: &rusqlite::Connection, limit: usize) -> Result<Vec<EntityPrice>, String> {
     let mut stmt = conn
         .prepare(
             "WITH latest AS (
@@ -79,11 +83,7 @@ pub fn get_entity_prices(db: State<'_, DbState>, limit: Option<usize>) -> Result
                  FROM entity_prices
              )
              SELECT l.ticker, l.date, l.close, l.open, l.high, l.low,
-                    l.change_1d, l.change_7d, l.change_30d,
-                    (SELECT e.name FROM entity_tickers et
-                     JOIN entities e ON e.id = et.entity_id
-                     WHERE et.ticker = l.ticker
-                     ORDER BY et.confidence DESC LIMIT 1) AS entity_name
+                    l.change_1d, l.change_7d, l.change_30d
              FROM latest l
              WHERE l.rn = 1
              ORDER BY l.date DESC, l.close DESC
@@ -91,7 +91,7 @@ pub fn get_entity_prices(db: State<'_, DbState>, limit: Option<usize>) -> Result
         )
         .map_err(|e| e.to_string())?;
 
-    let prices = stmt
+    let mut prices: Vec<EntityPrice> = stmt
         .query_map([limit as i64], |row| {
             Ok(EntityPrice {
                 ticker: row.get(0)?,
@@ -103,12 +103,33 @@ pub fn get_entity_prices(db: State<'_, DbState>, limit: Option<usize>) -> Result
                 change_1d: row.get(6)?,
                 change_7d: row.get(7)?,
                 change_30d: row.get(8)?,
-                entity_name: row.get(9)?,
+                entity_name: None,
             })
         })
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
         .collect();
+
+    let mut linked = conn
+        .prepare(
+            "SELECT e.id, e.name FROM entity_tickers et
+             JOIN entities e ON e.id = et.entity_id
+             WHERE et.ticker = ?1
+             ORDER BY et.confidence DESC, e.id"
+        )
+        .map_err(|e| e.to_string())?;
+    let mut companies = Companies::new(conn);
+    for price in &mut prices {
+        let names: Vec<(i64, String)> = linked
+            .query_map([&price.ticker], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(|r| r.ok())
+            .collect();
+        price.entity_name = names
+            .into_iter()
+            .find(|(id, name)| companies.belongs(*id, name, &price.ticker))
+            .map(|(_, name)| name);
+    }
 
     Ok(prices)
 }
@@ -381,12 +402,16 @@ pub struct EvidenceStory {
     pub published_at: Option<String>,
 }
 
-/// Get detailed buy/watch evidence for top signal entities.
+/// Get detailed buy/watch evidence for top signal entities. An entity that is not proven to be
+/// its ticker's company is left out: its score, reasons and headlines are about something else
+/// (news on the country "United States" stood under USLM, with a Buy button).
 #[tauri::command]
 pub fn get_signal_evidence(db: State<'_, DbState>, limit: Option<usize>) -> Result<Vec<SignalEvidence>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let limit = limit.unwrap_or(10);
+    signal_evidence(&conn, limit.unwrap_or(10))
+}
 
+fn signal_evidence(conn: &rusqlite::Connection, limit: usize) -> Result<Vec<SignalEvidence>, String> {
     // Get top cross-signal entities — ONLY tradeable (with ticker).
     // 7-day freshness window prevents stale signals from firing Buy buttons.
     let mut stmt = conn
@@ -406,16 +431,18 @@ pub fn get_signal_evidence(db: State<'_, DbState>, limit: Option<usize>) -> Resu
              WHERE cs.rn = 1
                AND cs.compound_score > 0.05
                AND e.entity_type = 'company'
+               AND cs.ticker IS NOT NULL
                AND EXISTS (SELECT 1 FROM entity_tickers et WHERE et.entity_id = cs.entity_id)
              ORDER BY
                cs.source_diversity DESC,
-               cs.compound_score DESC
-             LIMIT ?1"
+               cs.compound_score DESC"
         )
         .map_err(|e| e.to_string())?;
 
+    // The limit counts what is shown, so it comes after the proof.
+    let mut companies = Companies::new(conn);
     let rows: Vec<ConvergenceRow> = stmt
-        .query_map([limit as i64], |row| {
+        .query_map([], |row| {
             Ok((
                 row.get(0)?, row.get::<_, String>(1).unwrap_or_default(),
                 row.get(2)?, row.get(3)?,
@@ -427,6 +454,10 @@ pub fn get_signal_evidence(db: State<'_, DbState>, limit: Option<usize>) -> Resu
         })
         .map_err(|e| e.to_string())?
         .filter_map(|r| r.ok())
+        .filter(|(id, name, ticker, ..): &ConvergenceRow| {
+            ticker.as_deref().is_some_and(|t| companies.belongs(*id, name, t))
+        })
+        .take(limit)
         .collect();
 
     let mut evidence_list = Vec::new();
@@ -628,6 +659,102 @@ pub fn get_source_health(db: State<'_, DbState>) -> Result<Vec<SourceHealth>, St
     }
 
     Ok(health)
+}
+
+#[cfg(test)]
+mod proven_company_tests {
+    use super::{entity_prices, signal_evidence};
+    use crate::services::cross_signals::get_convergence_signals;
+
+    /// (id, name, ticker on the signal, ticker and confidence in `entity_tickers`, score)
+    type Row = (i64, &'static str, &'static str, &'static str, f64, f64);
+
+    const ROWS: [Row; 4] = [
+        (1, "United States", "USLM", "USO", 0.6, 0.9),
+        (2, "BlackRock", "TCPC", "TCPC", 0.6, 0.8),
+        (3, "Nvidia", "NVDA", "NVDA", 0.9, 0.7),
+        (4, "Gartner", "IT", "IT", 0.6, 0.6),
+    ];
+
+    fn db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT NOT NULL, entity_type TEXT DEFAULT 'company');
+             CREATE TABLE entity_tickers (entity_id INTEGER PRIMARY KEY, ticker TEXT NOT NULL, cik TEXT, confidence REAL);
+             CREATE TABLE stories (id INTEGER PRIMARY KEY, headline TEXT, source_name TEXT, published_at TEXT, created_at TEXT);
+             CREATE TABLE entity_mentions (entity_id INTEGER, story_id INTEGER);
+             CREATE TABLE entity_prices (ticker TEXT, date TEXT, close REAL, open REAL, high REAL, low REAL,
+                 change_1d REAL, change_7d REAL, change_30d REAL);
+             CREATE TABLE cross_signals (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT, compound_score REAL,
+                 insider_signal REAL DEFAULT 0, institutional_flow REAL DEFAULT 0, news_momentum REAL DEFAULT 0.8,
+                 government_signal REAL DEFAULT 0, search_trend REAL DEFAULT 0, patent_signal REAL DEFAULT 0,
+                 supply_chain REAL DEFAULT 0, political_signal REAL DEFAULT 0, source_diversity INTEGER DEFAULT 2,
+                 convergence_detected INTEGER DEFAULT 1, computed_at TEXT DEFAULT (datetime('now')));
+             INSERT INTO entities (id, name) VALUES
+                 (10, 'United States Lime & Minerals, Inc.  (USLM)'),
+                 (11, 'United States Oil Fund, LP  (USO)'),
+                 (12, 'BlackRock TCP Capital Corp.  (TCPC)'),
+                 (13, 'BlackRock, Inc.  (BLK)'),
+                 (14, 'GARTNER INC  (IT)');",
+        )
+        .unwrap();
+        for (id, name, signal, linked, confidence, score) in ROWS {
+            conn.execute("INSERT INTO entities (id, name) VALUES (?1, ?2)", rusqlite::params![id, name]).unwrap();
+            conn.execute(
+                "INSERT INTO entity_tickers VALUES (?1, ?2, '', ?3)",
+                rusqlite::params![id, linked, confidence],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO cross_signals (entity_id, ticker, compound_score) VALUES (?1, ?2, ?3)",
+                rusqlite::params![id, signal, score],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO entity_prices (ticker, date, close) VALUES (?1, date('now'), ?2)",
+                rusqlite::params![linked, score * 100.0],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn a_signal_whose_company_is_not_proven_is_left_out_of_the_buy_list() {
+        let conn = db();
+        let names = |limit| -> Vec<String> {
+            signal_evidence(&conn, limit).unwrap().into_iter().map(|e| e.entity_name).collect()
+        };
+        assert_eq!(names(40), ["Nvidia", "Gartner"], "a country and another BlackRock are not these tickers");
+        assert_eq!(names(1), ["Nvidia"], "a dropped row does not use up a place");
+    }
+
+    #[test]
+    fn a_converging_entity_keeps_its_name_but_not_a_ticker_that_is_a_guess() {
+        let conn = db();
+        let got: Vec<(String, Option<String>)> = get_convergence_signals(&conn, 40)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.entity_name, s.ticker))
+            .collect();
+        let want = [("United States", None), ("BlackRock", None), ("Nvidia", Some("NVDA")), ("Gartner", Some("IT"))];
+        assert_eq!(got, want.map(|(n, t)| (n.to_string(), t.map(String::from))));
+    }
+
+    #[test]
+    fn a_price_shows_the_ticker_alone_unless_a_linked_name_is_proven() {
+        let conn = db();
+        // A better-ranked guess does not hide the proven name behind it.
+        conn.execute_batch(
+            "INSERT INTO entities (id, name) VALUES (20, 'Gartner Magic Quadrant');
+             INSERT INTO entity_tickers VALUES (20, 'IT', '', 0.8);",
+        )
+        .unwrap();
+        let got: Vec<(String, Option<String>)> =
+            entity_prices(&conn, 100).unwrap().into_iter().map(|p| (p.ticker, p.entity_name)).collect();
+        let want = [("USO", None), ("TCPC", None), ("NVDA", Some("Nvidia")), ("IT", Some("Gartner"))];
+        assert_eq!(got, want.map(|(t, n)| (t.to_string(), n.map(String::from))));
+    }
 }
 
 #[cfg(test)]
