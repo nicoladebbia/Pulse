@@ -101,6 +101,7 @@ pub const MIGRATION_049: &str = include_str!("../../../migrations/049_prediction
 pub const MIGRATION_050: &str = include_str!("../../../migrations/050_folded_stories.sql");
 pub const MIGRATION_051: &str = include_str!("../../../migrations/051_line_ups.sql");
 pub const MIGRATION_052: &str = include_str!("../../../migrations/052_house_corrections.sql");
+pub const MIGRATION_053: &str = include_str!("../../../migrations/053_event_trade_ai_takes.sql");
 
 pub fn initialize(db_path: &Path) -> Result<Connection> {
     let conn = Connection::open(db_path)?;
@@ -873,6 +874,12 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         tx.execute("INSERT INTO schema_migrations (version) VALUES (52)", [])?;
         tx.commit()?;
     }
+    if !applied.contains(&53) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MIGRATION_053)?;
+        tx.execute("INSERT INTO schema_migrations (version) VALUES (53)", [])?;
+        tx.commit()?;
+    }
 
     // Ensure critical indexes exist (idempotent — some were lost by table rebuilds in earlier migrations)
     conn.execute_batch(
@@ -916,6 +923,31 @@ mod tests {
         // Not set, or set to nothing: the installed app opens its database as always.
         assert!(refusal(&live, &live, None).is_none());
         assert!(refusal(&live, &live, Some(std::ffi::OsString::new())).is_none());
+    }
+
+    /// Migration 053 forgets the AI takes of event trades, whose reason was made up, and only those.
+    #[test]
+    fn migration_053_forgets_only_event_ai_takes() {
+        let conn = initialize_in_memory().expect("init in-memory DB");
+        for (id, trigger) in [(1, "convergence"), (2, "insider_director_buy"), (3, "news_surprise")] {
+            conn.execute(
+                "INSERT INTO paper_trades (id, ticker, direction, entry_price, entry_date, position_size, confidence,
+                     signal_profile, entry_trigger, ai_rationale, ai_rationale_at)
+                 VALUES (?1, 'ACME', 'long', 1.0, '2026-11-09', 1.0, 0.5, '{}', ?2, 'text', '2026-11-11')",
+                rusqlite::params![id, trigger],
+            )
+            .unwrap();
+        }
+        conn.execute("DELETE FROM schema_migrations WHERE version = 53", []).unwrap();
+        run_migrations(&conn).unwrap();
+        let kept: Vec<i64> = conn
+            .prepare("SELECT id FROM paper_trades WHERE ai_rationale IS NOT NULL OR ai_rationale_at IS NOT NULL")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(kept, vec![1]);
     }
 
     /// Migration 024 must result in stories_fts using porter unicode61.
