@@ -1,4 +1,4 @@
-use super::{cutoff, disbelief, figures, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
+use super::{cutoff, disbelief, figures, verdict, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
 use crate::sources::RawArticle;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -455,9 +455,10 @@ fn summary_request(article: &RawArticle, now: chrono::DateTime<chrono::FixedOffs
 
 /// Asks for a summary and, once, asks again: after an error, an answer that does
 /// not parse, one whose text stops mid-sentence, one with an age or figure the
-/// source text does not give, or one that calls its own news made up. An answer is
+/// source text does not give, one that calls its own news made up, or one whose
+/// headline says that the story does not matter instead of what happened. An answer is
 /// never lost to a failed second try; what is still cut then ends at its last full
-/// sentence.
+/// sentence, and a verdict still in the headline is taken out.
 async fn summarize_twice(
     article: &RawArticle,
     user_msg: &str,
@@ -482,6 +483,9 @@ async fn summarize_twice(
             if !doubts.is_empty() {
                 msg.push_str(&disbelief::ask_again_note(&doubts));
             }
+            if let Some(judged) = verdict::found(story) {
+                msg.push_str(&verdict::ask_again_note(judged));
+            }
         }
         let answer = ask(attempt, msg).await.and_then(|text| Ok(parse_summary(&text)?));
         let story = match answer {
@@ -502,9 +506,16 @@ async fn summarize_twice(
         if !doubts.is_empty() {
             tracing::warn!("Summary of '{}' doubts its own source: {} (attempt {})", article.title, doubts.join("; "), attempt + 1);
         }
-        let clean = cut.is_empty() && unsupported.is_empty() && doubts.is_empty();
+        let judged = verdict::found(&story);
+        if let Some(judged) = judged {
+            tracing::warn!("Headline of '{}' judges the story instead of telling it: '{}' (attempt {})", article.title, judged, attempt + 1);
+        }
+        let clean = cut.is_empty() && unsupported.is_empty() && doubts.is_empty() && judged.is_none();
         flawed = Some(match flawed {
-            Some(first) => better_of(first, story),
+            Some(first) => {
+                let headlines = [first.headline.clone(), story.headline.clone()];
+                with_a_telling_headline(better_of(first, story), headlines)
+            }
             None => story,
         });
         if clean {
@@ -513,16 +524,40 @@ async fn summarize_twice(
     }
 
     match flawed {
-        Some(story) => Ok(cutoff::mend(story)),
+        Some(story) => Ok(verdict::mend(cutoff::mend(story))),
         None => Err(last_err.unwrap_or_else(|| anyhow::anyhow!("summarize_story failed after retries"))),
     }
+}
+
+/// When the kept answer's headline is a verdict on the story, the other answer's takes
+/// its place, unless that is one too or adds a doubt or a figure of its own.
+fn with_a_telling_headline(kept: SummarizedStory, headlines: [String; 2]) -> SummarizedStory {
+    if verdict::found(&kept).is_none() {
+        return kept;
+    }
+    let (doubts, figures) = (disbelief::doubts(&kept).len(), figures::unsupported(&kept).len());
+    for headline in headlines {
+        if headline.trim().is_empty() {
+            continue;
+        }
+        let swapped = SummarizedStory { headline, ..kept.clone() };
+        if verdict::found(&swapped).is_none()
+            && disbelief::doubts(&swapped).len() <= doubts
+            && figures::unsupported(&swapped).len() <= figures
+        {
+            return swapped;
+        }
+    }
+    kept
 }
 
 /// Of two answers for one story, the better one. The one that doubts its source in
 /// fewer fields wins, even when it is shorter or was cut (but not when it lost a
 /// section), and keeps its own scores: the other's rated a fake. Otherwise, when the first was cut: the one
-/// with fewer cut fields, then fewer unsupported figures, then more text kept. When
-/// only its figures were wrong: the one with fewer of those, else the first; a
+/// with fewer cut fields, then fewer unsupported figures, then a headline that is not
+/// a verdict, then more text kept. When only its figures or its headline were wrong:
+/// the one with fewer such figures (a wrong figure is worse than a verdict, which
+/// `verdict::mend` can take out), then the telling headline, else the first; a
 /// second answer that is cut, or lost a section or most of its summary, never wins,
 /// and the first answer's scores stay, since the second was asked to correct the
 /// text, not to rate the story again.
@@ -553,10 +588,11 @@ fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory
     }
     let rank = |s: &SummarizedStory, cut: usize| {
         let figures = figures::unsupported(s).len();
+        let judged = verdict::found(s).is_some();
         if cut_a == 0 {
-            return (figures, 0, std::cmp::Reverse(0));
+            return (0, figures, judged, std::cmp::Reverse(0));
         }
-        (cut, figures, std::cmp::Reverse(s.summary.len() + s.why_it_matters.len() + s.what_to_watch.len()))
+        (cut, figures, judged, std::cmp::Reverse(s.summary.len() + s.why_it_matters.len() + s.what_to_watch.len()))
     };
     if rank(&b, cut_b) < rank(&a, cut_a) { b } else { a }
 }
@@ -1965,6 +2001,55 @@ mod tests {
         // Kept although it is less than half as long.
         assert_eq!((story.headline.as_str(), story.importance_score), ("Clint Eastwood Dies", 8));
         assert!(sent[1].contains("'Fictional' in the headline; 'This report is entirely fabricated' in the summary."), "{}", sent[1]);
+    }
+
+    const BODY: &str = "Clint Eastwood has died at his Carmel ranch after 70 years of work in film.";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_headline_that_judges_the_story_is_asked_for_again_and_keeps_the_scores() {
+        let (story, sent) = obituary_from(&[
+            Some(obituary("No Relevance to Tech Founder Briefing", "This local story is irrelevant to the reader's work.", 1)),
+            Some(obituary("Clint Eastwood Dies at His Ranch", BODY, 6)),
+        ]).await;
+        assert_eq!((story.headline.as_str(), story.summary.as_str()), ("Clint Eastwood Dies at His Ranch", BODY));
+        assert_eq!(story.importance_score, 1);
+        assert!(sent[1].contains("telling it: 'No Relevance to Tech Founder Briefing'."), "{}", sent[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_verdict_is_never_stored() {
+        let tail = obituary("Clint Eastwood Dies in Carmel; No Tech Relevance", BODY, 3);
+        let only = obituary("Irrelevant Obituary", BODY, 3);
+        let title = "Addio a Clint Eastwood. Hollywood listata a lutto";
+        for (first, second, headline) in [
+            (&tail, None, "Clint Eastwood Dies in Carmel"),
+            (&tail, Some("not json".to_string()), "Clint Eastwood Dies in Carmel"),
+            (&only, None, title),
+            (&only, Some(only.clone()), title),
+            // The corrected headline is kept even when its text loses: too short, cut, or a wrong age.
+            (&only, Some(obituary("Clint Eastwood Dies", "He died.", 3)), "Clint Eastwood Dies"),
+            (&only, Some(obituary("Clint Eastwood Dies", "He died on his ranch. The family", 3)), "Clint Eastwood Dies"),
+            (&only, Some(obituary("Clint Eastwood Dies", WITH_AGE, 3)), "Clint Eastwood Dies"),
+            // A wrong age in the headline itself is worse than the outlet's title.
+            (&only, Some(obituary("Clint Eastwood Dies at 94", BODY, 3)), title),
+            (&only, Some(obituary("", BODY, 3)), title),
+        ] {
+            let (story, _) = obituary_from(&[Some(first.clone()), second]).await;
+            assert_eq!((story.headline.as_str(), story.summary.as_str()), (headline, BODY));
+        }
+        assert_eq!(obituary_from(&[None, Some(only)]).await.0.headline, title);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_verdict_on_a_cut_or_doubting_answer_gets_every_note() {
+        let (story, sent) = obituary_from(&[
+            Some(obituary("Irrelevant Obituary", "This report is entirely fabricated. He was", 1)),
+            Some(obituary("Clint Eastwood Dies", BODY, 7)),
+        ]).await;
+        assert_eq!((story.headline.as_str(), story.importance_score), ("Clint Eastwood Dies", 7));
+        for note in ["mid-sentence in: summary.", "entirely fabricated", "'Irrelevant Obituary'"] {
+            assert!(sent[1].contains(note), "{}", sent[1]);
+        }
     }
 
     #[tokio::test(start_paused = true)]
