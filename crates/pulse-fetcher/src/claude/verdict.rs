@@ -18,7 +18,7 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 /// The reader's fields, as the verdicts name them.
-const FIELD: &str = r"(?:ai|tech|technical|technology|e-?com(?:merce)?|founders?|innovation)";
+const FIELD: &str = r"(?:ai|tech|technology|e-?com(?:merce)?|founders?|innovation)";
 /// Up to a few words between two parts of a pattern ("AI/E-commerce", "Tech, AI, or").
 const WORDS: &str = r"(?:[\w/,&'’.-]+ ){0,5}";
 const NONE: &str = r"(?:no|not|low|limited|minimal|little|zero)";
@@ -60,7 +60,7 @@ static OUTSIDE_THE_FIELD: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^NONE WORDS(?:[\w-]+/)?FIELD(?:/[\w-]+)?,? WORDS(?:signals?|impact|implications?|connection|intelligence|details|developments)\b",
         r"^NONE (?:[\w-]+ ){0,2}(?:signal|impact|implications?|connection) (?:on|for|to|in|with) WORDS(?:[\w-]+/)?FIELD\b",
         r"\b(?:does|do) not (?:directly )?(?:impact|affect) (?:[\w-]+/)?FIELD\b",
-        r"\blacks? (?:[\w-]+ ){0,2}FIELD (?:relevance|or business data|data|intelligence)\b",
+        r"\blacks? (?:[\w-]+ ){0,2}FIELD (?:relevance|data|intelligence)\b",
     ])
 });
 
@@ -72,7 +72,7 @@ static IN_TITLE: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 
 static FIELD_IN_TITLE: LazyLock<Vec<Regex>> =
-    LazyLock::new(|| patterns(&[r"\b(?:FIELD|ia|tecnologi\w+|artificial intelligence|intelligenza artificiale)\b"]));
+    LazyLock::new(|| patterns(&[r"\b(?:FIELD|openai|xai|ia|tecnologi\w+|artificial intelligence|intelligenza artificiale)\b"]));
 
 /// Where a headline's parts begin.
 static PART_ENDS: LazyLock<Vec<Regex>> =
@@ -118,7 +118,7 @@ pub(super) fn found(story: &SummarizedStory) -> Option<&str> {
 /// Added to the request when asking again.
 pub(super) fn ask_again_note(verdict: &str) -> String {
     format!(
-        "\n\nThe headline of a previous answer judged the story instead of telling it: '{verdict}'. Write a headline that says what happened, to whom and where, as the outlet would, and a summary that reports the event. Do not say in either whether it is relevant to the reader, to tech or to AI, nor that the source has little in it; if it does not touch the reader's work, say so in one sentence of why_it_matters."
+        "\n\nThe headline of a previous answer judged the story instead of telling it: '{verdict}'. Write a headline that says what happened, to whom and where, as the outlet would, and a summary that reports the event. Do not say in either whether it is relevant to the reader, to tech or to AI. If the source has little beyond its title, the headline says only what that title says, and the summary may say in a sentence that the outlet gives no more; never fill the gap. If the story does not touch the reader's work, say so in one sentence of why_it_matters."
     )
 }
 
@@ -229,6 +229,7 @@ mod tests {
             "Todoist Data Breach: 6% of Users Affected via Source Code Compromise",
             "Backblaze Clarifies Privacy Policy: No Sale of Backup Files to Advertisers",
             "No Signal From Missing Plane, Coast Guard Says",
+            "Microsoft Patches Zero-Day; No Technical Details Released",
             "",
         ] {
             assert_eq!(found(&story("Notizia del giorno", headline)), None, "{headline}");
@@ -239,6 +240,7 @@ mod tests {
     fn the_outlets_own_words_are_not_a_verdict() {
         assert!(found(&story("La Cassazione: prova irrilevante", "Irrelevant Evidence, Court Rules")).is_none());
         assert!(found(&story("AI is not taking jobs yet", "Yale Study Finds Jobs Steady; No AI Impact So Far")).is_none());
+        assert!(found(&story("OpenAI keeps quiet on Astra", "Astra Launch Delayed; No AI Details Given")).is_none());
         assert!(found(&story("Donna accoltellata in casa", "Woman Stabbed at Home; No AI Impact")).is_some());
     }
 }
