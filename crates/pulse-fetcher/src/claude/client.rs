@@ -1,4 +1,4 @@
-use super::{cutoff, figures, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
+use super::{cutoff, disbelief, figures, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
 use crate::sources::RawArticle;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -430,10 +430,34 @@ fn parse_summary(text: &str) -> serde_json::Result<SummaryResponse> {
     })
 }
 
+/// The request for one summary. `now` gives today's date and the clock the article's
+/// date is written in (feeds give UTC, where an evening story is already tomorrow's);
+/// a missing, unreadable or future article date is left out. Exactly midnight UTC is a
+/// feed that gives only the day, so that day is kept.
+fn summary_request(article: &RawArticle, now: chrono::DateTime<chrono::FixedOffset>) -> String {
+    let published = article
+        .published_at
+        .as_deref()
+        .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+        .filter(|date| *date <= now)
+        .map(|date| {
+            let utc = date.naive_utc();
+            let only_a_day = utc.time() == chrono::NaiveTime::MIN;
+            let day = if only_a_day { utc.date() } else { date.with_timezone(now.offset()).date_naive() };
+            format!("Article published: {}\n", day.min(now.date_naive()).format("%A, %B %-d, %Y"))
+        })
+        .unwrap_or_default();
+    format!(
+        "Today's date: {}\n{published}Source: {}\nTitle: {}\nURL: {}\nSnippet: {}\nSector: {}\n\nReturn valid JSON.",
+        now.format("%A, %B %-d, %Y"), article.source_name, article.title, article.url, article.content_snippet, article.sector
+    )
+}
+
 /// Asks for a summary and, once, asks again: after an error, an answer that does
-/// not parse, one whose text stops mid-sentence, or one with an age or figure the
-/// source text does not give. An answer is never lost to a failed second try; what
-/// is still cut then ends at its last full sentence.
+/// not parse, one whose text stops mid-sentence, one with an age or figure the
+/// source text does not give, or one that calls its own news made up. An answer is
+/// never lost to a failed second try; what is still cut then ends at its last full
+/// sentence.
 async fn summarize_twice(
     article: &RawArticle,
     user_msg: &str,
@@ -454,6 +478,10 @@ async fn summarize_twice(
             if !unsupported.is_empty() {
                 msg.push_str(&figures::ask_again_note(&unsupported));
             }
+            let doubts = disbelief::doubts(story);
+            if !doubts.is_empty() {
+                msg.push_str(&disbelief::ask_again_note(&doubts));
+            }
         }
         let answer = ask(attempt, msg).await.and_then(|text| Ok(parse_summary(&text)?));
         let story = match answer {
@@ -470,7 +498,11 @@ async fn summarize_twice(
         if !unsupported.is_empty() {
             tracing::warn!("Summary of '{}' gives figures its source does not: {} (attempt {})", article.title, unsupported.join(", "), attempt + 1);
         }
-        let clean = cut.is_empty() && unsupported.is_empty();
+        let doubts = disbelief::doubts(&story);
+        if !doubts.is_empty() {
+            tracing::warn!("Summary of '{}' doubts its own source: {} (attempt {})", article.title, doubts.join("; "), attempt + 1);
+        }
+        let clean = cut.is_empty() && unsupported.is_empty() && doubts.is_empty();
         flawed = Some(match flawed {
             Some(first) => better_of(first, story),
             None => story,
@@ -486,7 +518,9 @@ async fn summarize_twice(
     }
 }
 
-/// Of two answers for one story, the better one. When the first was cut: the one
+/// Of two answers for one story, the better one. The one that doubts its source in
+/// fewer fields wins, even when it is shorter or was cut (but not when it lost a
+/// section), and keeps its own scores: the other's rated a fake. Otherwise, when the first was cut: the one
 /// with fewer cut fields, then fewer unsupported figures, then more text kept. When
 /// only its figures were wrong: the one with fewer of those, else the first; a
 /// second answer that is cut, or lost a section or most of its summary, never wins,
@@ -494,16 +528,22 @@ async fn summarize_twice(
 /// text, not to rate the story again.
 fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory {
     let (cut_a, cut_b) = (cutoff::cut_fields(&first).len(), cutoff::cut_fields(&second).len());
+    let (doubts_a, doubts_b) = (disbelief::doubts(&first).len(), disbelief::doubts(&second).len());
     let (a, mut b) = (cutoff::mend(first), cutoff::mend(second));
+    let lost = |had: &str, has: &str| has.trim().is_empty() && !had.trim().is_empty();
+    let lost_a_section = lost(&a.headline, &b.headline)
+        || lost(&a.summary, &b.summary)
+        || lost(&a.why_it_matters, &b.why_it_matters)
+        || lost(&a.what_to_watch, &b.what_to_watch)
+        || (b.key_facts.is_empty() && !a.key_facts.is_empty());
+    if doubts_b < doubts_a && !lost_a_section {
+        return b;
+    }
+    if doubts_a < doubts_b {
+        return a;
+    }
     if cut_a == 0 {
-        let lost = |had: &str, has: &str| has.trim().is_empty() && !had.trim().is_empty();
-        if cut_b > 0
-            || lost(&a.headline, &b.headline)
-            || lost(&a.why_it_matters, &b.why_it_matters)
-            || lost(&a.what_to_watch, &b.what_to_watch)
-            || (b.key_facts.is_empty() && !a.key_facts.is_empty())
-            || b.summary.len() * 2 < a.summary.len()
-        {
+        if cut_b > 0 || lost_a_section || b.summary.len() * 2 < a.summary.len() {
             return a;
         }
         b.importance_score = a.importance_score;
@@ -1123,10 +1163,7 @@ impl GroqClient {
 
     pub async fn summarize_story(&self, article: &RawArticle) -> anyhow::Result<SummarizedStory> {
         let system = super::prompts::SUMMARY_SYSTEM;
-        let user_msg = format!(
-            "Source: {}\nTitle: {}\nURL: {}\nSnippet: {}\nSector: {}\n\nReturn valid JSON.",
-            article.source_name, article.title, article.url, article.content_snippet, article.sector
-        );
+        let user_msg = summary_request(article, chrono::Local::now().fixed_offset());
 
         // The retry skips the cloud: gpt-oss-120b on Cerebras was seen leaving out
         // `why_it_matters` on the same story twice in a row, the local model did not.
@@ -1917,6 +1954,71 @@ mod tests {
             Some(obituary("Clint Eastwood Dies", WITH_AGE, 7)),
         ]).await;
         assert_eq!(story.summary, WITH_AGE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_card_that_calls_the_news_made_up_is_asked_for_again_and_rated_anew() {
+        let (story, sent) = obituary_from(&[
+            Some(obituary("Fictional Death of Clint Eastwood", "This report is entirely fabricated. He is alive and well at his ranch in Carmel, California.", 2)),
+            Some(obituary("Clint Eastwood Dies", "Clint Eastwood has died.", 8)),
+        ]).await;
+        // Kept although it is less than half as long.
+        assert_eq!((story.headline.as_str(), story.importance_score), ("Clint Eastwood Dies", 8));
+        assert!(sent[1].contains("'Fictional' in the headline; 'This report is entirely fabricated' in the summary."), "{}", sent[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_that_believes_the_source_beats_one_that_does_not() {
+        let denial = obituary("Clint Eastwood Dies", "This report is entirely fabricated.", 2);
+        let cut = obituary("Clint Eastwood Dies", "Clint Eastwood has died. He was", 7);
+        let aged = obituary("Clint Eastwood Dies at 94", WITH_AGE, 7);
+        for (pair, summary) in [
+            ([&denial, &cut], "Clint Eastwood has died."),
+            ([&cut, &denial], "Clint Eastwood has died."),
+            ([&denial, &aged], WITH_AGE),
+            ([&aged, &denial], WITH_AGE),
+        ] {
+            let (story, _) = obituary_from(&pair.map(|a| Some(a.clone()))).await;
+            assert_eq!(story.summary, summary);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn of_two_doubting_answers_the_one_that_doubts_less_wins_with_its_scores() {
+        let worse = obituary("Fictional Death of Clint Eastwood", "This report is entirely fabricated.", 2);
+        let better = obituary("Clint Eastwood Dies", "Clint Eastwood has died. He was alive as of current public records.", 8);
+        for pair in [[&worse, &better], [&better, &worse]] {
+            let (story, _) = obituary_from(&pair.map(|a| Some(a.clone()))).await;
+            assert_eq!((story.headline.as_str(), story.importance_score), ("Clint Eastwood Dies", 8));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_doubt_never_costs_the_story() {
+        let denial = obituary("Clint Eastwood Dies", "This report is entirely fabricated.", 2);
+        for second in [None, Some("not json".to_string()), Some(denial.clone()), Some(obituary("", "He died.", 7)),
+            Some(obituary("Clint Eastwood Dies", "He died.", 7).replace("It matters.", ""))] {
+            let (story, _) = obituary_from(&[Some(denial.clone()), second]).await;
+            assert_eq!(story.summary, "This report is entirely fabricated.");
+        }
+    }
+
+    #[test]
+    fn the_request_gives_todays_date_and_the_articles_on_the_same_clock() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T21:00:00-05:00").unwrap();
+        let mut article = eastwood();
+        // 1 a.m. UTC on the 29th is still the 28th in Miami.
+        article.published_at = Some("2026-12-29T01:00:00+00:00".into());
+        let msg = summary_request(&article, now);
+        assert!(msg.starts_with("Today's date: Monday, December 28, 2026\nArticle published: Monday, December 28, 2026\nSource: ANSA\n"), "{msg}");
+        for (day_only, shown) in [("2026-12-27", "Sunday, December 27"), ("2026-12-29", "Monday, December 28")] {
+            article.published_at = Some(format!("{day_only}T00:00:00+00:00"));
+            assert!(summary_request(&article, now).contains(&format!("Article published: {shown}, 2026\n")));
+        }
+        for unusable in [None, Some("yesterday"), Some("2027-01-03T00:00:00Z")] {
+            article.published_at = unusable.map(Into::into);
+            assert!(!summary_request(&article, now).contains("Article published"));
+        }
     }
 
     #[test]
