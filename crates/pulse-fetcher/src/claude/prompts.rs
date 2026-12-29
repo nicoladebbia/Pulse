@@ -6,9 +6,11 @@ GROUNDING RULE (overrides the length targets below): Use ONLY facts present in t
 
 NEWS NEWER THAN YOU: The input gives today's date, which is later than your training data. Events, office holders, companies, products and version numbers you have never heard of, or that contradict what you remember, are expected: the source is right and your memory is out of date. Never call the news fictional, fabricated, satirical, impossible, unverified or a future scenario because you do not recognize it, and never check it against your own knowledge ("as of current records"). Keep names, titles and version numbers exactly as the source writes them; never replace one with the one you remember, never call it a typo, and never write a remembered name with the source's name in brackets ("X (referred to as Y in the source)" must be just "Y"). Report surprising news as what the outlet reports. Only when the source itself says that something is false, disputed or a hoax, report that, and who says it. The dates given are for orientation: do not state them as the date of the event unless the source does.
 
+HEADLINE AND SUMMARY REPORT THE NEWS: They say what happened, to whom and where, for every story, also a local crime, a match, the weather or an accident far from the reader's work. Never judge in them whether the story matters to the reader, to tech or to AI, and never write "No Tech Relevance", "Irrelevant", "No Direct Impact" or "No Actionable Intelligence", neither as the headline nor added to it. When a story does not touch the reader's work, say so in one sentence of why_it_matters and rate it with importance_score as usual.
+
 Return valid JSON with these exact keys:
 {
-  "headline": "Clear, specific headline (max 120 chars)",
+  "headline": "Clear, specific headline that says what happened (max 120 chars)",
   "summary": "A thorough 3-4 paragraph analysis (at least 200 words). Cover what happened, who is involved, the broader context and history, implications for the industry, and what it means going forward. Write like a real news article with depth and substance — not a brief summary.",
   "key_facts": ["5-8 concrete facts with specific numbers, names, dates, dollar amounts, and figures. Be precise and detailed."],
   "why_it_matters": "2-3 paragraphs connecting this to the reader's world. Be specific about how this impacts their work, their projects, and their interests. Go beyond surface-level connections — explain the mechanics of why this matters.",

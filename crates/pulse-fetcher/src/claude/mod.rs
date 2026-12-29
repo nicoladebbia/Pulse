@@ -2,6 +2,7 @@ pub mod client;
 mod cutoff;
 mod disbelief;
 mod figures;
+mod verdict;
 pub mod prompts;
 
 use crate::sources::RawArticle;
