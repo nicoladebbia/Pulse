@@ -29,6 +29,7 @@ static MADE_UP: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\b(?:content|story|report|article|text|event|narrative|this) as (?:likely |probably |possibly |potentially )?(?:fabricated|fictional|fictitious|satirical|a hallucination|misinformation)\b",
         r"\bthese (?:claims|reports|events) are (?:entirely |completely |likely )?(?:untrue|false|fabricated|fictional)\b",
         r"\bth(?:is|e) (?:claim|report|statement|post|story) appears to be (?:\w+ )?(?:false|incorrect|untrue|a misunderstanding)\b",
+        r"\bthe source (?:[\w.'-]+ ){0,4}did not publish\b",
     ])
 });
 
@@ -59,7 +60,7 @@ static FROM_MEMORY: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// Words of a source that is itself about something false, in English and Italian.
 static ABOUT_FAKES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     patterns(&[
-        r"\b(?:fak(?:e|es|ed|ing)|false|falsely|hoax\w*|fabricat\w+|fiction\w*|fictitious|satir\w+|parod\w+|hallucinat\w+|misinformation|disinformation|debunk\w*|untrue|baseless|unfounded|made[- ]up|scam\w*)\b",
+        r"\b(?:fak(?:e|es|ed|ing)|false|falsely|hoax\w*|fabricat\w+|fiction\w*|fictitious|satir\w+|parod\w+|hallucinat\w+|misinformation|disinformation|debunk\w*|untrue|baseless|unfounded|made-up|scam(?:s|med|mers?|ming)?)\b",
         r"\b(?:fals[oaie]|falsit\w+|bufal[ae]|invenzion[ei]|inventat[oaie]|infondat[oaie]|smenti\w+|satiric\w+|disinformazione)\b",
     ])
 });
@@ -82,9 +83,11 @@ fn quote(text: &str, start: usize, end: usize) -> String {
 /// "'this content as likely fabricated' in the summary".
 pub(super) fn doubts(story: &SummarizedStory) -> Vec<String> {
     let article = &story.article;
-    let about_fakes = ABOUT_FAKES
-        .iter()
-        .any(|p| p.is_match(&article.title) || p.is_match(&article.content_snippet));
+    let has_fakes = |text: &str| ABOUT_FAKES.iter().any(|p| p.is_match(text));
+    // A long article often quotes one "false"; only a title about a fake explains a
+    // headline that opens with "Fictional".
+    let fake_title = has_fakes(&article.title);
+    let about_fakes = fake_title || has_fakes(&article.content_snippet);
     let facts = story.key_facts.join("\n");
     [
         ("headline", &story.headline),
@@ -95,10 +98,10 @@ pub(super) fn doubts(story: &SummarizedStory) -> Vec<String> {
     ]
     .into_iter()
     .filter_map(|(field, text)| {
-        let headline = MADE_UP_HEADLINE.iter().filter(|_| field == "headline");
-        let found = headline
-            .chain(MADE_UP.iter())
-            .filter(|_| !about_fakes)
+        let found = MADE_UP_HEADLINE
+            .iter()
+            .filter(|_| field == "headline" && !fake_title)
+            .chain(MADE_UP.iter().filter(|_| !about_fakes))
             .chain(FROM_MEMORY.iter())
             .find_map(|p| p.find(text))?;
         Some(format!(
@@ -144,7 +147,7 @@ mod tests {
                 FROM_MEMORY.len(),
                 ABOUT_FAKES.len()
             ),
-            (4, 1, 12, 2)
+            (5, 1, 12, 2)
         );
     }
 
@@ -182,6 +185,7 @@ mod tests {
             "This claim stands in direct contradiction to all available information.",
             "As of the date of this report, there are no official announcements from Nvidia.",
             "This claim contradicts public records.",
+            "The source WSVN Miami did not publish this factual report.",
             "This claim contradicts current public records.",
             "This claim appears to be false or a misunderstanding of current events.",
             "Francesco Schipinato (referred to as Scarpinato, likely a transcription error for Schipinato) spoke.",
@@ -223,6 +227,11 @@ mod tests {
             summary
         ));
         assert!(!doubted("La notizia è infondata, dicono i legali", summary));
+        // One "false" inside a real report does not excuse a "Fictional" headline.
+        let mut strike = story("Trump annuncia raid a Cuba", "Fictional US Strike on Cuba", "The US struck Cuba.");
+        strike.article.content_snippet = "L'Avana definisce falso il pretesto.".into();
+        assert_eq!(doubts(&strike), ["'Fictional' in the headline"]);
+        assert!(doubted("Lo scambio di prigionieri, made up of ten men", summary));
         // Checking against memory is never reporting.
         assert!(doubted(
             "Fake fixes push malware",
