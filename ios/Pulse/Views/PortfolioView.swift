@@ -122,7 +122,7 @@ struct PositionRow: View {
             VStack(alignment: .leading, spacing: 10) {
                 summary
                 if let explanation = position.explanation {
-                    ExplanationToggle(explanation: explanation, expanded: $expanded)
+                    ExplanationToggle(explanation: explanation, isShort: position.isShort, expanded: $expanded)
                 }
             }
         }
@@ -205,7 +205,7 @@ struct TradeRow: View {
         VStack(alignment: .leading, spacing: 10) {
             summary
             if let explanation = trade.explanation {
-                ExplanationToggle(explanation: explanation, expanded: $expanded)
+                ExplanationToggle(explanation: explanation, isShort: trade.direction == "short", expanded: $expanded)
             }
         }
         .padding(.horizontal, 14)

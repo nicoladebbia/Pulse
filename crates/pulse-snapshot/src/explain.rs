@@ -88,10 +88,10 @@ pub struct TradeFacts {
     pub entry_trigger: String,
     /// The live safety order at the broker, if there is one.
     pub stop_price: Option<f64>,
-    /// Best price since buying: the highest for a long, the lowest for a short.
+    /// Best price since the trade was opened: the highest for a long, the lowest for a short.
     pub high_water_mark: Option<f64>,
     pub scale_in_count: i64,
-    /// Half of the position has already been sold at the profit target.
+    /// Half of the position has already been closed at the profit target.
     pub half_closed: bool,
     /// Closed trades: how many sales closed it. Above 1, `position_size` and `exit_price` are
     /// the whole trade's (money first put in, average sale price; `whole_trade`), not the
@@ -103,13 +103,13 @@ pub struct TradeFacts {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Explanation {
-    /// A few words: what kind of buy this was.
+    /// A few words: what kind of trade this was.
     pub headline: String,
-    /// Why Pulse bought it.
+    /// Why Pulse bought it, or sold it short.
     pub why: String,
     /// How much, and why that much.
     pub size: Option<String>,
-    /// When Pulse will sell (open trades).
+    /// When Pulse will sell, or buy a short back (open trades).
     pub plan: Option<String>,
     /// How it is doing, or how it ended.
     pub now: Option<String>,
@@ -314,7 +314,7 @@ fn clean_name(name: Option<&str>) -> Option<String> {
 pub fn not_a_pulse_trade() -> Explanation {
     Explanation {
         headline: "Not opened by Pulse".into(),
-        why: "This position is at Alpaca, but Pulse has no record of buying it, so there is no reason or exit plan on file for it.".into(),
+        why: "This position is at Alpaca, but Pulse has no record of opening it, so there is no reason or exit plan on file for it.".into(),
         size: None,
         plan: None,
         now: None,
@@ -332,7 +332,7 @@ fn why(f: &TradeFacts, profile: &Value, ctx: &Value) -> (String, String) {
     match profile.get("source").and_then(Value::as_str) {
         Some("manual") => {
             return (
-                "Bought by you".into(),
+                if is_short(f) { "Sold short by you" } else { "Bought by you" }.into(),
                 format!(
                     "You placed this {} yourself. Pulse did not pick it.",
                     if is_short(f) { "short sale" } else { "buy" }
@@ -503,6 +503,11 @@ fn plan(f: &TradeFacts, ctx: &Value) -> Option<String> {
     } else {
         ("drops", "highest")
     };
+    let (exits, opening, level) = if short {
+        ("buys everything back", "since the short sale", "sale")
+    } else {
+        ("sells everything", "since buying", "purchase")
+    };
     let stop = f.stop_price.filter(|p| p.is_finite() && *p > 0.0);
     let broker_first = stop.filter(|p| broker_sells_first(f, &r, swing, *p));
     let mut s = String::new();
@@ -515,25 +520,25 @@ fn plan(f: &TradeFacts, ctx: &Value) -> Option<String> {
     }
     match swing {
         Some(a) => s.push_str(&format!(
-            "Pulse sells {} if the price {move_word} {:.0}% ({}× its normal daily swing of {:.1}%) from the {extreme} price since buying, or {:.0}% {} the {} price, whichever comes first.",
-            if short { "(buys back)" } else { "everything" },
+            "Pulse {exits} if the price {move_word} {:.0}% ({}× its normal daily swing of {:.1}%) from the {extreme} price {opening}, or {:.0}% {} the {level} price, whichever comes first.",
             a * r.atr_mult,
             r.atr_mult,
             a,
             r.hard_stop_pct,
-            if short { "above" } else { "below" },
-            if short { "sale" } else { "purchase" }
+            if short { "above" } else { "below" }
         )),
         None => s.push_str(&format!(
-            "Pulse sells {} if the price moves {:.0}% against it from the {} price.",
-            if short { "(buys back)" } else { "everything" },
-            r.fixed_stop_pct,
-            if short { "sale" } else { "purchase" }
+            "Pulse {exits} if the price moves {:.0}% against it from the {level} price.",
+            r.fixed_stop_pct
         )),
     }
     if r.take_half {
         if f.half_closed {
-            s.push_str(" Half of it has already been sold to lock in a gain.");
+            s.push_str(if short {
+                " Half of it has already been bought back to lock in a gain."
+            } else {
+                " Half of it has already been sold to lock in a gain."
+            });
         } else {
             s.push_str(&format!(
                 " It closes half the position once it is up at least 10% and the gain reaches {}× the stock’s normal daily swing.",
@@ -542,9 +547,11 @@ fn plan(f: &TradeFacts, ctx: &Value) -> Option<String> {
         }
     }
     if r.decay_exit {
-        s.push_str(
-            " After 5 trading days it can also sell early if the signals behind the buy fade.",
-        );
+        s.push_str(if short {
+            " After 5 trading days it can also buy back early if the signals behind the short sale fade."
+        } else {
+            " After 5 trading days it can also sell early if the signals behind the buy fade."
+        });
     }
     s.push_str(&format!(
         " It never holds longer than {} trading days.",
@@ -560,9 +567,19 @@ fn plan(f: &TradeFacts, ctx: &Value) -> Option<String> {
 }
 
 fn exit_words(reason: &str, short: bool) -> &'static str {
-    if reason.starts_with("trailing_stop") && short {
-        return "the price rose far enough from its low to trigger the trailing stop";
-    }
+    /// The reasons that read differently for a short, which ends with a purchase.
+    const SHORT: [(&str, &str); 4] = [
+        (
+            "trailing_stop",
+            "the price rose far enough from its low to trigger the trailing stop",
+        ),
+        ("broker_stop", "the safety stop at the broker bought it back"),
+        ("signal_decay", "the signals behind the short sale faded"),
+        (
+            "closed_between_runs",
+            "it was bought back between Pulse’s own runs",
+        ),
+    ];
     const KNOWN: [(&str, &str); 9] = [
         (
             "trailing_stop",
@@ -583,8 +600,10 @@ fn exit_words(reason: &str, short: bool) -> &'static str {
         ),
         ("reconcile", "it was missing at the broker"),
     ];
-    KNOWN
+    SHORT
         .iter()
+        .filter(|_| short)
+        .chain(&KNOWN)
         .find(|(p, _)| reason.starts_with(p))
         .map(|(_, t)| *t)
         .unwrap_or("the position was closed")
@@ -595,6 +614,8 @@ fn day(s: &str) -> &str {
 }
 
 fn now(f: &TradeFacts) -> Option<String> {
+    let short = is_short(f);
+    let opened = if short { "Sold short" } else { "Bought" };
     if f.status == "open" {
         let p = f.current_pct.filter(|p| p.is_finite())?;
         let word = if p >= 0.0 { "up" } else { "down" };
@@ -604,9 +625,11 @@ fn now(f: &TradeFacts) -> Option<String> {
             "so it has not worked yet; the exit rules above limit the loss"
         };
         return Some(format!(
-            "Bought on {} at {}. It is {word} {:.1}% since, {verdict}.",
+            "{opened} on {} at {}. {} {word} {:.1}% since, {verdict}.",
             day(&f.entry_date),
             price(f.entry_price),
+            // A short is up when its price is down, so say that it is the trade that is up.
+            if short { "The trade is" } else { "It is" },
             p.abs()
         ));
     }
@@ -619,12 +642,18 @@ fn now(f: &TradeFacts) -> Option<String> {
     let at = match f.exit_price {
         Some(p) if f.exit_sales > 1 => format!(
             ", {} in {} parts at an average of {}",
-            if is_short(f) { "bought back" } else { "sold" },
+            if short { "bought back" } else { "sold" },
             f.exit_sales,
             price(p)
         ),
         Some(p) => format!(" at {}", price(p)),
         None => String::new(),
+    };
+    // In parts, `at` already says that it was bought back; without a price nothing shows it was.
+    let closed = if short && f.exit_price.is_some() && f.exit_sales <= 1 {
+        "bought back"
+    } else {
+        "closed"
     };
     let result = match f.pnl_pct.filter(|p| p.is_finite()) {
         Some(p) if p >= 0.0 => format!("It made {:.1}%.", p),
@@ -635,11 +664,11 @@ fn now(f: &TradeFacts) -> Option<String> {
         .exit_reason
         .as_deref()
         .filter(|r| !r.starts_with("merged_into"))
-        .map(|r| format!(" Why it ended: {}.", exit_words(r, is_short(f))))
+        .map(|r| format!(" Why it ended: {}.", exit_words(r, short)))
         .unwrap_or_default();
     Some(
         format!(
-            "Bought on {} at {}; closed{end}{at}. {result}{why}",
+            "{opened} on {} at {}; {closed}{end}{at}. {result}{why}",
             day(&f.entry_date),
             price(f.entry_price)
         )
@@ -888,7 +917,7 @@ mod tests {
         // Calculated: 15% above the low of $80 = $92, closer than 15% above the sale.
         let plan = plan_with_stop("news_surprise", Some(5.0), true, 100.0, 80.0, 88.0);
         assert!(
-            plan.starts_with(&format!("{FIRST}: it buys back if the price rises to $88.00. Behind it, Pulse sells (buys back)")),
+            plan.starts_with(&format!("{FIRST}: it buys back if the price rises to $88.00. Behind it, Pulse buys everything back if")),
             "{plan}"
         );
         for stop in [92.0, 100.0] {
@@ -968,6 +997,74 @@ mod tests {
         assert!(size.contains("sold short") && size.contains("less proven"), "{size}");
         assert!(!size.contains("S&P 500"), "a falling market does not shrink a short: {size}");
         assert!(e.plan.unwrap().contains("rises 15%"));
+    }
+
+    fn short(trigger: &str, profile: &str, ctx: &str) -> TradeFacts {
+        TradeFacts { direction: "short".into(), ..facts(trigger, profile, ctx) }
+    }
+
+    /// No line of a short's explanation may tell it as a purchase that is later sold.
+    fn assert_told_as_a_short(e: &Explanation) {
+        let all = [Some(&e.headline), Some(&e.why), e.size.as_ref(), e.plan.as_ref(), e.now.as_ref()];
+        for text in all.into_iter().flatten() {
+            for wrong in ["Bought", "buying", "sells", "sell early", "been sold", "sold it", "was sold", "the buy ", "purchase"] {
+                assert!(!text.contains(wrong), "“{wrong}” in: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_short_was_sold_short_and_bought_back() {
+        let mut f = short("news_surprise", "{}", r#"{"qty":41}"#);
+        f.entry_price = 19.63;
+        f.entry_date = "2026-10-09".into();
+        f.status = "closed".into();
+        f.exit_date = Some("2026-10-16 15:00:00".into());
+        f.exit_price = Some(19.45);
+        f.pnl_pct = Some(0.9);
+        f.exit_reason = Some("max_hold (5 trading days, news_surprise, pnl 0.9%)".into());
+        assert_eq!(
+            explain(&f).now.unwrap(),
+            "Sold short on 2026-10-09 at $19.63; bought back on 2026-10-16 at $19.45. It made 0.9%. Why it ended: it reached the longest time Pulse holds this kind of trade."
+        );
+        for reason in [
+            "trailing_stop", "hard_stop", "fixed_stop", "broker_stop", "signal_decay", "max_hold", "profit_target",
+            "closed_between_runs", "reconcile", "manual",
+        ] {
+            f.exit_reason = Some(reason.into());
+            assert_told_as_a_short(&explain(&f));
+        }
+        f.exit_reason = None;
+        f.exit_sales = 2;
+        assert_eq!(
+            explain(&f).now.unwrap(),
+            "Sold short on 2026-10-09 at $19.63; closed on 2026-10-16, bought back in 2 parts at an average of $19.45. It made 0.9%."
+        );
+        f.exit_price = None;
+        assert_eq!(
+            explain(&f).now.unwrap(),
+            "Sold short on 2026-10-09 at $19.63; closed on 2026-10-16. It made 0.9%.",
+            "no price, so no claim that it was bought back"
+        );
+    }
+
+    #[test]
+    fn an_open_short_is_told_as_a_short_in_every_line() {
+        for (trigger, profile) in [("news_surprise", "{}"), ("convergence", r#"{"source":"manual"}"#)] {
+            for ctx in ["", r#"{"atr_pct":5.0}"#] {
+                for (pct, half_closed, stop_price) in [(4.2, false, None), (-3.0, true, Some(101.0))] {
+                    let mut f = short(trigger, profile, ctx);
+                    f.current_pct = Some(pct);
+                    f.half_closed = half_closed;
+                    f.stop_price = stop_price;
+                    assert_told_as_a_short(&explain(&f));
+                }
+            }
+        }
+        let e = explain(&short("convergence", r#"{"source":"manual"}"#, ""));
+        assert_eq!(e.headline, "Sold short by you");
+        assert!(e.now.unwrap().starts_with("Sold short on 2026-10-01 at $100.00. The trade is up 4.2% since"));
+        assert!(e.plan.unwrap().starts_with("Pulse buys everything back if the price moves 10% against it from the sale price."));
     }
 
     #[test]
