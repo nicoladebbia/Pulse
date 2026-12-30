@@ -1,9 +1,9 @@
-//! Does the entity a trade is linked to really belong to the trade's ticker?
+//! Does the entity a ticker is linked to really belong to that ticker's company?
 //!
 //! `entity_tickers` is partly guessed: its weak rows match a name that merely contains a
 //! listed company's name, so "1864 Bancorp, Inc." was mapped to TBBK ("Bancorp, Inc.").
-//! Nothing here changes that table or what is traded. It only decides whether a trade may be
-//! described with the entity's name and news. In doubt the answer is no: the ticker alone is
+//! Nothing here changes that table or what is traded. It only decides whether a trade or a
+//! calendar entry may be described with the entity's name and news. In doubt the answer is no: the ticker alone is
 //! never wrong.
 
 use rusqlite::Connection;
@@ -115,11 +115,17 @@ pub fn short_name(name: &str) -> String {
 }
 
 /// The name as filed, without the SEC's brackets and state marker:
-/// "Rivian Automotive, Inc. / DE  (RIVN)" -> "Rivian Automotive, Inc.".
+/// "Rivian Automotive, Inc. / DE  (RIVN)" -> "Rivian Automotive, Inc.". The marker is written
+/// with either slash ("\DE\"); the "/S" of a Danish "A/S" is part of the name.
 pub fn plain_name(name: &str) -> String {
-    let base = name.split('(').next().unwrap_or(name).trim().trim_end_matches('/').trim_end();
-    match base.rsplit_once('/') {
-        Some((head, tail)) if tail.trim().len() <= 3 && !head.trim().is_empty() => head.trim().to_string(),
+    let slash = ['/', '\\'];
+    let base = name.split('(').next().unwrap_or(name).trim().trim_end_matches(slash).trim_end();
+    match base.rsplit_once(slash) {
+        Some((head, tail))
+            if tail.trim().len() <= 3 && !head.trim().is_empty() && !head.to_uppercase().ends_with(" A") =>
+        {
+            head.trim().to_string()
+        }
         _ => base.to_string(),
     }
 }
@@ -132,6 +138,8 @@ pub fn same_name(a: &str, b: &str) -> bool {
 
 /// A name in `entities` that carries its own ticker or CIK.
 struct Filed {
+    id: i64,
+    name: String,
     words: Vec<String>,
     tickers: Vec<String>,
     cik: Option<String>,
@@ -143,6 +151,15 @@ struct Known {
     confidence: HashMap<i64, f64>,
     ciks: Vec<String>,
     sec_names: Vec<Vec<String>>,
+    /// Every name linked to the ticker, guesses included, with its entity.
+    linked: Vec<(i64, String)>,
+}
+
+impl Filed {
+    /// It carries this ticker, or the CIK the ticker is registered under.
+    fn is_from(&self, ticker: &str, known: &Known) -> bool {
+        self.tickers.iter().any(|t| t == ticker) || self.cik.as_ref().is_some_and(|c| known.ciks.contains(c))
+    }
 }
 
 /// Answers for one batch of trades; what it reads is kept for the next question.
@@ -172,6 +189,42 @@ impl<'a> Companies<'a> {
         answer
     }
 
+    /// The name to show for `ticker`, without filing codes, or nothing when no name on file is
+    /// proven to be its company. Names as filed come before short ones ("Alphabet Inc." before
+    /// "Google"), and the latest on file first, since companies change their names. Of that name's
+    /// spellings, one that is not all capitals is used when there is one.
+    pub fn name_for(&mut self, ticker: &str) -> Option<String> {
+        let ticker = norm_ticker(ticker);
+        let conn = self.conn;
+        let known = self
+            .known
+            .entry(ticker.clone())
+            .or_insert_with(|| load_known(conn, &ticker).unwrap_or_default());
+        // The company's own filing is often not linked to its ticker, only lookalikes are.
+        let filed = self.filed.get_or_init(|| load_filed(conn).unwrap_or_default());
+        let mut names: Vec<(bool, i64, String)> = filed
+            .iter()
+            .filter(|f| f.is_from(&ticker, known))
+            .map(|f| (true, f.id, f.name.clone()))
+            .collect();
+        for (id, name) in &known.linked {
+            let from_sec = known.confidence.get(id).is_some_and(|c| *c >= SEC_NAME);
+            names.push((from_sec, *id, name.clone()));
+        }
+        names.sort_by_key(|(from_sec, id, _)| std::cmp::Reverse((*from_sec, *id)));
+        let mut proven = names.into_iter().filter_map(|(from_sec, id, name)| {
+            let plain = plain_name(&name);
+            let says_more = !plain.is_empty() && norm_ticker(&plain) != ticker;
+            (says_more && self.belongs(id, &name, &ticker)).then_some((from_sec, plain))
+        });
+        let (from_sec, best) = proven.next()?;
+        if best != best.to_uppercase() {
+            return Some(best);
+        }
+        let softer = proven.find(|(f, n)| *f == from_sec && *n != n.to_uppercase() && same_name(n, &best));
+        Some(softer.map_or(best, |(_, n)| n))
+    }
+
     /// `belongs` for a ticker already in its normal form, worked out from the start.
     fn prove(&mut self, id: i64, name: &str, ticker: &str) -> bool {
         if names_another_ticker(name, ticker) {
@@ -196,9 +249,7 @@ impl<'a> Companies<'a> {
             return false;
         }
         let filed = self.filed.get_or_init(|| load_filed(conn).unwrap_or_default());
-        let own = filed.iter().filter(|f| {
-            f.tickers.iter().any(|t| t == ticker) || f.cik.as_ref().is_some_and(|c| known.ciks.contains(c))
-        });
+        let own = filed.iter().filter(|f| f.is_from(ticker, known));
         let names: Vec<&Vec<String>> = own.map(|f| &f.words).chain(&known.sec_names).collect();
         if names.contains(&&words) {
             return true;
@@ -219,21 +270,23 @@ fn load_known(conn: &Connection, ticker: &str) -> rusqlite::Result<Known> {
     let mut known = Known::default();
     while let Some(r) = rows.next()? {
         let confidence = r.get::<_, Option<f64>>(1)?.unwrap_or(0.0);
-        known.confidence.insert(r.get(0)?, confidence);
+        let (id, name): (i64, String) = (r.get(0)?, r.get(3)?);
+        known.confidence.insert(id, confidence);
         known.ciks.extend(r.get::<_, Option<String>>(2)?.as_deref().and_then(bare_cik));
         if confidence >= SEC_NAME {
-            known.sec_names.push(name_words(&r.get::<_, String>(3)?));
+            known.sec_names.push(name_words(&name));
         }
+        known.linked.push((id, name));
     }
     Ok(known)
 }
 
 fn load_filed(conn: &Connection) -> rusqlite::Result<Vec<Filed>> {
-    let mut stmt = conn.prepare("SELECT name FROM entities WHERE name LIKE '%(%'")?;
-    let names = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut stmt = conn.prepare("SELECT id, name FROM entities WHERE name LIKE '%(%'")?;
+    let names = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
     let mut out = vec![];
-    for name in names {
-        let name = name?;
+    for row in names {
+        let (id, name) = row?;
         // Only the SEC's own form is evidence: an AI-written "Some Fund LLC (WY)" is not.
         let tickers: Vec<String> = brackets(&name)
             .into_iter()
@@ -242,7 +295,7 @@ fn load_filed(conn: &Connection) -> rusqlite::Result<Vec<Filed>> {
             .collect();
         let cik = cik_in(&name);
         if !tickers.is_empty() || cik.is_some() {
-            out.push(Filed { words: name_words(&name), tickers, cik });
+            out.push(Filed { id, words: name_words(&name), name, tickers, cik });
         }
     }
     Ok(out)
@@ -356,6 +409,10 @@ mod tests {
         assert_eq!(short_name("DEERE & CO"), "DEERE");
         assert_eq!(short_name("Trust Co"), "Trust", "never cut to nothing");
         assert_eq!(plain_name("Rivian Automotive, Inc. / DE  (RIVN)"), "Rivian Automotive, Inc.");
+        assert_eq!(plain_name("RUSH ENTERPRISES INC \\TX\\  (RUSHA)"), "RUSH ENTERPRISES INC");
+        assert_eq!(plain_name("California BanCorp \\ CA  (BCAL)"), "California BanCorp");
+        assert_eq!(plain_name("DATA I/O CORP  (DAIO)"), "DATA I/O CORP");
+        assert_eq!(plain_name("BAVARIAN NORDIC A/S"), "BAVARIAN NORDIC A/S");
         assert_eq!(plain_name("Accenture plc  (ACN)  (CIK 0001467373)"), "Accenture plc");
     }
 
@@ -378,9 +435,64 @@ mod tests {
     }
 
     #[test]
+    fn the_name_shown_is_the_companys_own_not_a_lookalikes() {
+        let lookalikes = [
+            (1, "1864 Bancorp, Inc."),
+            (2, "1864 Bancorp, Inc.  (CIK 0002126696)"),
+            (3, "FB Bancorp, Inc. /MD/  (FBLA)"),
+        ];
+        let links = [(1, "TBBK", "1295401", 0.6), (2, "TBBK", "1295401", 0.6), (3, "TBBK", "1295401", 0.6)];
+        assert_eq!(Companies::new(&db(&lookalikes, &links)).name_for("TBBK"), None, "only guesses");
+        let mut all = lookalikes.to_vec();
+        all.push((4, "Bancorp, Inc.  (TBBK)  (CIK 0001295401)"));
+        let conn = db(&all, &links);
+        assert_eq!(Companies::new(&conn).name_for("tbbk").as_deref(), Some("Bancorp, Inc."), "on file but not linked");
+    }
+
+    #[test]
+    fn the_name_shown_is_the_filed_and_latest_one_without_codes() {
+        let conn = db(
+            &[
+                (1, "Chase"),
+                (2, "JPMorgan"),
+                (3, "JPMORGAN CHASE & CO  (JPM, AMJB, JPM-PC)"),
+                (4, "UNITED COMMUNITY BANKS INC  (CIK 0000857855)"),
+                (5, "EXXON MOBIL CORP  (XOM)  (CIK 0000034088)"),
+                (6, "ExxonMobil Holdings Corp  (XOM)"),
+                (7, "Old Name, Inc.  (NEWN)"),
+                (8, "NEW NAME INC  (NEWN)"),
+                (9, "Palantir Technologies Inc.  (PLTR)"),
+                (10, "PALANTIR TECHNOLOGIES INC.  (PLTR)"),
+                (11, "AMD"),
+                (12, "BERKSHIRE HATHAWAY INC  (BRK-A, BRK-B)"),
+                (13, "Boeing"),
+            ],
+            &[
+                (1, "JPM", "19617", 0.6),
+                (2, "JPM", "", 0.9),
+                (4, "UCB", "857855", 0.95),
+                (11, "AMD", "", 0.9),
+                (13, "BA", "", 0.9),
+            ],
+        );
+        let mut c = Companies::new(&conn);
+        let mut name = |t: &str| c.name_for(t);
+        assert_eq!(name("JPM").as_deref(), Some("JPMORGAN CHASE & CO"));
+        assert_eq!(name("UCB").as_deref(), Some("UNITED COMMUNITY BANKS INC"));
+        assert_eq!(name("XOM").as_deref(), Some("ExxonMobil Holdings Corp"));
+        assert_eq!(name("NEWN").as_deref(), Some("NEW NAME INC"), "the old name is not kept for its spelling");
+        assert_eq!(name("PLTR").as_deref(), Some("Palantir Technologies Inc."));
+        assert_eq!(name("AMD"), None, "the ticker again says nothing");
+        assert_eq!(name("BRK.B").as_deref(), Some("BERKSHIRE HATHAWAY INC"));
+        assert_eq!(name("BA").as_deref(), Some("Boeing"));
+        assert_eq!(name("ZZZZ"), None);
+    }
+
+    #[test]
     fn no_tables_means_no_proof_not_an_error() {
         let conn = Connection::open_in_memory().unwrap();
         assert!(!Companies::new(&conn).belongs(1, "Gartner", "IT"));
+        assert_eq!(Companies::new(&conn).name_for("IT"), None);
     }
 
     #[test]
