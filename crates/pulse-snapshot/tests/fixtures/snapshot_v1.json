@@ -115,9 +115,9 @@
     },
     {
       "explanation": {
-        "headline": "Bought by you",
-        "now": "Bought on 2026-10-02 at $100.00. It is up 7.7% since, so the reasons are playing out so far.",
-        "plan": "Pulse sells (buys back) if the price moves 10% against it from the sale price. It closes half the position once it is up at least 10% and the gain reaches 3× the stock’s normal daily swing. After 5 trading days it can also sell early if the signals behind the buy fade. It never holds longer than 60 trading days. A safety order at the broker is set at $270.00 right now.",
+        "headline": "Sold short by you",
+        "now": "Sold short on 2026-10-02 at $100.00. The trade is up 7.7% since, so the reasons are playing out so far.",
+        "plan": "Pulse buys everything back if the price moves 10% against it from the sale price. It closes half the position once it is up at least 10% and the gain reaches 3× the stock’s normal daily swing. After 5 trading days it can also buy back early if the signals behind the short sale fade. It never holds longer than 60 trading days. A safety order at the broker is set at $270.00 right now.",
         "size": null,
         "why": "You placed this short sale yourself. Pulse did not pick it."
       },

@@ -199,9 +199,11 @@ enum Debug {
     }
 }
 
-/// "Why Pulse bought this" under a position or closed trade: tap to read the plain-language account.
+/// "Why Pulse bought this" (or sold it short) under a position or closed trade: tap to read the plain-language account.
 struct ExplanationToggle: View {
     let explanation: Snapshot.Explanation
+    /// A short is sold first and bought back later, so its headings say so.
+    let isShort: Bool
     @Binding var expanded: Bool
 
     var body: some View {
@@ -213,20 +215,20 @@ struct ExplanationToggle: View {
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.bold))
                         .rotationEffect(.degrees(expanded ? 90 : 0))
-                    Text("\(explanation.headline) — why Pulse bought this").font(.caption.weight(.medium))
+                    Text("\(explanation.headline) — why Pulse \(isShort ? "sold this short" : "bought this")").font(.caption.weight(.medium))
                     Spacer(minLength: 0)
                 }
                 .foregroundStyle(Theme.blue)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Why Pulse bought this: \(explanation.headline)")
+            .accessibilityLabel("Why Pulse \(isShort ? "sold this short" : "bought this"): \(explanation.headline)")
             .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {
-                    section("Why Pulse bought it", explanation.why)
+                    section(isShort ? "Why Pulse sold it short" : "Why Pulse bought it", explanation.why)
                     section("How much, and why", explanation.size)
-                    section("When it will sell", explanation.plan)
+                    section(isShort ? "When it will buy it back" : "When it will sell", explanation.plan)
                     section("How it is going", explanation.now)
                 }
                 .padding(12)

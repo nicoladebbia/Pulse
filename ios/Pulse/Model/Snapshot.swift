@@ -38,7 +38,7 @@ struct Snapshot: Codable, Sendable, Equatable {
         let unrealizedPlPct: Double?
         let stopPrice: Double?
         let industry: String?
-        /// Why Pulse bought it, in plain words. Nil for a position Pulse has no trade for.
+        /// Why Pulse bought it (or sold it short), in plain words. Nil for a position Pulse has no trade for.
         let explanation: Explanation?
         var id: String {
             symbol
@@ -81,7 +81,7 @@ struct Snapshot: Codable, Sendable, Equatable {
 
     /// Plain-language account of a trade, written by the Mac from what the trade stored.
     struct Explanation: Codable, Sendable, Equatable {
-        /// A few words: what kind of buy this was.
+        /// A few words: what kind of trade this was.
         let headline: String
         let why: String
         let size: String?
