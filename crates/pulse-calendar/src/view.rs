@@ -3,6 +3,7 @@
 //! plus the macro dates above, each flagged with whether the account holds the
 //! stock and whether it is inside the earnings blackout.
 
+use crate::company::Companies;
 use crate::{MacroEvent, in_earnings_blackout, macro_events};
 use chrono::NaiveDate;
 use rusqlite::Connection;
@@ -18,6 +19,7 @@ pub const SIGNAL_SCORE: f64 = 0.2;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EarningsEvent {
     pub ticker: String,
+    /// Only a name proven to be this ticker's company (`Companies::name_for`).
     pub name: Option<String>,
     pub date: String,
     /// `bmo` before the open, `amc` after the close, `dmh` during hours.
@@ -54,15 +56,6 @@ pub struct CalendarData {
     pub held_in_blackout: Vec<String>,
 }
 
-fn names(conn: &Connection) -> rusqlite::Result<HashMap<String, String>> {
-    let mut stmt = conn.prepare(
-        "SELECT UPPER(t.ticker), MIN(e.name) FROM entity_tickers t
-         JOIN entities e ON e.id = t.entity_id WHERE t.is_public = 1 GROUP BY UPPER(t.ticker)",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    rows.collect()
-}
-
 fn held(conn: &Connection) -> rusqlite::Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT UPPER(ticker) FROM paper_trades WHERE status = 'open'")?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -92,7 +85,6 @@ pub fn build_calendar(conn: &Connection, today: NaiveDate, days: i64) -> Result<
     let days = days.clamp(1, MAX_DAYS);
     let from = today - chrono::Duration::days(LOOKBACK_DAYS);
     let to = today + chrono::Duration::days(days);
-    let names = names(conn).map_err(|e| e.to_string())?;
     let held = held(conn).map_err(|e| e.to_string())?;
     let scores = scores(conn, today).map_err(|e| e.to_string())?;
 
@@ -114,13 +106,14 @@ pub fn build_calendar(conn: &Connection, today: NaiveDate, days: i64) -> Result<
         })
         .map_err(|e| e.to_string())?;
 
+    let mut companies = Companies::new(conn);
     let mut earnings = Vec::new();
     for row in rows {
         let (ticker, date, hour, eps, revenue) = row.map_err(|e| e.to_string())?;
         let Ok(report_date) = date.parse::<NaiveDate>() else { continue };
         let key = ticker.to_uppercase();
         earnings.push(EarningsEvent {
-            name: names.get(&key).cloned(),
+            name: companies.name_for(&key),
             held: held.contains(&key),
             blackout: in_earnings_blackout(report_date, today),
             signal_score: scores.get(&key).copied(),
@@ -187,7 +180,8 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT NOT NULL);
-             CREATE TABLE entity_tickers (entity_id INTEGER, ticker TEXT NOT NULL, is_public INTEGER DEFAULT 1);
+             CREATE TABLE entity_tickers (entity_id INTEGER, ticker TEXT NOT NULL, is_public INTEGER DEFAULT 1,
+               cik TEXT, confidence REAL DEFAULT 1.0);
              CREATE TABLE paper_trades (ticker TEXT NOT NULL, status TEXT NOT NULL);
              CREATE TABLE cross_signals (entity_id INTEGER, ticker TEXT, compound_score REAL, computed_at TEXT);
              CREATE TABLE earnings_calendar (
@@ -214,6 +208,22 @@ mod tests {
         assert_eq!(cal.earnings[0].days_until, -2);
         assert_eq!(cal.earnings[1].name.as_deref(), Some("Apple Inc"));
         assert!(cal.has_earnings_data);
+    }
+
+    #[test]
+    fn a_company_is_named_only_with_proof_and_without_filing_codes() {
+        let conn = setup();
+        conn.execute_batch(
+            "INSERT INTO entities (id, name) VALUES (3, '1864 Bancorp, Inc.'), (4, 'UNITED COMMUNITY BANKS INC  (CIK 0000857855)');
+             INSERT INTO entity_tickers (entity_id, ticker, cik, confidence) VALUES
+               (3, 'TBBK', '1295401', 0.6), (4, 'UCB', '857855', 0.95);
+             INSERT INTO earnings_calendar (ticker, report_date) VALUES ('TBBK', '2026-10-15'), ('UCB', '2026-10-15');",
+        )
+        .unwrap();
+        let cal = build_calendar(&conn, d("2026-10-11"), 30).unwrap();
+        let name = |t: &str| cal.earnings.iter().find(|e| e.ticker == t).unwrap().name.clone();
+        assert_eq!(name("TBBK"), None, "another bank's name is worse than none");
+        assert_eq!(name("UCB").as_deref(), Some("UNITED COMMUNITY BANKS INC"));
     }
 
     #[test]

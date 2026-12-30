@@ -8,13 +8,14 @@
 //! change (a removed or retyped field), which the phone shows as "update the
 //! app". `tests/fixtures/snapshot_v1.json` is decoded by both sides' tests.
 
-pub mod company;
 pub mod explain;
 pub mod ledger;
 pub mod line_up;
 pub mod live;
 pub mod risk;
 pub mod whole_trade;
+
+pub use pulse_calendar::company;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use pulse_calendar::view::{CalendarData, SIGNAL_SCORE, build_calendar};

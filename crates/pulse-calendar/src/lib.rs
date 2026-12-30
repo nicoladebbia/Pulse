@@ -8,6 +8,7 @@
 //! bls.gov/schedule/news_release/{cpi,ppi,empsit}.htm. A test fails when the
 //! table runs within 90 days of its end, which is the reminder to extend it.
 
+pub mod company;
 pub mod view;
 
 use chrono::{Datelike, NaiveDate, Weekday};

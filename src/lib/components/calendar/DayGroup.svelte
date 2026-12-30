@@ -42,7 +42,7 @@
 			<li class="flex items-center gap-3 px-4 py-2 min-w-0">
 				<span class="font-mono font-semibold text-sm text-text w-16 shrink-0">{e.ticker}</span>
 				<div class="min-w-0 flex-1">
-					<div class="text-sm text-text-secondary truncate">{e.name ?? ''}</div>
+					{#if e.name}<div class="text-sm text-text-secondary truncate">{e.name}</div>{/if}
 					{#if e.held || e.blackout || (e.signal_score ?? 0) >= 0.2}
 					<span class="flex flex-wrap items-center gap-1.5 mt-1">
 					{#if e.held}
