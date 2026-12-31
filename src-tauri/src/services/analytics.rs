@@ -470,7 +470,7 @@ pub fn get_or_generate_journal(conn: &Connection, trade_id: i64) -> Result<Trade
     let trade = conn.query_row(
         "SELECT pt.ticker, pt.entry_date, pt.exit_date, pt.entry_price, pt.exit_price,
                 pt.position_size, pt.pnl_pct, pt.pnl, pt.signal_profile, pt.status,
-                pt.confidence, e.name, pt.entity_id, pt.exit_reason
+                pt.confidence, e.name, pt.entity_id, pt.exit_reason, pt.entry_trigger
          FROM paper_trades pt
          LEFT JOIN entities e ON e.id = pt.entity_id
          WHERE pt.id = ?1",
@@ -490,11 +490,12 @@ pub fn get_or_generate_journal(conn: &Connection, trade_id: i64) -> Result<Trade
             row.get::<_, Option<String>>(11)?, // entity name
             row.get::<_, i64>(12)?,    // entity_id
             row.get::<_, Option<String>>(13)?, // exit_reason
+            row.get::<_, String>(14)?, // entry_trigger
         )),
     ).map_err(|e| e.to_string())?;
 
     let (ticker, entry_date, exit_date, entry_price, exit_price, position_size,
-         pnl_pct, pnl, signal_profile, status, _confidence, entity_name, _entity_id, exit_reason) = trade;
+         pnl_pct, pnl, signal_profile, status, _confidence, entity_name, _entity_id, exit_reason, entry_trigger) = trade;
 
     // Parse signal breakdown
     let signal_breakdown = parse_signal_breakdown(&signal_profile);
@@ -520,13 +521,14 @@ pub fn get_or_generate_journal(conn: &Connection, trade_id: i64) -> Result<Trade
         pnl,
         status: &status,
         exit_reason: exit_reason.as_deref(),
+        entry_trigger: &entry_trigger,
         signals: &signal_breakdown,
     };
 
     let journal = if let Some(w) = whole {
         generate_journal_text(&inputs(w.invested, Some(w.exit_price), w.sales, w.estimated))
     } else if let Some(existing) = existing {
-        existing
+        pulse_snapshot::explain::journal_as_shown(existing, &entry_trigger)
     } else {
         let generated = generate_journal_text(&inputs(position_size, exit_price, 0, false));
         // Store it
@@ -580,6 +582,8 @@ struct JournalInputs<'a> {
     /// The rule that closed the trade (migration 036). Absent on rows closed
     /// before it existed; the status wording is the fallback then.
     exit_reason: Option<&'a str>,
+    /// "convergence" or the kind of event that opened the trade.
+    entry_trigger: &'a str,
     signals: &'a [SignalEntry],
 }
 
@@ -598,6 +602,7 @@ fn generate_journal_text(t: &JournalInputs<'_>) -> String {
         pnl,
         status,
         exit_reason: recorded_reason,
+        entry_trigger,
         signals,
     } = *t;
     let mut parts = Vec::new();
@@ -610,7 +615,10 @@ fn generate_journal_text(t: &JournalInputs<'_>) -> String {
         sorted.into_iter().take(3).collect()
     };
 
-    let drivers = if top_signals.is_empty() {
+    let event = pulse_snapshot::explain::entry_event(entry_trigger);
+    let drivers = if let Some(event) = event {
+        event.to_string()
+    } else if top_signals.is_empty() {
         "convergence signals".to_string()
     } else {
         top_signals.iter()
@@ -682,7 +690,7 @@ fn generate_journal_text(t: &JournalInputs<'_>) -> String {
     }
 
     // Signal quality assessment
-    if !top_signals.is_empty() {
+    if event.is_none() && !top_signals.is_empty() {
         let strong: Vec<&&SignalEntry> = top_signals.iter().filter(|s| s.entry_value > 0.5).collect();
         if strong.len() >= 2 {
             parts.push("Multiple strong signals aligned on this trade.".to_string());
@@ -732,7 +740,7 @@ mod tests {
             entry_date: "2026-09-22", exit_date: Some("2026-09-29"),
             entry_price: 11.40, exit_price: Some(10.83), position_size: 3879.57,
             approx_size: false, exit_sales: 0,
-            pnl_pct: Some(-5.0), pnl: Some(-192.68), status, exit_reason, signals: &[],
+            pnl_pct: Some(-5.0), pnl: Some(-192.68), status, exit_reason, entry_trigger: "convergence", signals: &[],
         };
         let decay = super::generate_journal_text(&inputs("closed", Some("signal_decay (orig 0.36, pnl -5.6%)")));
         assert!(decay.contains("because signal decay triggered an exit"), "{decay}");
@@ -753,15 +761,16 @@ mod tests {
              CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, entity_id INTEGER, ticker TEXT, direction TEXT,
                  entry_price REAL, entry_date TEXT, exit_price REAL, exit_date TEXT, position_size REAL,
                  pnl REAL, pnl_pct REAL, signal_profile TEXT, status TEXT, confidence REAL,
-                 exit_reason TEXT, trade_journal TEXT, half_closed_at TEXT);
+                 exit_reason TEXT, trade_journal TEXT, half_closed_at TEXT,
+                 entry_trigger TEXT NOT NULL DEFAULT 'convergence');
              CREATE TABLE trade_events (id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id INTEGER, kind TEXT,
                  price REAL, qty REAL, detail TEXT);
              INSERT INTO entities VALUES (1, 'Accenture');
              INSERT INTO paper_trades VALUES (65, 1, 'ACN', 'long', 185.382179, '2026-09-12', 239.754, '2026-11-17',
                  116.99053282446981, 2142.0843474742424, 22.54092451980171, '{}', 'stopped_out', 0.5,
-                 'broker_stop (remainder after the stop sold)', 'Position size: $4752. Exited at $239.75.', '2026-10-12');
+                 'broker_stop (remainder after the stop sold)', 'Position size: $4752. Exited at $239.75.', '2026-10-12', 'convergence');
              INSERT INTO paper_trades VALUES (7, 1, 'ACN', 'long', 100, '2026-09-01', 110, '2026-09-10',
-                 1000, 100, 10, '{}', 'closed', 0.5, 'signal_decay', 'Kept as written.', NULL);
+                 1000, 100, 10, '{}', 'closed', 0.5, 'signal_decay', 'Kept as written.', NULL, 'convergence');
              INSERT INTO trade_events (trade_id, kind, price, qty) VALUES
                  (65, 'half_close', 213.349243, 25.631077558), (65, 'stop_sale', 241.02, 25.0),
                  (65, 'close', 239.754, 0.631077558), (7, 'close', 110, 10);",
@@ -776,6 +785,46 @@ mod tests {
         let stored: String = conn.query_row("SELECT trade_journal FROM paper_trades WHERE id = 65", [], |r| r.get(0)).unwrap();
         assert_eq!(stored, "Position size: $4752. Exited at $239.75.", "the text written at the close is left alone");
         assert_eq!(get_or_generate_journal(&conn, 7).unwrap().journal, "Kept as written.", "sold in one go");
+    }
+
+    #[test]
+    fn a_trade_opened_by_an_event_is_journaled_with_that_event() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::connection::run_migrations(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO entities (id, name, name_normalized, entity_type, first_seen, last_seen)
+             VALUES (1, 'Six Flags', 'six flags', 'company', '2026-09-01', '2026-09-01');
+             INSERT INTO paper_trades (id, entity_id, ticker, direction, entry_price, entry_date, position_size, confidence,
+                 signal_profile, status, pnl, pnl_pct, exit_price, exit_date, exit_reason, entry_trigger, trade_journal) VALUES
+             (1, 1, 'FUN', 'long', 11.17, '2026-12-08', 1776, 0.5, '{\"insider\":0.0}', 'stopped_out', -356, -20.1, 8.93,
+              '2026-12-15', 'broker_stop', 'insider_director_buy', 'Entered Six Flags driven by convergence signals. Position size: $1776.'),
+             (2, 1, 'FUN', 'long', 11.17, '2026-12-08', 1776, 0.5, '{\"news\":0.9}', 'closed', 10, 1, 11.3,
+              '2026-12-15', 'max_hold', 'news_surprise', NULL),
+             (3, 1, 'FUN', 'long', 11.17, '2026-06-08', 1776, 0.5, '{}', 'closed', 10, 1, 11.3,
+              '2026-06-15', 'signal_decay', 'convergence', 'Entered Six Flags driven by convergence signals. Position size: $1776.');",
+        )
+        .unwrap();
+        let stored = |id: i64| -> String {
+            conn.query_row("SELECT trade_journal FROM paper_trades WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        let before = stored(1);
+        assert_eq!(
+            get_or_generate_journal(&conn, 1).unwrap().journal,
+            "Entered Six Flags driven by an outside director buying its shares. Position size: $1776."
+        );
+        assert_eq!(stored(1), before, "the stored text is not rewritten");
+        let news = get_or_generate_journal(&conn, 2).unwrap().journal;
+        assert!(news.contains("driven by a sharp change in the tone of its news."), "{news}");
+        assert!(!news.contains("primary driver"), "{news}");
+        assert_eq!(get_or_generate_journal(&conn, 3).unwrap().journal, stored(3), "a convergence trade reads as before");
+
+        // The Journal page reads the same texts through the trade lists.
+        let shown = |status: &str, id: i64| {
+            let trades = crate::commands::trading::paper_trades_by_status(&conn, status).unwrap();
+            trades.into_iter().find(|t| t.id == id).unwrap().trade_journal.unwrap()
+        };
+        assert!(shown("stopped_out", 1).contains("driven by an outside director buying its shares."));
+        assert_eq!(shown("closed", 3), stored(3));
     }
 
     #[test]
