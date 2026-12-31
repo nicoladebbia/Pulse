@@ -648,8 +648,14 @@ pub fn generate_trade_journal(
     top_signals.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     top_signals.truncate(3);
 
+    let trigger: String = conn
+        .query_row("SELECT entry_trigger FROM paper_trades WHERE id = ?1", [trade_id], |r| r.get(0))
+        .unwrap_or_else(|_| "convergence".to_string());
+
     // Build narrative
-    let drivers = if top_signals.is_empty() {
+    let drivers = if let Some(event) = pulse_snapshot::explain::entry_event(&trigger) {
+        event.to_string()
+    } else if top_signals.is_empty() {
         "convergence signals".to_string()
     } else {
         top_signals.iter()
@@ -1085,6 +1091,40 @@ mod journal_reason_tests {
         assert_eq!(describe_exit("broker_stop (stop $41.00)"), "the broker stop order sold it");
         assert_eq!(describe_exit("manual"), "it closed (manual)");
         assert_eq!(describe_exit(""), "the position was closed");
+    }
+
+    #[test]
+    fn the_journal_names_the_event_that_opened_the_trade() {
+        use crate::event_signals::{INSIDER_CLUSTER, INSIDER_DIRECTOR, NEWS_SURPRISE};
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE entities (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, entity_id INTEGER, direction TEXT,
+                 signal_profile TEXT, entry_trigger TEXT NOT NULL DEFAULT 'convergence', trade_journal TEXT);",
+        )
+        .unwrap();
+        let journal = |trigger: &str, direction: &str, profile: &str| -> String {
+            conn.execute(
+                "INSERT INTO paper_trades (direction, signal_profile, entry_trigger) VALUES (?1, ?2, ?3)",
+                [direction, profile, trigger],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            super::generate_trade_journal(
+                &conn, id, "FUN", "2026-12-08T10:00:34", "2026-12-15", 11.17, 8.93, 1776.0, -20.1, -356.0, "broker_stop",
+            );
+            conn.query_row("SELECT trade_journal FROM paper_trades WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(
+            journal(INSIDER_DIRECTOR, "long", r#"{"insider":0.0}"#),
+            "Entered FUN long on 2026-12-08T10:00:34 at $11.17 driven by an outside director buying its shares. \
+             Position size: $1776. Exited after 7 days at $8.93 — -20.1% ($-356) because the broker stop order sold it."
+        );
+        let news = journal(NEWS_SURPRISE, "short", r#"{"insider":0.4}"#);
+        assert!(news.contains("FUN short on") && news.contains("driven by a sharp change in the tone of its news."), "{news}");
+        assert!(journal(INSIDER_CLUSTER, "long", "{}").contains("driven by several insiders buying"));
+        assert!(journal("convergence", "long", r#"{"insider":0.4}"#).contains("driven by insider (40%)."));
+        assert!(journal("convergence", "long", "{}").contains("driven by convergence signals."));
     }
 
     /// The trade explanations (`pulse_snapshot::explain`) quote the exit rules in words; they

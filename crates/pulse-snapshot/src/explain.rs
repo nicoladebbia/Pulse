@@ -65,6 +65,26 @@ pub fn rules_for(trigger: &str) -> Rules {
     }
 }
 
+/// The event behind an entry, worded to follow "driven by" in the closed-trade text.
+/// None for a convergence trade. True for a long and a short, and for one buyer or several.
+pub fn entry_event(trigger: &str) -> Option<&'static str> {
+    match trigger {
+        "insider_director_buy" => Some("an outside director buying its shares"),
+        "news_surprise" => Some("a sharp change in the tone of its news"),
+        "insider_cluster" => Some("several insiders buying its shares around the same time"),
+        _ => None,
+    }
+}
+
+/// A stored closed-trade text as it should read. Texts written before the event was named
+/// blame "convergence signals" for every event trade; the stored row is left as it is.
+pub fn journal_as_shown(text: String, trigger: &str) -> String {
+    match entry_event(trigger) {
+        Some(event) => text.replacen("driven by convergence signals", &format!("driven by {event}"), 1),
+        None => text,
+    }
+}
+
 /// What the explanation is built from: one `paper_trades` row.
 #[derive(Debug, Clone, Default)]
 pub struct TradeFacts {

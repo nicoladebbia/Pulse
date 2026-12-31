@@ -53,13 +53,21 @@ pub fn get_trade_explanations(
 #[tauri::command]
 pub fn get_paper_trades(db: State<'_, DbState>, status: Option<String>) -> Result<Vec<PaperTrade>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
-    let status = status.as_deref().unwrap_or("open");
+    paper_trades_by_status(&conn, status.as_deref().unwrap_or("open"))
+}
 
+/// The closed-trade text in column `journal`, naming the event in column `trigger` if one opened the trade.
+fn shown_journal(row: &rusqlite::Row, journal: usize, trigger: usize) -> rusqlite::Result<Option<String>> {
+    let trigger: String = row.get(trigger)?;
+    Ok(row.get::<_, Option<String>>(journal)?.map(|text| pulse_snapshot::explain::journal_as_shown(text, &trigger)))
+}
+
+pub(crate) fn paper_trades_by_status(conn: &rusqlite::Connection, status: &str) -> Result<Vec<PaperTrade>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id, entity_id, ticker, direction, entry_price, entry_date,
                     exit_price, exit_date, position_size, confidence,
-                    signal_profile, status, pnl, pnl_pct, trade_journal
+                    signal_profile, status, pnl, pnl_pct, trade_journal, entry_trigger
              FROM paper_trades WHERE status = ?1
              ORDER BY entry_date DESC LIMIT 50"
         )
@@ -82,7 +90,7 @@ pub fn get_paper_trades(db: State<'_, DbState>, status: Option<String>) -> Resul
                 status: row.get(11)?,
                 pnl: row.get(12)?,
                 pnl_pct: row.get(13)?,
-                trade_journal: row.get(14)?,
+                trade_journal: shown_journal(row, 14, 15)?,
                 ..Default::default()
             })
         })
@@ -895,7 +903,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
                     signal_profile, status, pnl, pnl_pct, trade_journal,
                     created_at, alpaca_order_id, high_water_mark, trailing_stop,
                     original_compound_score, scale_in_count, half_closed_at,
-                    CASE WHEN stop_order_id IS NOT NULL THEN broker_stop_price END, exit_reason
+                    CASE WHEN stop_order_id IS NOT NULL THEN broker_stop_price END, exit_reason, entry_trigger
              FROM paper_trades WHERE id = ?1",
             [trade_id],
             |row| {
@@ -915,7 +923,7 @@ pub fn get_trade_detail(db: State<'_, DbState>, trade_id: i64) -> Result<TradeDe
                         status: row.get(11)?,
                         pnl: row.get(12)?,
                         pnl_pct: row.get(13)?,
-                        trade_journal: row.get(14)?,
+                        trade_journal: shown_journal(row, 14, 24)?,
                         broker_stop_price: row.get(22)?,
                         exit_reason: row.get(23)?,
                     },
