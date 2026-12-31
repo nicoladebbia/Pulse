@@ -1,4 +1,4 @@
-use super::{cutoff, disbelief, figures, verdict, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
+use super::{cutoff, direction, disbelief, figures, verdict, SummarizedStory, AnalysisResult, Connection, RelevanceScore, TrendDetection};
 use crate::sources::RawArticle;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -456,7 +456,8 @@ fn summary_request(article: &RawArticle, now: chrono::DateTime<chrono::FixedOffs
 /// Asks for a summary and, once, asks again: after an error, an answer that does
 /// not parse, one whose text stops mid-sentence, one with an age or figure the
 /// source text does not give, one that calls its own news made up, or one whose
-/// headline says that the story does not matter instead of what happened. An answer is
+/// headline says that the story does not matter instead of what happened, or that a
+/// price shot up when the source says it fell or stood still. An answer is
 /// never lost to a failed second try; what is still cut then ends at its last full
 /// sentence, and a verdict still in the headline is taken out.
 async fn summarize_twice(
@@ -486,6 +487,9 @@ async fn summarize_twice(
             if let Some(judged) = verdict::found(story) {
                 msg.push_str(&verdict::ask_again_note(judged));
             }
+            if let Some(wrong) = direction::found(story) {
+                msg.push_str(&direction::ask_again_note(&wrong));
+            }
         }
         let answer = ask(attempt, msg).await.and_then(|text| Ok(parse_summary(&text)?));
         let story = match answer {
@@ -510,11 +514,15 @@ async fn summarize_twice(
         if let Some(judged) = judged {
             tracing::warn!("Headline of '{}' judges the story instead of telling it: '{}' (attempt {})", article.title, judged, attempt + 1);
         }
-        let clean = cut.is_empty() && unsupported.is_empty() && doubts.is_empty() && judged.is_none();
+        let wrong_way = direction::found(&story);
+        if let Some(wrong) = &wrong_way {
+            tracing::warn!("Headline of '{}' says '{}' but its source says '{}' (attempt {})", article.title, wrong.surge, wrong.source, attempt + 1);
+        }
+        let clean = cut.is_empty() && unsupported.is_empty() && doubts.is_empty() && judged.is_none() && wrong_way.is_none();
         flawed = Some(match flawed {
             Some(first) => {
                 let headlines = [first.headline.clone(), story.headline.clone()];
-                with_a_telling_headline(better_of(first, story), headlines)
+                with_a_sound_headline(better_of(first, story), headlines)
             }
             None => story,
         });
@@ -529,10 +537,12 @@ async fn summarize_twice(
     }
 }
 
-/// When the kept answer's headline is a verdict on the story, the other answer's takes
-/// its place, unless that is one too or adds a doubt or a figure of its own.
-fn with_a_telling_headline(kept: SummarizedStory, headlines: [String; 2]) -> SummarizedStory {
-    if verdict::found(&kept).is_none() {
+/// When the kept answer's headline is a verdict on the story or tells of a surge its
+/// source denies, the other answer's takes its place, unless that is either of these
+/// too or adds a doubt or a figure of its own.
+fn with_a_sound_headline(kept: SummarizedStory, headlines: [String; 2]) -> SummarizedStory {
+    let sound = |s: &SummarizedStory| verdict::found(s).is_none() && direction::found(s).is_none();
+    if sound(&kept) {
         return kept;
     }
     let (doubts, figures) = (disbelief::doubts(&kept).len(), figures::unsupported(&kept).len());
@@ -541,7 +551,7 @@ fn with_a_telling_headline(kept: SummarizedStory, headlines: [String; 2]) -> Sum
             continue;
         }
         let swapped = SummarizedStory { headline, ..kept.clone() };
-        if verdict::found(&swapped).is_none()
+        if sound(&swapped)
             && disbelief::doubts(&swapped).len() <= doubts
             && figures::unsupported(&swapped).len() <= figures
         {
@@ -554,10 +564,11 @@ fn with_a_telling_headline(kept: SummarizedStory, headlines: [String; 2]) -> Sum
 /// Of two answers for one story, the better one. The one that doubts its source in
 /// fewer fields wins, even when it is shorter or was cut (but not when it lost a
 /// section), and keeps its own scores: the other's rated a fake. Otherwise, when the first was cut: the one
-/// with fewer cut fields, then fewer unsupported figures, then a headline that is not
-/// a verdict, then more text kept. When only its figures or its headline were wrong:
-/// the one with fewer such figures (a wrong figure is worse than a verdict, which
-/// `verdict::mend` can take out), then the telling headline, else the first; a
+/// with fewer cut fields, then fewer unsupported figures, then a headline without a
+/// surge its source denies, then one that is not a verdict, then more text kept. When
+/// only its figures or its headline were wrong: the one with fewer such figures, then
+/// without such a surge (both are worse than a verdict, which `verdict::mend` can take
+/// out), then the telling headline, else the first; a
 /// second answer that is cut, or lost a section or most of its summary, never wins,
 /// and the first answer's scores stay, since the second was asked to correct the
 /// text, not to rate the story again.
@@ -588,11 +599,11 @@ fn better_of(first: SummarizedStory, second: SummarizedStory) -> SummarizedStory
     }
     let rank = |s: &SummarizedStory, cut: usize| {
         let figures = figures::unsupported(s).len();
-        let judged = verdict::found(s).is_some();
+        let headline = (direction::found(s).is_some(), verdict::found(s).is_some());
         if cut_a == 0 {
-            return (0, figures, judged, std::cmp::Reverse(0));
+            return (0, figures, headline, std::cmp::Reverse(0));
         }
-        (cut, figures, judged, std::cmp::Reverse(s.summary.len() + s.why_it_matters.len() + s.what_to_watch.len()))
+        (cut, figures, headline, std::cmp::Reverse(s.summary.len() + s.why_it_matters.len() + s.what_to_watch.len()))
     };
     if rank(&b, cut_b) < rank(&a, cut_a) { b } else { a }
 }
@@ -2050,6 +2061,69 @@ mod tests {
         for note in ["mid-sentence in: summary.", "entirely fabricated", "'Irrelevant Obituary'"] {
             assert!(sent[1].contains(note), "{}", sent[1]);
         }
+    }
+
+    /// Runs `summarize_twice` on story 122580, whose spread closed "poco mosso".
+    async fn spread_from(answers: &[Option<String>]) -> (SummarizedStory, Vec<String>) {
+        let article: RawArticle = serde_json::from_value(serde_json::json!({
+            "title": "Lo spread tra Btp e Bund chiude sopra i 107 punti", "url": "u", "source_name": "ANSA Economia",
+            "source_url": "s", "published_at": null, "sector": "italy", "feed_id": "f", "language": "it",
+            "content_snippet": "Lo spread tra Btp e Bund chiude sopra i 107 punti, archiviando la giornata poco mosso.",
+        })).expect("article");
+        let sent = std::sync::Mutex::new(Vec::new());
+        let story = summarize_twice(&article, "Summarize.", async |attempt, msg: String| {
+            sent.lock().unwrap().push(msg);
+            answers[attempt].clone().ok_or_else(|| anyhow::anyhow!("no reply"))
+        })
+        .await;
+        (story.unwrap(), sent.into_inner().unwrap())
+    }
+
+    const SURGES: &str = "BTP-Bund Spread Surges Past 107 Points";
+    const CLOSES: &str = "BTP-Bund Spread Closes Little Changed Above 107 Points";
+    const SPREAD_BODY: &str = "The spread between Italian and German bonds closed above 107 points.";
+
+    #[tokio::test(start_paused = true)]
+    async fn a_surge_the_source_denies_is_asked_for_again_and_keeps_the_scores() {
+        let (story, sent) = spread_from(&[
+            Some(obituary(SURGES, "The spread widened sharply to 107 points.", 6)),
+            Some(obituary(CLOSES, SPREAD_BODY, 2)),
+        ]).await;
+        assert_eq!((story.headline.as_str(), story.summary.as_str()), (CLOSES, SPREAD_BODY));
+        assert_eq!(story.importance_score, 6);
+        assert!(sent[1].contains("says 'Spread Surges', but the source says: 'Lo spread tra Btp e Bund chiude sopra i 107 punti, archiviando la giornata poco mosso'."), "{}", sent[1]);
+        assert_eq!(spread_from(&[Some(obituary(CLOSES, SPREAD_BODY, 6))]).await.1.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_denied_surge_never_costs_the_story_and_a_right_headline_is_kept() {
+        let first = obituary(SURGES, SPREAD_BODY, 6);
+        for (second, headline) in [
+            (None, SURGES),
+            (Some("not json".to_string()), SURGES),
+            (Some(first.clone()), SURGES),
+            // The other headline is a verdict, which gives way to the outlet's title.
+            (Some(obituary("No Tech Relevance", SPREAD_BODY, 6)), "Lo spread tra Btp e Bund chiude sopra i 107 punti"),
+            // It has a figure of its own.
+            (Some(obituary("BTP-Bund Spread Closes at 112 Points", SPREAD_BODY, 6)), SURGES),
+            // Its text loses (too short, cut, a wrong figure), its headline does not.
+            (Some(obituary(CLOSES, "It closed.", 6)), CLOSES),
+            (Some(obituary(CLOSES, "The spread closed above 107 points. The yield", 6)), CLOSES),
+            (Some(obituary(CLOSES, "The spread closed above 107 points, from 112 points before.", 6)), CLOSES),
+        ] {
+            let (story, _) = spread_from(&[Some(first.clone()), second]).await;
+            assert_eq!((story.headline.as_str(), story.summary.as_str()), (headline, SPREAD_BODY));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_denied_surge_on_a_cut_answer_gets_both_notes() {
+        let (story, sent) = spread_from(&[
+            Some(obituary(SURGES, "The spread closed above 107 points. The yield", 6)),
+            Some(obituary(CLOSES, SPREAD_BODY, 6)),
+        ]).await;
+        assert_eq!((story.headline.as_str(), story.summary.as_str()), (CLOSES, SPREAD_BODY));
+        assert!(sent[1].contains("mid-sentence in: summary.") && sent[1].contains("'Spread Surges'"), "{}", sent[1]);
     }
 
     #[tokio::test(start_paused = true)]
