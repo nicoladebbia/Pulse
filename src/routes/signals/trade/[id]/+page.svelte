@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { page } from '$app/stores';
 	import { isTauri } from '$lib/tauri/mock';
-	import { getTradeDetail, getTradeRationale, getWholeTrades } from '$lib/tauri/commands';
-	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, WholeTrade } from '$lib/tauri/types';
-	import { parseTradeReason } from '$lib/trade-reason';
+	import { getTradeDetail, getTradeRationale, getTradeExplanations, getWholeTrades } from '$lib/tauri/commands';
+	import type { TradeDetail, TradeSignalSnapshot, TradeRationale, TradeExplanation, WholeTrade } from '$lib/tauri/types';
+	import { parseTradeReason, journalText } from '$lib/trade-reason';
 	import { tradeMoney, moneyNote } from '$lib/whole-trade';
 	import { brokerStopBasis, brokerStopNote } from '$lib/broker-stop';
 
@@ -16,6 +16,8 @@
 	let rationaleLoading = $state(false);
 	let rationaleError = $state<string | null>(null);
 	let whole = $state<WholeTrade | undefined>(undefined);
+	// An event trade's own account: who bought how much, and how it was sized.
+	let explanation = $state<TradeExplanation | undefined>(undefined);
 
 	$effect(() => {
 		const id = tradeId;
@@ -31,6 +33,7 @@
 		rationale = null;
 		rationaleError = null;
 		whole = undefined;
+		explanation = undefined;
 		if (!isTauri()) { isLoading = false; return; }
 		if (!Number.isFinite(id)) {
 			error = 'Invalid trade id';
@@ -50,7 +53,13 @@
 				.then(w => { if (loadedId === id) whole = w[id]; })
 				.catch(() => {});
 		}
-		if (detail && parseTradeReason(detail.trade.signal_profile)?.kind === 'auto') {
+		const why = detail ? parseTradeReason(detail.trade.signal_profile) : null;
+		if (why?.kind === 'auto' && why.event) {
+			// No AI take here: it is written from the signal scores, which an event trade does not have.
+			getTradeExplanations({})
+				.then(all => { if (loadedId === id) explanation = all[id]; })
+				.catch(() => {});
+		} else if (why?.kind === 'auto') {
 			loadRationale(id, false);
 		}
 	}
@@ -188,7 +197,10 @@
 				{/if}
 			</div>
 			<p class="mt-3 text-xs text-text-secondary leading-relaxed">
-				{#if reason?.kind === 'auto'}
+				{#if reason?.kind === 'auto' && reason.event}
+					{t.direction === 'short' ? 'Sold short' : 'Bought'} automatically by one of Pulse’s trading runs
+					because {reason.event.because}.
+				{:else if reason?.kind === 'auto'}
 					Placed automatically by the daily fetcher pipeline (Phase 13.5).
 					{#if detail.entry_signals?.computed_at}
 						Convergence was computed on <span class="font-mono">{detail.entry_signals.computed_at.slice(0, 10)}</span>
@@ -209,7 +221,24 @@
 		</div>
 
 		<!-- Why this trade -->
-		{#if reason?.kind === 'auto'}
+		{#if reason?.kind === 'auto' && reason.event}
+			<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
+				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this trade</h2>
+				<p class="text-xs text-text-secondary leading-relaxed">
+					{explanation?.why ?? `Pulse acted because ${reason.event.because}.`}
+				</p>
+				<p class="mt-4 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
+					{#if reason.event.rule}Entry rule: {reason.event.rule}.{/if}
+					The signal convergence score played no part in this trade.
+				</p>
+			</div>
+			{#if explanation?.size}
+				<div class="mt-4 bg-bg-card border border-border rounded-xl p-5">
+					<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this amount</h2>
+					<p class="text-xs text-text-secondary leading-relaxed">{explanation.size}</p>
+				</div>
+			{/if}
+		{:else if reason?.kind === 'auto'}
 			{@const sz = detail.sizing}
 			{@const sizedAt = money.invested}
 			{@const sizingBase = sz.implied_sizing_base !== null && sz.tier_pct > 0 ? sizedAt / sz.tier_pct : null}
@@ -473,7 +502,7 @@
 					{/if}
 				</div>
 				{#if t.trade_journal}
-					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{t.trade_journal}</p>
+					<p class="text-xs text-text-secondary leading-relaxed bg-bg border border-border rounded-lg p-3">{journalText(t.trade_journal, t.signal_profile)}</p>
 				{/if}
 			</div>
 		{/if}

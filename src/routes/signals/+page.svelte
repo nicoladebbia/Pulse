@@ -24,7 +24,7 @@
 	import LearningReport from '$lib/components/signals/LearningReport.svelte';
 	import FreshnessPill from '$lib/components/shared/FreshnessPill.svelte';
 	import ResearchTab from '$lib/components/research/ResearchTab.svelte';
-	import { parseTradeReason, fmtReasonSignals } from '$lib/trade-reason';
+	import { parseTradeReason, entryReason, journalText } from '$lib/trade-reason';
 	import { tradeMoney, exitLabel, moneyNote } from '$lib/whole-trade';
 	import { splitCalibrationBatches } from '$lib/calibration';
 
@@ -142,7 +142,8 @@
 		for (const t of openTrades) {
 			if (aiRationales[t.id] || aiRationaleFailed[t.id] || aiRationalesInFlight.has(t.id)) continue;
 			const reason = parseTradeReason(t.signal_profile);
-			if (reason?.kind !== 'auto') continue;
+			// The AI take is written from the signal scores, which an event trade does not have.
+			if (reason?.kind !== 'auto' || reason.event) continue;
 			aiRationalesInFlight.add(t.id);
 			getTradeRationale(t.id).then(r => {
 				aiRationales = { ...aiRationales, [t.id]: r };
@@ -1268,20 +1269,20 @@
 								<div class="mt-1.5 text-[11px] text-text-muted">
 									<span>Opened {dbTrade.entry_date.slice(0, 10)}</span>
 									{#if reason?.kind === 'auto'}
-										<span> &middot; auto-buy on signal convergence: <span class="font-mono text-text-secondary">{fmtReasonSignals(reason.signals)}</span></span>
+										<span> &middot; {dbTrade.direction === 'short' ? 'auto-short' : 'auto-buy'} <span class="text-text-secondary">{entryReason(reason)}</span></span>
 									{:else if reason?.kind === 'manual'}
 										<span> &middot; manual trade</span>
 									{:else if reason?.kind === 'reconciled'}
 										<span> &middot; imported from Alpaca</span>
 									{/if}
 								</div>
-								{#if reason?.kind === 'auto' && aiRationales[dbTrade.id]}
+								{#if reason?.kind === 'auto' && !reason.event && aiRationales[dbTrade.id]}
 									<p class="mt-1 text-[11px] text-indigo-300/90 leading-relaxed">
 										<span class="text-indigo-400/70 font-medium">AI take:</span> {bullThesisSentence(aiRationales[dbTrade.id].text)}
 										<span class="text-text-muted"> (unproven strategy, paper-only — not investment advice)</span>
 									</p>
 								{/if}
-								{#if reason?.kind === 'auto' && reason.stories.length > 0}
+								{#if reason?.kind === 'auto' && !reason.event && reason.stories.length > 0}
 									<ul class="mt-1 space-y-0.5">
 										{#each reason.stories as story}
 											<li class="text-[11px] text-text-secondary truncate">
@@ -1339,7 +1340,7 @@
 											'bg-zinc-500/15 text-zinc-400'
 										}">{trade.status}</span>
 										{#if reason?.kind === 'auto'}
-											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400" title="Opened automatically on signal convergence: {fmtReasonSignals(reason.signals)}">auto</span>
+											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-indigo-500/15 text-indigo-400" title="Opened automatically {entryReason(reason)}">auto</span>
 										{:else if reason?.kind === 'manual'}
 											<span class="text-[10px] px-1.5 py-0.5 rounded font-medium bg-zinc-500/15 text-zinc-400">manual</span>
 										{:else if reason?.kind === 'reconciled'}
@@ -1379,7 +1380,7 @@
 								<div class="px-4 pb-3 pt-1">
 									{#if tradeJournals[trade.id]}
 										<div class="bg-bg border border-border rounded-lg p-3">
-											<p class="text-xs text-text-secondary leading-relaxed">{tradeJournals[trade.id].journal}</p>
+											<p class="text-xs text-text-secondary leading-relaxed">{journalText(tradeJournals[trade.id].journal, trade.signal_profile)}</p>
 										</div>
 									{/if}
 									{#if explanations[trade.id]}
