@@ -1164,7 +1164,9 @@ fn rationale_request(f: &TradeFacts) -> RationaleRequest {
         let s = signals.iter().map(|(k, v)| format!("{} {:.0}%", k, v * 100.0)).collect::<Vec<_>>().join(", ");
         lines.push(format!("Signals that fired at entry (share of max strength): {}", s));
     }
-    if stories.is_empty() {
+    if stories.is_empty() && signals.is_empty() {
+        lines.push("Headlines captured at entry: none saved. What set the trade off is not on file: say so and do not guess it.".to_string());
+    } else if stories.is_empty() {
         lines.push("Headlines captured at entry: none — the signal came from structured filings/data, not news.".to_string());
     } else if f.entity_unproven {
         lines.push("Headlines captured at entry: left out, nothing proves they are about this company.".to_string());
@@ -1303,7 +1305,9 @@ const EVENT_RATIONALE_SYSTEM: &str = "You explain a paper-trading system's past 
     an event as a reason to buy (or, if the facts say the trade is a short, to sell short). Use \
     ONLY the facts given — never invent news, catalysts, financials, job titles or company \
     details not listed, never claim this specific company will go up or down, and do not mention \
-    data that is missing. Do not say whether the strategy works or has been tested: that is \
+    data that is missing. Never write \"he\", \"she\", \"his\" or \"her\": the facts do not \
+    give anyone's gender, so write \"they\" and \"their own money\". \
+    Do not say whether the strategy works or has been tested: that is \
     added after your text. No markdown, no preamble, no quotes around the output, no \
     disclaimers about being an AI.";
 
@@ -1863,7 +1867,9 @@ mod rationale_tests {
         let id = trade(&conn, "convergence", "long", "{}", "");
         let r = request(&conn, id);
         assert!(r.facts.contains("opened this trade automatically"), "{}", r.facts);
-        assert!(!r.facts.contains("manual") && !r.facts.contains("imported"));
+        for wrong in ["manual", "imported", "structured filings"] {
+            assert!(!r.facts.contains(wrong), "{wrong}: {}", r.facts);
+        }
         assert!(r.caveat.is_none());
     }
 
