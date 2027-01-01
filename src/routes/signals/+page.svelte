@@ -142,7 +142,7 @@
 		for (const t of openTrades) {
 			if (aiRationales[t.id] || aiRationaleFailed[t.id] || aiRationalesInFlight.has(t.id)) continue;
 			const reason = parseTradeReason(t.signal_profile);
-			// The AI take is written from the signal scores, which an event trade does not have.
+			// An event trade's card already says what triggered it; its AI take is on the trade's own page.
 			if (reason?.kind !== 'auto' || reason.event) continue;
 			aiRationalesInFlight.add(t.id);
 			getTradeRationale(t.id).then(r => {
