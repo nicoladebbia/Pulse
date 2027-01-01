@@ -70,6 +70,11 @@ pub fn run() {
                 && expired > 0 {
                     eprintln!("Expired {} stale predictions", expired);
                 }
+            match commands::trading::clear_outdated_rationales(&conn) {
+                Ok(0) => {}
+                Ok(cleared) => eprintln!("Cleared {cleared} AI takes written without the trade's trigger"),
+                Err(e) => eprintln!("Could not clear outdated AI takes: {e}"),
+            }
 
             app.manage(db::DbPath(db_path.clone()));
             app.manage(db::DbState(std::sync::Mutex::new(conn)));

@@ -760,16 +760,53 @@ pub fn load_closed(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<Trad
          ORDER BY pt.exit_date DESC, pt.id DESC LIMIT ?1"
     );
     let mut trades = load(conn, &sql, [limit as i64])?;
-    // A trade sold in parts kept only what was left after the earlier sales and the last
-    // sale's price; tell the whole trade instead.
-    for t in &mut trades {
+    tell_whole_trades(conn, &mut trades);
+    Ok(trades)
+}
+
+/// One trade by id, open or closed.
+pub fn load_one(conn: &Connection, id: i64) -> rusqlite::Result<Option<TradeFacts>> {
+    let sql = format!(
+        "SELECT {COLUMNS} FROM paper_trades pt LEFT JOIN entities e ON e.id = pt.entity_id
+         WHERE pt.id = ?1"
+    );
+    let mut trades = load(conn, &sql, [id])?;
+    if trades.first().is_some_and(|t| t.status != "open") {
+        tell_whole_trades(conn, &mut trades);
+    }
+    Ok(trades.pop())
+}
+
+/// A trade sold in parts kept only what was left after the earlier sales and the last
+/// sale's price; tell the whole trade instead. For closed trades.
+fn tell_whole_trades(conn: &Connection, trades: &mut [TradeFacts]) {
+    for t in trades {
         if let Some(w) = crate::whole_trade::whole_trade(conn, t.id) {
             t.position_size = w.invested;
             t.exit_price = Some(w.exit_price);
             t.exit_sales = w.sales;
         }
     }
-    Ok(trades)
+}
+
+/// What opened a trade that did not come from the convergence score (`event_signals.rs` in the
+/// fetcher), in the words of its explanation and without the news that was on file at the time,
+/// which did not open it. `None` for a convergence trade and for one Pulse did not open.
+pub fn event_reason(f: &TradeFacts) -> Option<String> {
+    if f.entry_trigger == "convergence" || source_of(f).is_some() {
+        return None;
+    }
+    let (_, text) = why(f, &Value::Null, &parse(&f.entry_context));
+    Some(text)
+}
+
+/// `manual` or `reconciled` for a trade that Pulse did not open itself.
+pub fn source_of(f: &TradeFacts) -> Option<&'static str> {
+    match parse(&f.signal_profile).get("source").and_then(Value::as_str) {
+        Some("manual") => Some("manual"),
+        Some("reconciled") => Some("reconciled"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

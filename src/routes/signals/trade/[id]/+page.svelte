@@ -32,6 +32,7 @@
 		detail = null;
 		rationale = null;
 		rationaleError = null;
+		rationaleLoading = false;
 		whole = undefined;
 		explanation = undefined;
 		if (!isTauri()) { isLoading = false; return; }
@@ -55,24 +56,23 @@
 		}
 		const why = detail ? parseTradeReason(detail.trade.signal_profile) : null;
 		if (why?.kind === 'auto' && why.event) {
-			// No AI take here: it is written from the signal scores, which an event trade does not have.
 			getTradeExplanations({})
 				.then(all => { if (loadedId === id) explanation = all[id]; })
 				.catch(() => {});
-		} else if (why?.kind === 'auto') {
-			loadRationale(id, false);
 		}
+		if (why?.kind === 'auto') loadRationale(id, false);
 	}
 
 	async function loadRationale(id: number, regenerate: boolean) {
 		rationaleLoading = true;
 		rationaleError = null;
 		try {
-			rationale = await getTradeRationale(id, regenerate);
+			const r = await getTradeRationale(id, regenerate);
+			if (loadedId === id) rationale = r;
 		} catch (e: any) {
-			rationaleError = String(e?.message ?? e);
+			if (loadedId === id) rationaleError = String(e?.message ?? e);
 		} finally {
-			rationaleLoading = false;
+			if (loadedId === id) rationaleLoading = false;
 		}
 	}
 
@@ -124,6 +124,31 @@
 		return typeof v === 'number' ? v : 0;
 	}
 </script>
+
+{#snippet aiTake()}
+	{#if rationale}
+		<p class="text-xs text-text-secondary leading-relaxed">
+			<span class="text-indigo-400 font-medium">AI take:</span> {rationale.text}
+		</p>
+		<button
+			class="mt-2 text-[10px] text-text-muted hover:text-text-secondary transition-colors disabled:opacity-50"
+			disabled={rationaleLoading}
+			onclick={() => loadRationale(tradeId, true)}
+		>
+			{rationaleLoading ? 'Regenerating…' : 'Regenerate'}
+		</button>
+	{:else if rationaleLoading}
+		<p class="text-xs text-text-muted italic">Generating AI take…</p>
+	{:else if rationaleError}
+		<p class="text-xs text-rose-400/80">AI take failed: {rationaleError}</p>
+		<button
+			class="mt-1 text-[10px] text-text-muted hover:text-text-secondary transition-colors"
+			onclick={() => loadRationale(tradeId, true)}
+		>
+			Retry
+		</button>
+	{/if}
+{/snippet}
 
 <div class="max-w-3xl mx-auto px-6 py-8">
 	<a href="/signals" class="text-xs text-text-muted hover:text-text transition-colors">&larr; Back to Signals</a>
@@ -227,6 +252,9 @@
 				<p class="text-xs text-text-secondary leading-relaxed">
 					{explanation?.why ?? `Pulse acted because ${reason.event.because}.`}
 				</p>
+				<div class="mt-4 border-t border-border/50 pt-3">
+					{@render aiTake()}
+				</div>
 				<p class="mt-4 text-[11px] text-text-muted leading-relaxed border-t border-border/50 pt-3">
 					{#if reason.event.rule}Entry rule: {reason.event.rule}.{/if}
 					The signal convergence score played no part in this trade.
@@ -246,28 +274,7 @@
 				<h2 class="text-xs font-semibold text-text-muted uppercase tracking-wider mb-3">Why this trade</h2>
 
 				<div class="mb-4 pb-4 border-b border-border/50">
-					{#if rationale}
-						<p class="text-xs text-text-secondary leading-relaxed">
-							<span class="text-indigo-400 font-medium">AI take:</span> {rationale.text}
-						</p>
-						<button
-							class="mt-2 text-[10px] text-text-muted hover:text-text-secondary transition-colors disabled:opacity-50"
-							disabled={rationaleLoading}
-							onclick={() => loadRationale(tradeId, true)}
-						>
-							{rationaleLoading ? 'Regenerating…' : 'Regenerate'}
-						</button>
-					{:else if rationaleLoading}
-						<p class="text-xs text-text-muted italic">Generating AI take…</p>
-					{:else if rationaleError}
-						<p class="text-xs text-rose-400/80">AI take failed: {rationaleError}</p>
-						<button
-							class="mt-1 text-[10px] text-text-muted hover:text-text-secondary transition-colors"
-							onclick={() => loadRationale(tradeId, true)}
-						>
-							Retry
-						</button>
-					{/if}
+					{@render aiTake()}
 				</div>
 
 				{#if detail.entry_signals}
